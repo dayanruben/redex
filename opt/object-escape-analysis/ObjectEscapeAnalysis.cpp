@@ -17,7 +17,12 @@
  * At the core is an interprocedural escape analysis with method-level summaries
  * that...
  * - may include results of method invocations as allocations, and
- * - follows arguments to non-true-virtual method invocations.
+ * - follows arguments into invoked methods. An invocation with an unknown
+ *   callee (see `get_or_create_callees`) or a callee without a summary gets
+ *   an empty summary: its arguments escape. With several callees with code,
+ *   their summaries are merged: only the receiver may then stay
+ *   non-escaping, and a returned allocation or parameter survives only where
+ *   all callees agree.
  *
  * This pass is conservative: Any use of an object allocation that isn't fully
  * understood, e.g. an external method invocation, causes that allocation to
@@ -33,8 +38,19 @@
  *   invoking a method that directly or indirectly allocates and returns an
  * object that doesn't otherwise escape, and then possibly use that object in
  * ways where it doesn't escape
- * - "root methods", which are all the methods which contain "inline anchors" of
- *   types whose allocation instructions are all ultimately inlinably anchored.
+ * - "root methods": a method containing "inline anchors" of a type becomes a
+ *   root method for that type unless it involves recursion, is marked
+ *   no_optimizations, or returns the type's allocation. A type is "complete"
+ *   when `is_anchored` holds for all its allocation instructions and none
+ *   of these three exclusions applied. Otherwise it is "incomplete": the
+ *   cost model does not count the class as removed, and only the anchors
+ *   found in a root method itself, not those coming from code inlined into
+ *   it, are reduced. A temporary call to `markIncomplete` tracks those
+ *   anchors through inlining and must be gone after a successful reduction
+ *   (asserted). A method whose estimated size increase for an incomplete
+ *   type, in tenths of a code unit, exceeds
+ *   `incomplete_estimated_delta_threshold` does not become a root method for
+ *   that type.
  * - "reduced methods", which are root methods where all inlinable anchors got
  *   fully inlined, and the fields of allocated objects got turned into
  *   registers (and the transformation does not produce estimated negative net

@@ -156,8 +156,14 @@ class IRInstruction final {
 
   /*
    * Estimates the number of 16-bit code units required to encode this
-   * IRInstruction. Since the exact encoding is only determined during
-   * instruction lowering, this is just an estimate.
+   * IRInstruction; lowering and dex layout determine the real encoding. A
+   * dex opcode counts the size of one fixed dex form (opcode::to_dex_opcode),
+   * whatever its registers, literal or branch distance turn out to need. So
+   * a const counts 3 (const, even where const/4 fits), a move 1 (even where
+   * move/16 is needed), a goto 1, a switch 3 (sparse-switch); switch and
+   * fill-array-data payloads are not counted. A write barrier counts as an
+   * invoke-static; r-const, injection-id and unreachable count 3, 2 and 1;
+   * other internal opcodes count 0.
    */
   uint16_t size() const;
 
@@ -235,10 +241,9 @@ class IRInstruction final {
    * Information about operands.
    */
 
-  // Invoke instructions treat wide registers differently than *-wide
-  // instructions. They explicitly refer to both halves of a pair, rather than
-  // just the lower half. This method returns true on both lower and upper
-  // halves.
+  // Whether source `i` of a normal-form invoke holds a wide value. Each
+  // parameter has one source, even when wide (point 4 above). Source 0 is the
+  // receiver when there is one, and it is never wide.
   bool invoke_src_is_wide(src_index_t i) const;
 
   bool src_is_wide(src_index_t i) const;

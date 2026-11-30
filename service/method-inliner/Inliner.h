@@ -53,7 +53,13 @@ enum MultiMethodInlinerMode {
 };
 
 struct InlinerCostConfig {
-  // The following costs are in terms of code-units (2 bytes).
+  // The costs, savings and penalties here are estimated weights on the scale
+  // of dex code units (2 bytes), not exact encoded sizes, so a callee
+  // instruction's cost (`get_inlined_cost`) need not match its encoded size.
+  // Moves and returns have no instruction cost, assuming register allocation
+  // and the splicing of the callee remove them. The multipliers,
+  // coefficients and thresholds are not costs.
+  //
   // Typical overhead of calling a method, without move-result overhead.
   float cost_invoke;
 
@@ -366,6 +372,11 @@ class MultiMethodInliner {
 
   /**
    * Inline callees in the caller if is_inlinable below returns true.
+   *
+   * After the last call to any inline_callees() overload, call flush(): it
+   * makes static the direct instance methods other than constructors that
+   * inlining made public, and rewrites their invoke-direct calls in the scope.
+   * inline_methods() does this itself.
    */
   void inline_callees(DexMethod* caller,
                       const UnorderedSet<DexMethod*>& callees,
@@ -413,7 +424,10 @@ class MultiMethodInliner {
   /**
    * Return true if the callee is inlinable into the caller.
    * The predicates below define the constraints for inlining.
-   * Providing an instrucion is optional, and only used for logging.
+   * `insn`, if given, must be the invoke in `caller` that is to be inlined.
+   * With `respect_sketchy_methods`, it scopes the monitor and try-region check
+   * to that call site; with nullptr, the check rejects inlining when it would
+   * reject it at any method invoke in `caller`.
    */
   InlinableDecision is_inlinable(const DexMethod* caller,
                                  const DexMethod* callee,
@@ -472,9 +486,11 @@ class MultiMethodInliner {
                            const std::vector<Inlinable>& inlinables);
 
   /**
-   * Return true if the method is related to enum (java.lang.Enum and derived).
-   * Cannot inline enum methods because they can be called by code we do
-   * not own.
+   * Whether `callee` must not be inlined because its class or a loaded
+   * superclass is in the configured inliner blocklist (typically classes
+   * reached by reflection), or because it is declared on an enum and
+   * `root(callee)` holds (it may not be deleted). Being an enum method alone
+   * is not enough.
    */
   bool is_blocklisted(const DexMethod* callee);
 
@@ -624,8 +640,16 @@ class MultiMethodInliner {
 
   /**
    * should_inline_fast will return true for a subset of methods compared to
-   * should_inline. should_inline_fast can be evaluated much more quickly, as it
-   * doesn't need to peek into the callee code.
+   * should_inline, and is cheaper to evaluate. It accepts every callee in
+   * speed mode and every force-inline callee. Otherwise it accepts a non-root
+   * callee that no pruned recursive call targets, other than an argless
+   * constructor, with exactly one recorded call site, no other true-virtual
+   * call sites, and no crossing from a hot caller into a large cold callee.
+   * This is a profitability shortcut, not an inlining guarantee:
+   * is_inlinable still decides legality. So a pass that
+   * moves code out of a method into a new method with one call site marks the
+   * new method `rstate.set_dont_inline()`, or the inliner can move the code
+   * back.
    */
   bool should_inline_fast(const DexMethod* callee);
 
@@ -809,6 +833,18 @@ class MultiMethodInliner {
 
   ConcurrentMethodToMethodOccurrences m_caller_callee;
 
+  // Per-instruction state (`m_caller_virtual_callees`,
+  // `m_inlined_invokes_need_cast`, `m_invoke_call_site_inlined_costs` and the
+  // call-site summarizer's map) is keyed by `IRInstruction*`, describes the
+  // callers' invokes as they are before inlining into them, and keeps an
+  // entry when its instruction is deleted. A caller's removed instructions
+  // get deleted (by `remove_unreachable_blocks` at once, otherwise when its
+  // CFG is cleared, as every shrink does first), and a later allocation can
+  // reuse the address and inherit the entries. So use an entry only for the
+  // same, surviving invoke. Nothing checks this:
+  // `recompute_remaining_callsites` tests only that an address is still in
+  // the caller.
+  //
   // Auxiliary data for a caller that contains true virtual callees
   struct CallerVirtualCallees {
     // Mapping of instructions to representative
@@ -857,8 +893,8 @@ class MultiMethodInliner {
   // parallel. By default, parallelism is disabled num_threads = 0).
   PriorityThreadPoolDAGScheduler<DexMethod*> m_scheduler;
 
-  // Set of methods that need to be made static eventually. The destructor
-  // of this class will do the necessary delayed work.
+  // Direct instance methods other than constructors that inlining made public,
+  // awaiting `flush()`, which makes them static.
   ConcurrentSet<DexMethod*> m_delayed_make_static;
 
   // Accumulated visibility changes that must be applied eventually.

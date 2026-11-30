@@ -30,8 +30,8 @@
  * and interface attribution; the class hierarchy is used only for the two
  * things MOG does not encode: member ORDER (legacy hierarchy pre-order) and
  * ESCAPED (propagation through a branch touching an unresolvable interface).
- * Verified byte-identical to legacy `ClassScopes::get` by test/unit/
- * VirtualScopesDifferentialTest.
+ * For examples of scope membership and member order, see
+ * test/unit/VirtualScopesTest.cpp.
  */
 namespace virtual_scope {
 
@@ -369,11 +369,6 @@ const std::vector<const VirtualScope*>& VirtualScopes::at(
 }
 
 const VirtualScope* VirtualScopes::find(const DexMethod* meth) const {
-  // Climb `meth`'s superclass chain; at each level return the scope rooted at
-  // that type whose top def matches `meth` by name+proto. Since `at(type)`
-  // reproduces legacy `ClassScopes::get(type)` exactly, this is byte-for-byte
-  // legacy `TypeSystem::find_virtual_scope` (same climb, same match, same
-  // nullptr exits).
   const auto* type = meth->get_class();
   while (type != nullptr) {
     for (const auto* scope : at(type)) {
@@ -398,10 +393,10 @@ void VirtualScopes::walk_interface_scopes(
                              const std::vector<const VirtualScope*>&,
                              const TypeSet&)>& walker) const {
   // Group interface-implementing scopes by (top-def name, proto). The ordering
-  // (dexstrings then dexprotos comparator) reproduces legacy SignatureMap
-  // iteration in ClassScopes::walk_all_intf_scopes -- behaviorally significant
-  // because the renamer advances a shared seed per group. Scope order WITHIN a
-  // group is irrelevant (all scopes in a group are renamed to one shared name).
+  // (dexstrings then dexprotos comparator) is behaviorally significant
+  // because each group the renamer renames advances a seed shared by all
+  // groups. Scope order WITHIN a group is irrelevant (all scopes in a group
+  // are renamed to one shared name).
   std::map<const DexString*,
            std::map<const DexProto*,
                     std::pair<std::vector<const VirtualScope*>, TypeSet>,

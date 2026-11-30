@@ -262,7 +262,9 @@ std::optional<bool> is_instance_of_if_known(const DexType* type,
                                             const DexType* base_type);
 
 /**
- * Validate if the caller has the permit to call a method or access a field.
+ * Whether the access flags of `accessee`, a method or field, let code in
+ * `accessor`'s class use it. A null `accessee` answers true. Whether the
+ * member's class may be named is a separate check (the DexClass overload).
  *
  * +-------------------------+--------+----------+-----------+-------+
  * | Access Levels Modifier  | Class  | Package  | Subclass  | World |
@@ -272,6 +274,13 @@ std::optional<bool> is_instance_of_if_known(const DexType* type,
  * | no modifier             | Y      | Y        | N         | N     |
  * | private                 | Y      | N        | N         | N     |
  * +-------------------------+--------+----------+-----------+-------+
+ *
+ * This helper does not look at the receiver. For a protected member of another
+ * package it checks only that the accessor's class is a subclass of the
+ * member's class, as ART does. The JVM rule that a protected instance member
+ * declared in another package be used only on a receiver of the accessor's
+ * class or a subclass (JVMS 4.10.1.8) holds for Redex's input and must hold for
+ * its output, so a caller that moves code or retypes a receiver must keep it.
  */
 template <typename DexMember>
 bool can_access(const DexMethod* accessor, const DexMember* accessee) {
@@ -368,6 +377,25 @@ bool is_kotlin_lambda(const DexClass* cls);
 
 bool is_kotlin_internal_type(const DexType* type);
 
+/**
+ * Whether `source_type`, which the caller guarantees is a subtype of
+ * `target_type` in the current hierarchy (`check_cast`), is one at the min SDK
+ * that `api` describes too: the relation is checked, not only that the types
+ * exist. Arrays are compared by element type, and `java.lang.Object` as the
+ * target is always accepted.
+ *
+ * - False when the target has no class, or is external and missing from
+ *   `api`. Without an API file `api` is empty.
+ * - The first search tries a class's current superclass, then its current
+ *   interfaces, and fails at an external class that `api` lacks. An external
+ *   class whose superclass route reaches the target fails, without trying its
+ *   interfaces, if `api` records a different superclass. Interface edges are
+ *   taken as declared now: `api` does not record which interfaces a framework
+ *   class implements.
+ * - If that search fails and neither type is an interface, only superclass
+ *   edges are tried: the current ones of internal classes and those in `api`
+ *   of external classes.
+ */
 bool is_min_sdk_acceptable(const DexType* source_type,
                            const DexType* target_type,
                            const api::AndroidSDK& api);

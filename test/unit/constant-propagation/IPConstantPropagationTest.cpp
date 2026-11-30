@@ -25,6 +25,7 @@
 #include "IPConstantPropagationAnalysis.h"
 #include "IRAssembler.h"
 #include "MethodOverrideGraph.h"
+#include "PassManager.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
 #include "Walkers.h"
@@ -3756,7 +3757,9 @@ TEST_F(InterproceduralConstantPropagationTest,
   fp_iter->set_whole_program_state(std::make_unique<WholeProgramState>(
       scope, *fp_iter,
       method_override_graph::get_non_true_virtuals(*graph, scope),
-      UnorderedSet<const DexType*>(), UnorderedSet<const DexField*>(),
+      UnorderedSet<const DexType*>(),
+      method::gather_method_handle_fields(scope),
+      UnorderedSet<const DexField*>(),
       /* call_graph */ nullptr));
   fp_iter->run(Domain{{CURRENT_PARTITION_LABEL, ArgumentDomain()}});
 
@@ -4270,7 +4273,8 @@ struct FieldSearchTest : public InterproceduralConstantPropagationTest {
     return std::make_unique<WholeProgramState>(
         scope, fp_iter,
         method_override_graph::get_non_true_virtuals(*graph, scope),
-        UnorderedSet<const DexType*>(), definitely_assigned,
+        UnorderedSet<const DexType*>(),
+        method::gather_method_handle_fields(scope), definitely_assigned,
         /* call_graph */ nullptr);
   }
 
@@ -4279,7 +4283,8 @@ struct FieldSearchTest : public InterproceduralConstantPropagationTest {
     return WholeProgramState::make_field_search_start(
         scope, fp_iter,
         method_override_graph::get_non_true_virtuals(*graph, scope),
-        UnorderedSet<const DexType*>(), definitely_assigned,
+        UnorderedSet<const DexType*>(),
+        method::gather_method_handle_fields(scope), definitely_assigned,
         /* call_graph */ nullptr);
   }
 
@@ -4504,7 +4509,8 @@ FieldSearch search_field_values(InterproceduralConstantPropagationTest* test,
   fp_iter->set_whole_program_state(WholeProgramState::make_field_search_start(
       scope, *fp_iter,
       method_override_graph::get_non_true_virtuals(*graph, scope),
-      UnorderedSet<const DexType*>(), definitely_assigned,
+      UnorderedSet<const DexType*>(),
+      method::gather_method_handle_fields(scope), definitely_assigned,
       /* call_graph */ nullptr));
   fp_iter->run(Domain{{CURRENT_PARTITION_LABEL, ArgumentDomain()}});
   auto writes = fp_iter->collect_field_writes();
@@ -5491,6 +5497,71 @@ TEST_F(InterproceduralConstantPropagationTest, methodHandleCallerIsUnknown) {
   EXPECT_CODE_EQ(helper->get_code(), expected.get());
 }
 
+TEST_F(InterproceduralConstantPropagationTest,
+       methodHandleOfAnnotationCallerIsUnknown) {
+  // Defensive (ART does not read a method handle in an annotation): every
+  // ordinary call of helper(I)V passes 5, but an annotation of Foo holds an
+  // invoke-static method handle of helper(), and run() calls a handle that it
+  // gets from outside with 0. Like a handle in code, the annotation's handle
+  // makes helper() a root, so helper() is not optimized for the argument 5.
+  ClassCreator creator(DexType::make_type("LFoo;"));
+  creator.set_super(type::java_lang_Object());
+
+  auto* main = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.main:()V"
+     (
+      (const v0 5)
+      (invoke-static (v0) "LFoo;.helper:(I)V")
+      (return-void)
+     )
+    )
+  )");
+  main->rstate.set_root();
+  creator.add_method(main);
+  const std::string helper_body = R"(
+     (
+      (load-param v0)
+      (if-eqz v0 :zero)
+      (const v1 1)
+      (:zero)
+      (return-void)
+     )
+  )";
+  auto* helper = assembler::method_from_string(
+      R"((method (public static) "LFoo;.helper:(I)V")" + helper_body + ")");
+  creator.add_method(helper);
+  auto* run = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.run:(Ljava/lang/invoke/MethodHandle;)V"
+     (
+      (load-param-object v1)
+      (const v0 0)
+      (invoke-polymorphic (v1 v0) "Ljava/lang/invoke/MethodHandle;.invokeExact:([Ljava/lang/Object;)Ljava/lang/Object;" "(I)V")
+      (return-void)
+     )
+    )
+  )");
+  run->rstate.set_root();
+  creator.add_method(run);
+  auto* cls = creator.create();
+  auto annotation = std::make_unique<DexAnnotation>(
+      DexType::make_type("LAnno;"), DAV_RUNTIME);
+  annotation->add_element(
+      "value",
+      std::make_unique<DexEncodedValueMethodHandle>(redex::make_method_handle(
+          METHOD_HANDLE_TYPE_INVOKE_STATIC, "LFoo;.helper:(I)V")));
+  auto annotation_set = std::make_unique<DexAnnotationSet>();
+  annotation_set->add_annotation(std::move(annotation));
+  ASSERT_TRUE(cls->attach_annotation_set(std::move(annotation_set)));
+  Scope scope{cls};
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+
+  InterproceduralConstantPropagationPass().run(make_simple_stores(scope), conf);
+
+  auto expected = assembler::ircode_from_string(helper_body);
+  helper->get_code()->clear_cfg();
+  EXPECT_CODE_EQ(helper->get_code(), expected.get());
+}
+
 // Tool-generated: set() writes Foo.qux through a static-put method handle, so
 // Foo.qux does not keep the value that <clinit> gives it.
 TEST_F(InterproceduralConstantPropagationTest, nonConstantFieldDueToPutHandle) {
@@ -6171,4 +6242,339 @@ TEST_F(InterproceduralConstantPropagationTest,
   )",
                                      Scope{}, conf);
   EXPECT_NE(code.find("iget"), std::string::npos) << code;
+}
+
+// The analysis does not track a kept field: its reads see Top, so the
+// constant_fields stat does not count it, although the field partition binds
+// the value that the <clinit> writes.
+TEST_F(InterproceduralConstantPropagationTest,
+       constantFieldsStatSkipsKeptFields) {
+  ClassCreator creator(DexType::make_type("LFoo;"));
+  creator.set_super(type::java_lang_Object());
+  auto* kept = DexField::make_field("LFoo;.kept:I")
+                   ->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  kept->rstate.set_root();
+  creator.add_field(kept);
+  creator.add_field(DexField::make_field("LFoo;.plain:I")
+                        ->make_concrete(ACC_PUBLIC | ACC_STATIC));
+  auto* clinit = assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+     (
+      (const v0 5)
+      (sput v0 "LFoo;.kept:I")
+      (sput v0 "LFoo;.plain:I")
+      (return-void)
+     )
+    )
+  )");
+  clinit->rstate.set_root();
+  creator.add_method(clinit);
+
+  DexStore store("classes");
+  store.add_classes({creator.create()});
+  DexStoresVector stores{store};
+  Json::Value json_conf;
+  json_conf["InterproceduralConstantPropagationPass"]
+           ["max_heap_analysis_iterations"] = 1;
+  ConfigFiles pass_conf(json_conf);
+  pass_conf.parse_global_config();
+  auto tmp_dir = redex::make_tmp_dir("ipcp_constant_fields_%%%%%%%%");
+  pass_conf.set_outdir(tmp_dir.path);
+  InterproceduralConstantPropagationPass pass;
+  PassManager manager({&pass}, pass_conf, RedexOptions{});
+  manager.run_passes(stores, pass_conf);
+
+  int64_t constant_fields = -1;
+  for (const auto& info : manager.get_pass_info()) {
+    if (info.pass == &pass) {
+      auto it = info.metrics.find("constant_fields");
+      ASSERT_NE(it, info.metrics.end());
+      constant_fields = it->second;
+    }
+  }
+  EXPECT_EQ(constant_fields, 1);
+}
+
+// Defensive (ART rejects a method handle as a static field initial value):
+// the static value of Bar.h, not an instruction, holds a static-put method
+// handle of Foo.x. Foo.<clinit> calls helper(), which runs it, so the read of
+// Foo.x after the call is not the 5 that Foo.<clinit> wrote before it.
+TEST_F(InterproceduralConstantPropagationTest,
+       clinitReadAfterCallRunningPutHandleOfStaticValue) {
+  ClassCreator bar_creator(DexType::make_type("LBar;"));
+  bar_creator.set_super(type::java_lang_Object());
+  bar_creator.add_field(
+      DexField::make_field("LBar;.h:Ljava/lang/invoke/MethodHandle;")
+          ->make_concrete(
+              ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+              std::make_unique<DexEncodedValueMethodHandle>(
+                  redex::make_method_handle(METHOD_HANDLE_TYPE_STATIC_PUT,
+                                            "LFoo;.x:I"))));
+
+  ClassCreator creator(DexType::make_type("LFoo;"));
+  creator.set_super(type::java_lang_Object());
+  for (const auto* spec : {"LFoo;.x:I", "LFoo;.y:I"}) {
+    creator.add_field(
+        DexField::make_field(spec)->make_concrete(ACC_PUBLIC | ACC_STATIC));
+  }
+  auto* clinit = assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+     (
+      (const v0 5)
+      (sput v0 "LFoo;.x:I")
+      (invoke-static () "LFoo;.helper:()V")
+      (sget "LFoo;.x:I")
+      (move-result-pseudo v0)
+      (sput v0 "LFoo;.y:I")
+      (return-void)
+     )
+    )
+  )");
+  clinit->rstate.set_root();
+  creator.add_method(clinit);
+  creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.helper:()V"
+     (
+      (sget-object "LBar;.h:Ljava/lang/invoke/MethodHandle;")
+      (move-result-pseudo-object v0)
+      (const v1 7)
+      (invoke-polymorphic (v0 v1) "Ljava/lang/invoke/MethodHandle;.invokeExact:([Ljava/lang/Object;)Ljava/lang/Object;" "(I)V")
+      (return-void)
+     )
+    )
+  )"));
+  auto expected = assembler::to_s_expr(clinit->get_code());
+
+  Scope scope{bar_creator.create(), creator.create()};
+  walk::code(scope, [](DexMethod*, IRCode& code) {
+    code.build_cfg();
+    code.cfg().calculate_exit_block();
+  });
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 1;
+  InterproceduralConstantPropagationPass(config).run(make_simple_stores(scope),
+                                                     conf);
+  clinit->get_code()->clear_cfg();
+  EXPECT_EQ(assembler::to_s_expr(clinit->get_code()), expected);
+}
+
+// Defensive (ART rejects a method handle as a static field initial value):
+// the static value of Bar.h, not an instruction, holds a static-put method
+// handle of Foo.qux, which set() runs. As for a kept field, the value of
+// Foo.qux is unknown, not the 5 that <clinit> gives it.
+TEST_F(InterproceduralConstantPropagationTest,
+       nonConstantFieldDueToPutHandleOfStaticValue) {
+  ClassCreator bar_creator(DexType::make_type("LBar;"));
+  bar_creator.set_super(type::java_lang_Object());
+  bar_creator.add_field(
+      DexField::make_field("LBar;.h:Ljava/lang/invoke/MethodHandle;")
+          ->make_concrete(
+              ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+              std::make_unique<DexEncodedValueMethodHandle>(
+                  redex::make_method_handle(METHOD_HANDLE_TYPE_STATIC_PUT,
+                                            "LFoo;.qux:I"))));
+
+  ClassCreator creator(DexType::make_type("LFoo;"));
+  creator.set_super(type::java_lang_Object());
+  auto* field_qux = DexField::make_field("LFoo;.qux:I")
+                        ->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  creator.add_field(field_qux);
+  auto* clinit = assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+     (
+      (const v0 5)
+      (sput v0 "LFoo;.qux:I")
+      (return-void)
+     )
+    )
+  )");
+  clinit->rstate.set_root();
+  creator.add_method(clinit);
+  auto* set = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.set:()V"
+     (
+      (sget-object "LBar;.h:Ljava/lang/invoke/MethodHandle;")
+      (move-result-pseudo-object v0)
+      (const v1 7)
+      (invoke-polymorphic (v0 v1) "Ljava/lang/invoke/MethodHandle;.invokeExact:([Ljava/lang/Object;)Ljava/lang/Object;" "(I)V")
+      (return-void)
+     )
+    )
+  )");
+  set->rstate.set_root();
+  creator.add_method(set);
+  auto* m = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.baz:()I"
+     (
+      (sget "LFoo;.qux:I")
+      (move-result-pseudo v0)
+      (return v0)
+     )
+    )
+  )");
+  m->rstate.set_root();
+  creator.add_method(m);
+  auto expected = assembler::to_s_expr(m->get_code());
+
+  Scope scope{bar_creator.create(), creator.create()};
+  walk::code(scope, [](DexMethod*, IRCode& code) {
+    code.build_cfg();
+    code.cfg().calculate_exit_block();
+  });
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 1;
+  auto fp_iter = InterproceduralConstantPropagationPass(config).analyze(
+      scope, &m_immut_analyzer_state, &m_api_level_analyzer_state,
+      &m_string_analyzer_state, &m_package_name_state, m_null_check_methods);
+  EXPECT_EQ(fp_iter->get_whole_program_state().get_field_value(field_qux),
+            ConstantValue::top());
+
+  InterproceduralConstantPropagationPass(config).run(make_simple_stores(scope),
+                                                     conf);
+  m->get_code()->clear_cfg();
+  EXPECT_EQ(assembler::to_s_expr(m->get_code()), expected);
+}
+
+// Defensive (ART rejects a method handle as a static field initial value):
+// the static value of Bar.h holds a static-get method handle of Foo.qux. Code
+// outside the app may get or put a field that a method handle names, so
+// Foo.qux is treated like a kept field: its read is not folded to the 5 that
+// Foo.<clinit> writes. Foo.plain, which no handle names, keeps its 5.
+TEST_F(InterproceduralConstantPropagationTest,
+       fieldNamedByGetHandleIsTreatedLikeKept) {
+  ClassCreator bar_creator(DexType::make_type("LBar;"));
+  bar_creator.set_super(type::java_lang_Object());
+  bar_creator.add_field(
+      DexField::make_field("LBar;.h:Ljava/lang/invoke/MethodHandle;")
+          ->make_concrete(
+              ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+              std::make_unique<DexEncodedValueMethodHandle>(
+                  redex::make_method_handle(METHOD_HANDLE_TYPE_STATIC_GET,
+                                            "LFoo;.qux:I"))));
+
+  ClassCreator creator(DexType::make_type("LFoo;"));
+  creator.set_super(type::java_lang_Object());
+  auto* field_qux = DexField::make_field("LFoo;.qux:I")
+                        ->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  creator.add_field(field_qux);
+  auto* field_plain = DexField::make_field("LFoo;.plain:I")
+                          ->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  creator.add_field(field_plain);
+  auto* clinit = assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+     (
+      (const v0 5)
+      (sput v0 "LFoo;.qux:I")
+      (sput v0 "LFoo;.plain:I")
+      (return-void)
+     )
+    )
+  )");
+  clinit->rstate.set_root();
+  creator.add_method(clinit);
+  auto* m = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.baz:()I"
+     (
+      (sget "LFoo;.qux:I")
+      (move-result-pseudo v0)
+      (return v0)
+     )
+    )
+  )");
+  m->rstate.set_root();
+  creator.add_method(m);
+  auto expected = assembler::to_s_expr(m->get_code());
+
+  Scope scope{bar_creator.create(), creator.create()};
+  walk::code(scope, [](DexMethod*, IRCode& code) {
+    code.build_cfg();
+    code.cfg().calculate_exit_block();
+  });
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 1;
+  auto fp_iter = InterproceduralConstantPropagationPass(config).analyze(
+      scope, &m_immut_analyzer_state, &m_api_level_analyzer_state,
+      &m_string_analyzer_state, &m_package_name_state, m_null_check_methods);
+  EXPECT_EQ(fp_iter->get_whole_program_state().get_field_value(field_qux),
+            ConstantValue::top());
+  EXPECT_EQ(fp_iter->get_whole_program_state().get_field_value(field_plain),
+            SignedConstantDomain(5));
+
+  InterproceduralConstantPropagationPass(config).run(make_simple_stores(scope),
+                                                     conf);
+  m->get_code()->clear_cfg();
+  EXPECT_EQ(assembler::to_s_expr(m->get_code()), expected);
+}
+
+// Defensive (ART cannot materialize a method handle in an annotation element):
+// an annotation of User, not an instruction, holds an instance-put method
+// handle of Foo.x. As for a kept field, Foo.x is not always the 5 that the
+// constructor writes.
+TEST_F(InterproceduralConstantPropagationTest,
+       nonConstantInstanceFieldDueToPutHandleInAnnotation) {
+  ClassCreator user_creator(DexType::make_type("LUser;"));
+  user_creator.set_super(type::java_lang_Object());
+  auto* user_cls = user_creator.create();
+  auto annotation = std::make_unique<DexAnnotation>(
+      DexType::make_type("LWrites;"), DAV_RUNTIME);
+  annotation->add_element(
+      "value",
+      std::make_unique<DexEncodedValueMethodHandle>(redex::make_method_handle(
+          METHOD_HANDLE_TYPE_INSTANCE_PUT, "LFoo;.x:I")));
+  auto annotation_set = std::make_unique<DexAnnotationSet>();
+  annotation_set->add_annotation(std::move(annotation));
+  ASSERT_TRUE(user_cls->attach_annotation_set(std::move(annotation_set)));
+
+  ClassCreator creator(DexType::make_type("LFoo;"));
+  creator.set_super(type::java_lang_Object());
+  auto* field_x = DexField::make_field("LFoo;.x:I")->make_concrete(ACC_PUBLIC);
+  creator.add_field(field_x);
+  auto* init = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+     (
+      (load-param-object v0)
+      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+      (const v1 5)
+      (iput v1 v0 "LFoo;.x:I")
+      (return-void)
+     )
+    )
+  )");
+  init->rstate.set_root();
+  creator.add_method(init);
+  auto* m = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.get:(LFoo;)I"
+     (
+      (load-param-object v0)
+      (iget v0 "LFoo;.x:I")
+      (move-result-pseudo v0)
+      (return v0)
+     )
+    )
+  )");
+  m->rstate.set_root();
+  creator.add_method(m);
+  auto expected = assembler::to_s_expr(m->get_code());
+
+  Scope scope{user_cls, creator.create()};
+  walk::code(scope, [](DexMethod*, IRCode& code) {
+    code.build_cfg();
+    code.cfg().calculate_exit_block();
+  });
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 1;
+  auto fp_iter = InterproceduralConstantPropagationPass(config).analyze(
+      scope, &m_immut_analyzer_state, &m_api_level_analyzer_state,
+      &m_string_analyzer_state, &m_package_name_state, m_null_check_methods);
+  EXPECT_EQ(fp_iter->get_whole_program_state().get_field_value(field_x),
+            ConstantValue::top());
+
+  InterproceduralConstantPropagationPass(config).run(make_simple_stores(scope),
+                                                     conf);
+  m->get_code()->clear_cfg();
+  EXPECT_EQ(assembler::to_s_expr(m->get_code()), expected);
 }

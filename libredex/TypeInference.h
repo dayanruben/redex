@@ -20,14 +20,14 @@
 #include "MethodOverrideGraph.h"
 
 /*
- * This is the implementation of a type checker for the IR that aims at
- * detecting errors such as fetching a reference from a register containing an
- * integer, or incorrectly accessing the pair of registers holding a wide value.
- * Our purpose is not to replicate the Android verifier, which performs
+ * This is the type inference for the IR (TypeInference below), which passes
+ * use to learn the type of each register. IRTypeChecker (IRTypeChecker.h) runs
+ * it to detect errors such as fetching a reference from a register containing
+ * an integer, or incorrectly accessing the pair of registers holding a wide
+ * value. Our purpose is not to replicate the Android verifier, which performs
  * fine-grained compatibility checks on scalars of various bitwidths and tracks
- * the precise type of references. This type checker is intended to be used as a
- * sanity check at the end of an optimization pass and it has been designed for
- * high performance. For more information, please see the following link, which
+ * the precise type of references; the inference has been designed for high
+ * performance. For more information, please see the following link, which
  * points to the code of the Android verifier (there is no requirements
  * specification document):
  *
@@ -61,12 +61,19 @@
  *
  * The const-* operations of the Dalvik bytecode are not typed. Until the
  * context provides additional information, a constant (resp. wide constant) can
- * be either a long or a float (resp. a long or a double), hence the need for
+ * be either an int or a float (resp. a long or a double), hence the need for
  * the CONST types. The value of the constant doesn't matter unless it's a
  * 32-bit constant equal to 0. Zero needs to be treated specially because it's
  * also used to represent the null reference. Since a type is attached to a
  * 32-bit register, we need two mirror sets of distinct types for a pair of
  * registers holding a wide value.
+ *
+ * The inference sets DexTypeDomain IS_NULL only for a zero OPCODE_CONST,
+ * IOPCODE_R_CONST or IOPCODE_INJECTION_ID and for the dummy result of
+ * IOPCODE_UNREACHABLE, all of type ZERO; refine_reference lifts ZERO to
+ * REFERENCE without clearing it. So for a ZERO or REFERENCE register, test
+ * nullness with DexTypeDomain::is_null, not with ZERO. if-eqz and if-nez
+ * refine neither domain on their branches.
  *
  * The SCALAR types are required to handle array access operations properly.
  * Although most aget-* operations are typed, this is not the case for aget (the
@@ -175,7 +182,10 @@ std::optional<const DexType*> get_typedef_anno_from_member(
 /*
  * Checks whether a (joined) type can be safely used in the presence of if-
  * instructions. Note that in the case of REFERENCE, joining of array types
- * might still cause problems with array instructions.
+ * might still cause problems with array instructions. TOP, SCALAR and SCALAR1
+ * answer false. `type` must be the type of a reachable 32-bit register or of
+ * the low half of a register pair: BOTTOM and the high-half types (CONST2,
+ * LONG2, DOUBLE2, SCALAR2) are invalid (not_reached_log).
  */
 bool is_safely_usable_in_ifs(IRType type);
 bool is_safely_usable_in_ifs(IntType type);
