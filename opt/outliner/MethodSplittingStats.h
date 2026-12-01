@@ -54,7 +54,9 @@ struct FateSnapshot {
   }
 };
 
-// The fates a suffix candidate can reach.
+// The outcomes a suffix candidate can reach: it is formed by the
+// overhead-ratio sweep, so it meets no discovery or scoring decision. A region
+// can reach every outcome.
 inline constexpr std::array kSuffixFates{
     CandidateFate::Evaluation_EmptyHead,
     CandidateFate::Evaluation_TooManyLiveIns,
@@ -118,13 +120,19 @@ struct FateCounters {
 };
 
 // What became of one candidate, for tests: its kind, its heads, the net saving
-// a net gate computed for it, if any, its fate, the iteration that decided it,
-// and the split emitted for it.
+// computed for it, if any, its outcome, the iteration that decided it, and the
+// split emitted for it. For a region head refused at discovery, `heads` is
+// that head and `reason` the block refusal behind its outcome, when the
+// outcome names one. `region_blocks` is how many blocks a region candidate
+// that discovery passed on holds, 0 otherwise: it tells apart the regions one
+// head can give.
 struct CandidateEvaluation {
   SplitKind kind;
   std::vector<cfg::BlockId> heads;
+  size_t region_blocks{0};
   std::optional<ClosureNetTerms> terms;
   CandidateFate fate;
+  std::optional<BlockRefusal> reason;
   size_t iteration;
   const DexMethod* split{nullptr};
 };
@@ -158,6 +166,8 @@ struct StatsSnapshot {
   size_t cold_split_count;
   size_t dex_limits_hit;
   size_t added_code_size;
+  // Code units of the emitted splits, without the copied blocks a split's
+  // entry does not reach.
   size_t split_code_size;
   size_t kept_large_packed_switches;
   size_t created_large_sparse_switches;
@@ -165,7 +175,18 @@ struct StatsSnapshot {
   size_t excluded_methods;
   size_t iterations;
   FateSnapshot suffix_fates;
+  FateSnapshot region_fates;
   size_t suffix_sub_floor_emitted;
+  size_t region_emitted_dup_code_units;
+  int64_t region_emitted_predicted_saved;
+  int64_t region_emitted_predicted_added_ccuc;
+  int64_t region_emitted_predicted_dex_added;
+  size_t region_multi_exit_candidates;
+  size_t region_multi_exit_emitted;
+  size_t region_multi_exit_refused_too_many_exits;
+  size_t region_multi_exit_refused_illegal_exit;
+  size_t region_multi_exit_refused_cycle;
+  size_t region_multi_exit_refused_live_out;
 };
 
 struct Stats {
@@ -175,6 +196,8 @@ struct Stats {
   std::atomic<size_t> hot_split_count{0};
   std::atomic<size_t> hot_cold_split_count{0};
   std::atomic<size_t> cold_split_count{0};
+  // Dexes in which a split was refused for want of method or type refs, each
+  // counted once. The refused candidates have the outcome `Emission_DexLimit`.
   std::atomic<size_t> dex_limits_hit{0};
   std::atomic<size_t> added_code_size{0};
   std::atomic<size_t> split_code_size{0};
@@ -194,6 +217,43 @@ struct Stats {
   FateCounters region_fates{SplitKind::Region};
   // Emitted suffixes only a net gate's lowered size floors admit.
   AtomicStatCounter<size_t> suffix_sub_floor_emitted{0};
+  // Totals over emitted regions. `region_emitted_dup_code_units` is the code
+  // the splits copy while their hosts keep it. The `predicted` counters sum the
+  // terms of each region's predicted net saving
+  // (`Config::enable_region_splitting`). They say what the model charged and
+  // credited, which is not what a device measures.
+  AtomicStatCounter<size_t> region_emitted_dup_code_units{0};
+  AtomicStatCounter<int64_t> region_emitted_predicted_saved{0};
+  AtomicStatCounter<int64_t> region_emitted_predicted_added_ccuc{0};
+  AtomicStatCounter<int64_t> region_emitted_predicted_dex_added{0};
+  // Multi-exit regions: those discovery formed, each a candidate beside the
+  // single-exit region of the same head, and those emitted.
+  AtomicStatCounter<size_t> region_multi_exit_candidates{0};
+  AtomicStatCounter<size_t> region_multi_exit_emitted{0};
+  // Grown regions with two or more exits that are no multi-exit candidate, by
+  // why `select_multi_exit` refused them.
+  AtomicStatCounter<size_t> region_multi_exit_refused_too_many_exits{0};
+  AtomicStatCounter<size_t> region_multi_exit_refused_illegal_exit{0};
+  AtomicStatCounter<size_t> region_multi_exit_refused_cycle{0};
+  AtomicStatCounter<size_t> region_multi_exit_refused_live_out{0};
+
+  void record_multi_exit_refusal(MultiExitRefusal why) {
+    switch (why) {
+    case MultiExitRefusal::TooManyExits:
+      region_multi_exit_refused_too_many_exits++;
+      return;
+    case MultiExitRefusal::IllegalExit:
+      region_multi_exit_refused_illegal_exit++;
+      return;
+    case MultiExitRefusal::Cycle:
+      region_multi_exit_refused_cycle++;
+      return;
+    case MultiExitRefusal::LiveOut:
+      region_multi_exit_refused_live_out++;
+      return;
+    }
+    not_reached();
+  }
 
   // Test-only sink; null in production. A record for every candidate.
   EvaluationLog* evaluations{nullptr};
@@ -211,13 +271,17 @@ struct Stats {
               std::optional<ClosureNetTerms> terms,
               CandidateFate fate,
               size_t code_units,
-              const DexMethod* split = nullptr) {
+              const DexMethod* split = nullptr,
+              std::optional<BlockRefusal> reason = std::nullopt,
+              size_t region_blocks = 0) {
     fates(kind).record(fate, code_units);
     if (evaluations != nullptr) {
       evaluations->add(CandidateEvaluation{.kind = kind,
                                            .heads = head_ids(),
+                                           .region_blocks = region_blocks,
                                            .terms = terms,
                                            .fate = fate,
+                                           .reason = reason,
                                            .iteration = iterations,
                                            .split = split});
     }
@@ -245,7 +309,24 @@ struct Stats {
         .excluded_methods = excluded_methods.load(),
         .iterations = iterations,
         .suffix_fates = suffix_fates.snapshot(),
+        .region_fates = region_fates.snapshot(),
         .suffix_sub_floor_emitted = suffix_sub_floor_emitted.load(),
+        .region_emitted_dup_code_units = region_emitted_dup_code_units.load(),
+        .region_emitted_predicted_saved = region_emitted_predicted_saved.load(),
+        .region_emitted_predicted_added_ccuc =
+            region_emitted_predicted_added_ccuc.load(),
+        .region_emitted_predicted_dex_added =
+            region_emitted_predicted_dex_added.load(),
+        .region_multi_exit_candidates = region_multi_exit_candidates.load(),
+        .region_multi_exit_emitted = region_multi_exit_emitted.load(),
+        .region_multi_exit_refused_too_many_exits =
+            region_multi_exit_refused_too_many_exits.load(),
+        .region_multi_exit_refused_illegal_exit =
+            region_multi_exit_refused_illegal_exit.load(),
+        .region_multi_exit_refused_cycle =
+            region_multi_exit_refused_cycle.load(),
+        .region_multi_exit_refused_live_out =
+            region_multi_exit_refused_live_out.load(),
     };
   }
 };

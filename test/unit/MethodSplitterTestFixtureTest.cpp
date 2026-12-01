@@ -11,12 +11,17 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <string>
+
 #include "ControlFlow.h"
 #include "Creators.h"
 #include "DexClass.h"
 #include "IRAssembler.h"
 #include "MethodSplitterTestFixture.h"
+#include "MethodSplittingPass.h"
 #include "RedexTest.h"
+#include "Show.h"
 #include "SourceBlocks.h"
 
 namespace mt = method_splitting_test;
@@ -115,25 +120,45 @@ TEST_F(MethodSplitterTestFixtureTest,
 }
 
 TEST_F(MethodSplitterTestFixtureTest,
-       FixtureSmoke_RunRegionSplitterEmitsOnlySuffixSplits) {
-  // With region splitting on but no region discovered, every emitted split
-  // must be a suffix split. The fixture is large enough
-  // for the suffix splitter to extract something, so the absence of
-  // SplitKind::Region is meaningful rather than vacuous.
+       FixtureSmoke_RunRegionSplitterReturnsClassifiedResults) {
+  // The harness runs cleanly and the returned splits are classified
+  // by `SplitKind` tag (not by name substring). Per-feature tests
+  // assert on counts; this only verifies the harness wiring and the
+  // typed-tag filter.
   auto res = mt::runSplitter("(I)V",
                              mt::hotColdHotCfg(mt::sputChain(100, "")),
                              mt::regionTestConfig());
-  EXPECT_EQ(res.region_splits.size(), 0u);
+  ASSERT_FALSE(res.region_splits.empty())
+      << "the harness classified no region split";
+  // The fixture sorts splits by the `SplitKind` emission recorded, and
+  // emission names a split `$region` from that same `kind`. So matching names
+  // show that the fixture reads the recorded tag; they are not an independent
+  // check of the tag.
+  for (auto* m : res.region_splits) {
+    EXPECT_NE(m->get_name()->str().find("$region"), std::string::npos)
+        << "tagged Region but not named as one: " << show(m);
+  }
+  for (auto* m : res.suffix_splits) {
+    EXPECT_EQ(m->get_name()->str().find("$region"), std::string::npos)
+        << "named as a region split but not tagged Region: " << show(m);
+  }
 }
 
 TEST_F(MethodSplitterTestFixtureTest,
        FixtureSmoke_DeterminismHarnessRunsTwiceCleanly) {
-  // The harness itself should run without crashing on a fixture that
-  // produces no region splits. Both runs see zero region splits, so
-  // the comparison passes vacuously.
+  // The harness runs the same fixture twice and reports whether the two
+  // runs' split signatures (which markers landed in which split) match.
+  // Per-feature determinism tests assert on specific behavior; here we only
+  // verify the harness on a region-shaped fixture that splits.
   bool ok = mt::runTwiceAndCompare([](std::string_view prefix) {
-    return mt::runSplitter("(I)V", mt::hotColdHotCfg(mt::sputChain(20, "")),
-                           mt::regionTestConfig(), prefix);
+    auto res =
+        mt::runSplitter("(I)V", mt::hotColdHotCfg(mt::sputChain(100, "")),
+                        mt::regionTestConfig(), prefix);
+    // Two runs that split nothing compare equal, so the comparison only says
+    // something about determinism when each run actually splits.
+    EXPECT_FALSE(res.region_splits.empty())
+        << "fixture must produce at least one region split";
+    return res;
   });
   EXPECT_TRUE(ok);
 }
@@ -156,7 +181,7 @@ TEST_F(MethodSplitterTestFixtureTest, FixtureSmoke_BeforeSplitSeesTheHost) {
   ASSERT_FALSE(unmarked.suffix_splits.empty());
   DexMethod* seen = nullptr;
   auto marked = mt::runSplitter("(I)V", code, mt::splitterTestConfig(), "LFoo",
-                                [&seen](DexMethod* m) {
+                                {}, [&seen](DexMethod* m) {
                                   seen = m;
                                   m->rstate.set_no_outlining();
                                 });
@@ -213,4 +238,61 @@ TEST_F(MethodSplitterTestFixtureTest,
   )");
   m->get_code()->build_cfg();
   EXPECT_EQ(mt::typeCheckFailure(m), "");
+}
+
+// Every bound `region_*` option of `MethodSplittingPass` has an entry in
+// `mt::kCapabilities`, and every entry names a bound option: an option left out
+// of the table cannot be switched by name.
+TEST_F(MethodSplitterTestFixtureTest, EveryRegionCapabilityHasATableRow) {
+  MethodSplittingPass pass;
+  const auto params = pass.reflect().params;
+  auto has_row = [](const std::string& name) {
+    return std::any_of(mt::kCapabilities.begin(), mt::kCapabilities.end(),
+                       [&](const auto& cap) { return cap.name == name; });
+  };
+  for (const auto& [name, param] : params) {
+    if (!name.starts_with("region_")) {
+      continue;
+    }
+    EXPECT_TRUE(has_row(name)) << name << " has no row in mt::kCapabilities";
+  }
+  for (const auto& cap : mt::kCapabilities) {
+    EXPECT_TRUE(params.contains(std::string(cap.name)))
+        << cap.name << " is not a bound option of MethodSplittingPass";
+  }
+}
+
+// Each entry switches its own option, and leaves a configuration that
+// `Config::validate` accepts.
+TEST_F(MethodSplitterTestFixtureTest, CapabilityRowsSwitchTheirCapability) {
+  for (const auto& cap : mt::kCapabilities) {
+    EXPECT_EQ(cap.is_on(mt::regionTestConfig()),
+              cap.is_on(method_splitting_impl::Config{}))
+        << cap.name;
+    EXPECT_FALSE(cap.is_on(mt::allCapabilitiesOff())) << cap.name;
+    auto only = mt::only({cap.name});
+    EXPECT_TRUE(cap.is_on(only)) << mt::describeCapabilities(only);
+    only.validate();
+    auto without = mt::without({cap.name});
+    EXPECT_FALSE(cap.is_on(without)) << cap.name;
+    without.validate();
+  }
+}
+
+// Every requirement an entry lists is one `Config::validate` enforces:
+// switching the required option off underneath the entry is refused.
+TEST_F(MethodSplitterTestFixtureTest,
+       DroppingARequiredCapabilityFailsValidation) {
+  size_t requirements = 0;
+  for (const auto& cap : mt::kCapabilities) {
+    for (auto required : cap.required) {
+      requirements++;
+      auto c = mt::regionTestConfig();
+      ASSERT_TRUE(cap.is_on(c)) << cap.name;
+      mt::capability(required).set(c, false);
+      EXPECT_THROW(c.validate(), RedexException)
+          << cap.name << " without " << required;
+    }
+  }
+  EXPECT_GT(requirements, 0u) << "no row lists a requirement to check";
 }

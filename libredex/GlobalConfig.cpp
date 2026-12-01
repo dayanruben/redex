@@ -11,12 +11,37 @@
 #include <utility>
 
 void InlinerConfig::bind_config() {
-  bind("delete_non_virtuals", delete_non_virtuals, delete_non_virtuals);
-  bind("virtual", virtual_inline, virtual_inline);
-  bind("true_virtual_inline", true_virtual_inline, true_virtual_inline);
-  bind("relaxed_init_inline", relaxed_init_inline, relaxed_init_inline);
+  bind("delete_non_virtuals", delete_non_virtuals, delete_non_virtuals,
+       "Removes inlined methods that are no longer referenced and can be "
+       "deleted, but leaves no-argument constructors and virtual methods "
+       "that override or are overridden by another method in place. "
+       "`BridgeSynthInlinePass` and `LocalMethodInlinePass` still do "
+       "this cleanup when the option is off.");
+  bind("virtual", virtual_inline, virtual_inline,
+       "Also makes virtual methods that neither override nor are "
+       "overridden by another method inlining candidates, in addition to "
+       "static, private and constructor methods. Turning it off "
+       "restricts inlining to direct methods and also disables "
+       "`true_virtual_inline`.");
+  bind("true_virtual_inline", true_virtual_inline, true_virtual_inline,
+       "Lets Redex inline calls through an override hierarchy when it "
+       "can prove which implementation will run, including when all "
+       "targets have equivalent bodies. It may insert a receiver cast "
+       "and keeps the original methods for other callers. Requires "
+       "`virtual`.");
+  bind("relaxed_init_inline", relaxed_init_inline, relaxed_init_inline,
+       "Lets Redex inline eligible constructors at allocation sites, "
+       "leaving a superclass constructor call on the new object. The "
+       "relaxed rule excludes classes that may be anonymous or have a "
+       "finalizer, and final-field writes still block it unless "
+       "`unfinalize_relaxed_init_inline` can handle them.");
   bind("unfinalize_relaxed_init_inline", unfinalize_relaxed_init_inline,
-       unfinalize_relaxed_init_inline);
+       unfinalize_relaxed_init_inline,
+       "With `relaxed_init_inline`, lets Redex inline eligible "
+       "constructors that write `final` instance fields by removing "
+       "`final` and adding write barriers. `unfinalize_perf_mode` can "
+       "avoid barriers on hot paths; fields stay `final` if the inliner "
+       "does not need to remove it.");
   bind("relaxed_init_inline_maybe_anonymous",
        relaxed_init_inline_maybe_anonymous, relaxed_init_inline_maybe_anonymous,
        "Whether relaxed init inlining, and unfinalizing fields for it, also "
@@ -24,48 +49,126 @@ void InlinerConfig::bind_config() {
   bind("unfinalize_perf_mode", "not-cold", unfinalize_perf_mode_str,
        "one of \"none\", \"not-cold\", \"maybe-hot\", \"hot\"");
   bind("strict_throwable_init_inline", strict_throwable_init_inline,
-       strict_throwable_init_inline);
+       strict_throwable_init_inline,
+       "Keeps strict constructor inlining rules for `Throwable` "
+       "subclasses even when `relaxed_init_inline` is on, because "
+       "inlining can change the stack trace an exception or error "
+       "captures.");
   bind("intermediate_shrinking", intermediate_shrinking,
        intermediate_shrinking);
   bind("enforce_method_size_limit", enforce_method_size_limit,
-       enforce_method_size_limit);
+       enforce_method_size_limit,
+       "Rejects inlining when the estimated caller plus callee size "
+       "exceeds 28,672 code units (a 32K limit that some older ART "
+       "versions need, minus a margin for branch widening). Turning it "
+       "off removes only this cutoff; force-inlined methods bypass it "
+       "anyway.");
   bind("armv7_hard_max_instruction_size", uint64_t{0},
        armv7_hard_max_instruction_size,
        "Maximum estimated code units permitted after an inline on ARMv7. Zero "
        "disables this architecture-specific hard cap. Generic ARM, UNKNOWN, "
        "and all other architectures ignore it.");
-  bind("throws", throws_inline, throws_inline);
-  bind("throw_after_no_return", throw_after_no_return, throw_after_no_return);
+  bind("throws", throws_inline, throws_inline,
+       "Blocks an inline if the code Redex would copy contains an "
+       "explicit `throw`, even for force-inlined methods. A throw "
+       "removed by call-site simplification does not block the inline.");
+  bind("throw_after_no_return", throw_after_no_return, throw_after_no_return,
+       "When call-site analysis proves a call cannot return normally and "
+       "Redex leaves it in place, inserts an unreachable `throw` and "
+       "removes code that can no longer be reached.");
   bind("max_cost_for_constant_propagation", max_cost_for_constant_propagation,
-       max_cost_for_constant_propagation);
-  bind("max_reduced_size", max_reduced_size, max_reduced_size);
+       max_cost_for_constant_propagation,
+       "Callees whose estimated inlined cost (in the inliner's cost "
+       "units, close to code units) exceeds this are not specialized per "
+       "call site: no trial copy with the site's constant arguments "
+       "folded in is built, so they are judged by their whole body only. "
+       "Raising it finds more call-site-specific inlining at the cost of "
+       "build time and memory; it only matters with "
+       "`use_call_site_summaries`.");
+  bind("max_reduced_size", max_reduced_size, max_reduced_size,
+       "Discards call-site-specialized copies at or above this many "
+       "estimated dex code units, or when no smaller than the original. "
+       "Discarding saves memory, but a copy needed for inlining must "
+       "then be rebuilt, which costs build time. For discarded copies, "
+       "profile-guided heat scoring uses the full callee.");
   bind("max_partially_inlined_code_units", max_partially_inlined_code_units,
        max_partially_inlined_code_units,
        "Maximum estimated code units of the hot prefix retained when partially "
        "inlining a callee.");
-  bind("multiple_callers", multiple_callers, multiple_callers);
+  bind("multiple_callers", multiple_callers, multiple_callers,
+       "Lets Redex count the savings from deleting a method when "
+       "deciding whether to inline it at every call site. When this is "
+       "off and `use_call_site_summaries` is on, a method with several "
+       "callers is inlined only by individual call-site decisions or "
+       "forced inlining.");
   bind("use_call_site_summaries", use_call_site_summaries,
-       use_call_site_summaries);
+       use_call_site_summaries,
+       "Lets Redex use known arguments and whether the return value is "
+       "needed to estimate the cost of inlining a particular call. A "
+       "call can then be inlined even when inlining the method "
+       "everywhere would cost too much. `LocalMethodInlinePass` needs "
+       "this option.");
   bind("respect_sketchy_methods", respect_sketchy_methods,
-       respect_sketchy_methods);
-  bind("debug", debug, debug);
-  bind("check_min_sdk_refs", check_min_sdk_refs, check_min_sdk_refs);
+       respect_sketchy_methods,
+       "Blocks certain inlines between methods with `try` regions when "
+       "merging their handlers could leave an exception path without a "
+       "catch-all while a lock is held. Turning it off removes this "
+       "bytecode verification safeguard.");
+  bind("debug", debug, debug,
+       "Runs the inliner's scheduled inlining and cleanup work on one "
+       "thread, which is slower but easier to debug.");
+  bind("check_min_sdk_refs", check_min_sdk_refs, check_min_sdk_refs,
+       "Refuses to inline a callee into another class when its code "
+       "references a framework class, method or field missing from the "
+       "API list of the app's min SDK level, read from the "
+       "`android_sdk_api_<N>_file` config entry; without that entry the "
+       "check is skipped. Force-inlined methods are exempt.");
   bind("max_relevant_invokes_when_local_only",
        max_relevant_invokes_when_local_only,
-       max_relevant_invokes_when_local_only);
-  bind("run_const_prop", shrinker.run_const_prop, shrinker.run_const_prop);
-  bind("run_cse", shrinker.run_cse, shrinker.run_cse);
-  bind("run_dedup_blocks", shrinker.run_dedup_blocks,
-       shrinker.run_dedup_blocks);
+       max_relevant_invokes_when_local_only,
+       "`LocalMethodInlinePass` skips inlining methods that contain more "
+       "than this many calls to inlining candidates. Lower it to make "
+       "the pass faster, at the cost of fewer candidates.");
+  bind("run_const_prop", shrinker.run_const_prop, shrinker.run_const_prop,
+       "During inliner cleanup, substitutes known constants and removes "
+       "branches that cannot be taken. It also analyzes constructors to "
+       "learn constant values of immutable fields.");
+  bind("run_cse", shrinker.run_cse, shrinker.run_cse,
+       "During inliner cleanup, reuses previously computed values "
+       "instead of repeating equivalent work, including calls known to "
+       "be pure.");
+  bind("run_dedup_blocks", shrinker.run_dedup_blocks, shrinker.run_dedup_blocks,
+       "During inliner cleanup, merges matching basic blocks within a "
+       "method so several paths can share one copy of the same bytecode.");
   bind("run_branch_prefix_hoisting", shrinker.run_branch_prefix_hoisting,
-       shrinker.run_branch_prefix_hoisting);
-  bind("run_copy_prop", shrinker.run_copy_prop, shrinker.run_copy_prop);
-  bind("run_reg_alloc", shrinker.run_reg_alloc, shrinker.run_reg_alloc);
+       shrinker.run_branch_prefix_hoisting,
+       "During inliner cleanup, moves matching instructions from the "
+       "start of every branch path into a single copy before the branch, "
+       "reducing duplicated code.");
+  bind("run_copy_prop", shrinker.run_copy_prop, shrinker.run_copy_prop,
+       "During inliner cleanup, rewrites register uses to reuse the same "
+       "value and removes redundant moves and repeated string or class "
+       "constant loads.");
+  bind("run_reg_alloc", shrinker.run_reg_alloc, shrinker.run_reg_alloc,
+       "During inliner cleanup, uses graph coloring to reuse dex "
+       "registers. Use `reg_alloc_random_forest` to limit it to selected "
+       "methods, or `run_fast_reg_alloc` for the simpler linear-scan "
+       "approach.");
   bind("run_fast_reg_alloc", shrinker.run_fast_reg_alloc,
-       shrinker.run_fast_reg_alloc);
-  bind("run_local_dce", shrinker.run_local_dce, shrinker.run_local_dce);
+       shrinker.run_fast_reg_alloc,
+       "During inliner cleanup, uses a linear scan to reuse dex "
+       "registers whose values are not live at the same time. This is "
+       "the simpler alternative to `run_reg_alloc` and does not use its "
+       "model filter.");
+  bind("run_local_dce", shrinker.run_local_dce, shrinker.run_local_dce,
+       "During inliner cleanup, removes unused computations, including "
+       "unused calls that Redex knows have no side effects.");
   bind("reg_alloc_random_forest", shrinker.reg_alloc_random_forest,
-       shrinker.reg_alloc_random_forest);
+       shrinker.reg_alloc_random_forest,
+       "Path to a model that selects methods for `run_reg_alloc` using "
+       "counts of registers, instructions, basic blocks and edges. Empty "
+       "or `none` removes the filter; an unreadable path fails the "
+       "build.");
   bind("no_inline_annos", {}, no_inline_annos,
        "When any of these annotations is present on a method or class, then "
        "this method or all methods of this class will not get inlined at any "
@@ -118,17 +221,42 @@ void OptDecisionsConfig::bind_config() {
 }
 
 void IRTypeCheckerConfig::bind_config() {
-  bind("run_after_each_pass", run_after_each_pass, run_after_each_pass);
-  bind("verify_moves", verify_moves, verify_moves);
-  bind("validate_invoke_super", validate_invoke_super, validate_invoke_super);
-  bind("run_after_passes", {}, run_after_passes);
+  bind("run_after_each_pass", run_after_each_pass, run_after_each_pass,
+       "Type-checks the program after each pass so invalid code is "
+       "caught where it first appears. Turning it off saves build time; "
+       "use `run_after_passes` for selected checkpoints. The final check "
+       "still runs.");
+  bind("verify_moves", verify_moves, verify_moves,
+       "Rejects `move` and `move-object` instructions that read an "
+       "undefined or conflicting register. Turn it off to allow those "
+       "reads, as the Android verifier does.");
+  bind("validate_invoke_super", validate_invoke_super, validate_invoke_super,
+       "Rejects `invoke-super` calls to known non-virtual methods or to "
+       "methods on known interfaces. Accessible, non-abstract external "
+       "interface methods are allowed.");
+  bind("run_after_passes", {}, run_after_passes,
+       "With `run_after_each_pass` off, type-check the program after "
+       "these named passes to narrow down where invalid code appeared. "
+       "Use exact names from the pass list, including aliases.");
   bind("check_no_overwrite_this", check_no_overwrite_this,
        check_no_overwrite_this);
-  bind("annotated_cfg_on_error", annotated_cfg_on_error,
-       annotated_cfg_on_error);
+  bind("annotated_cfg_on_error", annotated_cfg_on_error, annotated_cfg_on_error,
+       "In a method type error report, shows inferred register types "
+       "alongside the code. Only the failing method with the fewest "
+       "instructions is dumped.");
   bind("annotated_cfg_on_error_reduced", annotated_cfg_on_error_reduced,
-       annotated_cfg_on_error_reduced);
-  bind("check_classes", check_classes, check_classes);
+       annotated_cfg_on_error_reduced,
+       "With `annotated_cfg_on_error`, shows each instruction's input "
+       "and output register types and marks the failing instruction when "
+       "known. Turn it off to print the full register state before every "
+       "instruction instead.");
+  bind("check_classes", check_classes, check_classes,
+       "Each type check also runs class-level checks first: supertypes "
+       "the runtime would refuse to link (cycles, final superclasses, "
+       "class/interface mismatches), concrete classes with abstract "
+       "methods, and final methods overridden in subclasses. "
+       "`external_check` and `definition_check` only run when this is "
+       "on.");
   bind("armv7_jit_loop_max_score", armv7_jit_loop_max_score,
        armv7_jit_loop_max_score,
        "Fail the build if a method has a loop that would make the Android "
@@ -143,9 +271,18 @@ void IRTypeCheckerConfig::bind_config() {
        armv7_jit_loop_large_frame_weight_divisor,
        armv7_jit_loop_large_frame_weight_divisor,
        "Scale of the large-frame weighting. 0 disables it.");
-  bind("run_on_input", run_on_input, run_on_input);
+  bind("run_on_input", run_on_input, run_on_input,
+       "Type-checks the input before any pass runs and aborts if it is "
+       "invalid, so input defects are not blamed on a pass; "
+       "`run_on_input_ignore_access` can let access-only failures "
+       "through. Turning it off does not affect the later checks.");
   bind("run_on_input_ignore_access", run_on_input_ignore_access,
-       run_on_input_ignore_access);
+       run_on_input_ignore_access,
+       "When the input fails its type check, re-checks it without access "
+       "checks and continues with a warning if that passes, instead of "
+       "aborting. Use it for input whose only problems are inaccessible "
+       "member references, for example when `MakePublicPass` will fix "
+       "them.");
   bind("external_check", external_check, external_check,
        "ON/OFF switch for dex code validation in external class and internal "
        "class hierarchy - no external class should be inheriting internal "
@@ -191,60 +328,151 @@ void IRTypeCheckerConfig::bind_config() {
 }
 
 void HasherConfig::bind_config() {
-  bind("run_after_each_pass", {}, run_after_each_pass);
+  bind("run_after_each_pass", {}, run_after_each_pass,
+       "Records hashes of code, registers, debug positions, and "
+       "signatures before the first pass and after each pass. Compare "
+       "runs to find the first stage with a different hash; "
+       "`--disable-dex-hasher` overrides this setting.");
 }
 
 void AssessorConfig::bind_config() {
-  bind("run_after_each_pass", run_after_each_pass, run_after_each_pass);
-  bind("run_initially", run_initially, run_initially);
-  bind("run_finally", run_finally, run_finally);
-  bind("run_sb_consistency", run_sb_consistency, run_sb_consistency);
+  bind("run_after_each_pass", run_after_each_pass, run_after_each_pass,
+       "Adds `~assessment~` metrics after every pass, including class "
+       "and method counts, estimated code size, and source-block "
+       "coverage. Use them to see what each pass changed, at the cost of "
+       "scanning the program after every pass.");
+  bind("run_initially", run_initially, run_initially,
+       "Measures the input program before the first pass runs and "
+       "records the results as `~PREassessment~` metrics of the first "
+       "pass, giving a baseline to compare the per-pass or final "
+       "assessments against. Source-block coverage is not included.");
+  bind("run_finally", run_finally, run_finally,
+       "Records the `~assessment~` metrics once, after the last pass, "
+       "without measuring every pass. Adds nothing when "
+       "`run_after_each_pass` is already on.");
+  bind("run_sb_consistency", run_sb_consistency, run_sb_consistency,
+       "Reports, in the `~consistency~check~violations` metric, source "
+       "blocks removed in a way that breaks the dominance relationships "
+       "recorded when `InsertSourceBlocksPass` ran. Needs "
+       "`run_after_each_pass` or `run_finally`, which run the check.");
 }
 
 void CheckUniqueDeobfuscatedNamesConfig::bind_config() {
-  bind("run_after_each_pass", run_after_each_pass, run_after_each_pass);
-  bind("run_initially", run_initially, run_initially);
-  bind("run_finally", run_finally, run_finally);
+  bind("run_after_each_pass", run_after_each_pass, run_after_each_pass,
+       "After each pass, aborts the build on duplicate deobfuscated "
+       "method or field names and reports which pass just ran.");
+  bind("run_initially", run_initially, run_initially,
+       "Aborts the build before any pass runs if two methods, or two "
+       "fields, of the input share a deobfuscated name.");
+  bind("run_finally", run_finally, run_finally,
+       "Aborts the build if two methods, or two fields, share a "
+       "deobfuscated name in the final program, checked once after all "
+       "passes and the final type check.");
 }
 
 void MethodProfileOrderingConfig::bind_config() {
   bind("method_sorting_allowlisted_substrings",
        method_sorting_allowlisted_substrings,
-       method_sorting_allowlisted_substrings);
-  bind("min_appear_percent", min_appear_percent, min_appear_percent);
+       method_sorting_allowlisted_substrings,
+       "Methods that the profiles leave unranked get a cold-start rank "
+       "if their deobfuscated name contains one of these strings, so "
+       "profile-based orderings place them with the cold-start code.");
+  bind("min_appear_percent", min_appear_percent, min_appear_percent,
+       "A method must appear in at least this percentage of an "
+       "interaction's profiled runs to qualify for primary layout. The "
+       "first qualifying interaction wins, with cold start first; "
+       "lowering the threshold gives more methods priority.");
   bind("second_min_appear_percent", second_min_appear_percent,
-       second_min_appear_percent);
+       second_min_appear_percent,
+       "Methods that meet this percentage but never qualify for primary "
+       "layout are placed after the primary groups. For profile-based "
+       "bytecode ordering, this fallback is inactive unless it is below "
+       "`min_appear_percent`.");
   bind("skip_similarity_reordering", skip_similarity_reordering,
-       skip_similarity_reordering);
+       skip_similarity_reordering,
+       "When code is ordered by method similarity, keeps every method of "
+       "a class that has a profile-placed method (judged by this "
+       "section's thresholds and substrings) at the front in its "
+       "existing order, and reorders only the remaining methods by "
+       "similarity. Has no effect when method profiles are missing.");
 }
 
 void MethodSimilarityOrderingConfig::bind_config() {
   bind("use_class_level_perf_sensitivity", use_class_level_perf_sensitivity,
-       use_class_level_perf_sensitivity);
+       use_class_level_perf_sensitivity,
+       "When code is ordered by method similarity, keeps every method of "
+       "a perf-sensitive class (such as the classes placed by the "
+       "cold-start class ordering) at the front in its existing order, "
+       "and reorders only the remaining methods. Can be combined with "
+       "`method_profile_order.skip_similarity_reordering`.");
   bind("use_compression_conscious_order", use_compression_conscious_order,
-       use_compression_conscious_order);
-  bind("disable", disable, disable);
-  bind("store_name_to_disable", store_name_to_disable, store_name_to_disable);
+       use_compression_conscious_order,
+       "When sorting by method similarity, groups methods using shared "
+       "byte sequences in their encoded code, rather than the default "
+       "greedy instruction comparison. Both aim to improve DEX "
+       "compression.");
+  bind("disable", disable, disable,
+       "While true, `method_similarity_order` in `bytecode_sort_mode` is "
+       "ignored. Set it to false to let that mode place methods with "
+       "similar code next to each other in each dex, to improve "
+       "compression of the APK.");
+  bind("store_name_to_disable", store_name_to_disable, store_name_to_disable,
+       "Skip similarity sorting for this DEX store. Other configured "
+       "sort modes still apply.");
 }
 
 void ProguardConfig::bind_config() {
-  bind("blocklist", blocklist, blocklist);
+  bind("blocklist", blocklist, blocklist,
+       "Removes input keep rules matching the class, member, and "
+       "modifier specifications in this ProGuard rule text. Matching "
+       "ignores spelling differences such as whitespace and can also "
+       "remove an input rule that uses a different keep command with the "
+       "same specifications.");
   bind("disable_default_blocklist", disable_default_blocklist,
-       disable_default_blocklist);
+       disable_default_blocklist,
+       "Stops Redex from automatically removing the broad resource-field "
+       "rule `-keepclassmembers class **.R$* { public static <fields>; "
+       "}` and `-keepnames class *`. Your explicit `blocklist` still "
+       "applies.");
   bind("fail_on_unknown_commands", fail_on_unknown_commands,
-       fail_on_unknown_commands);
+       fail_on_unknown_commands,
+       "Fails on stray text where a ProGuard command is expected, such "
+       "as a class specification with no `-keep` command. Unrecognized "
+       "options and unsupported commands such as `-if` are skipped "
+       "instead.");
   bind("frozen_basedirectory", frozen_basedirectory, frozen_basedirectory,
        "When set, ignore -basedirectory directives in the proguard "
        "configuration file and use the given value instead.");
 }
 
 void PassManagerConfig::bind_config() {
-  bind("pass_aliases", pass_aliases, pass_aliases);
-  bind("jemalloc_full_stats", jemalloc_full_stats, jemalloc_full_stats);
+  bind("pass_aliases", pass_aliases, pass_aliases,
+       "Maps alias names to registered pass names, so a pass can appear "
+       "in `redex.passes` under an alias (for example to run it twice "
+       "with different settings); each alias reads its own config "
+       "section named after the alias. Only passes that support cloning "
+       "can be aliased; others abort at startup.");
+  bind("jemalloc_full_stats", jemalloc_full_stats, jemalloc_full_stats,
+       "In Redex builds that use jemalloc, writes the allocator's full "
+       "statistics as JSON to `jemalloc.<pass>.<run>.json` in the `meta` "
+       "output directory after every pass, in addition to the summary "
+       "memory metrics. Has no effect in builds without jemalloc.");
   bind("check_pass_order_properties", check_pass_order_properties,
-       check_pass_order_properties);
-  bind("check_properties_deep", check_properties_deep, check_properties_deep);
-  bind("dump_mrefs", dump_mrefs, dump_mrefs);
+       check_pass_order_properties,
+       "Checks pass ordering before optimization and fails if a pass "
+       "would run without a required property or the final pipeline "
+       "would violate its declared requirements. This checks pass "
+       "declarations, not bytecode.");
+  bind("check_properties_deep", check_properties_deep, check_properties_deep,
+       "Checks the actual program before the first pass and after each "
+       "pass to verify expected properties, such as DEX reference "
+       "limits. This helps pinpoint violations but can add whole-program "
+       "scans.");
+  bind("dump_mrefs", dump_mrefs, dump_mrefs,
+       "From `InterDexPass` onward, records the distinct method "
+       "references in each main-store DEX and their sum after every "
+       "pass. Use the per-DEX counts to track headroom under the 64K "
+       "limit.");
 
   // This setting moved to its own config. Unbound keys are silently dropped by
   // Configurable, so without this an old config would keep parsing and quietly
@@ -299,9 +527,22 @@ void ViolationsTrackingConfig::bind_config() {
 }
 
 void ResourceConfig::bind_config() {
-  bind("customized_r_classes", {}, customized_r_classes);
-  bind("canonical_entry_types", {}, canonical_entry_types);
-  bind("sort_key_strings", false, sort_key_strings);
+  bind("customized_r_classes", {}, customized_r_classes,
+       "List exact DEX class descriptors, such as "
+       "`Lcom/example/ResourceIds;`, for custom resource ID holders. "
+       "Redex treats them like generated R classes when renumbering "
+       "resources, but allows extra methods.");
+  bind("canonical_entry_types", {}, canonical_entry_types,
+       "With `finalize_resource_table`, identical entry data within each "
+       "named APK resource type and configuration is stored once. For "
+       "app bundles, a non-empty list tells resource obfuscation to "
+       "enable deduplication in `BundleConfig.pb`, if present.");
+  bind("sort_key_strings", false, sort_key_strings,
+       "When the `finalize_resource_table` step rewrites an APK's "
+       "resource table, sorts each package's resource name (key) strings "
+       "in the order the Android runtime's binary search expects and "
+       "marks the pool as sorted, so name lookups can use binary search "
+       "instead of a linear scan. Has no effect on app bundles.");
 }
 
 void DexOutputConfig::bind_config() {
@@ -316,7 +557,11 @@ void DexOutputConfig::bind_config() {
        "complete in dex order.");
   always_assert_log(parallel_dex_writing_max_batch_size > 0,
                     "parallel_dex_writing_max_batch_size must be positive");
-  bind("write_class_sizes", write_class_sizes, write_class_sizes);
+  bind("write_class_sizes", write_class_sizes, write_class_sizes,
+       "Writes `meta/redex-class-sizes.csv` with each class's "
+       "deobfuscated name and the size in bytes of its encoded field and "
+       "method lists, excluding method code. Classes without class data "
+       "are omitted.");
   bind("write_method_sizes", write_method_sizes, write_method_sizes,
        "Record the authoritative post-lowering per-method code_item byte size "
        "into enhanced_dex_stats_t::method_size. Forced on by --emit-dexvt.");
@@ -341,8 +586,17 @@ void Dex2oatConfig::bind_config() {
 }
 
 void JarLoaderConfig::bind_config() {
-  bind("legacy_mode", legacy_mode, legacy_mode);
-  bind("allowed_prefixes", allowed_prefixes, allowed_prefixes);
+  bind("legacy_mode", legacy_mode, legacy_mode,
+       "For library JAR classes that duplicate app DEX classes, legacy "
+       "mode keeps the DEX definition unless the descriptor starts with "
+       "`Landroid` (including `androidx`). Turn it off to use "
+       "`allowed_prefixes` instead; duplicates on Redex's "
+       "duplicate-class allowlist bypass both policies.");
+  bind("allowed_prefixes", allowed_prefixes, allowed_prefixes,
+       "With `legacy_mode` off, allow library JAR classes to duplicate "
+       "app DEX classes whose descriptors start with these prefixes, "
+       "such as `Lcom/example/`. Redex keeps the DEX definition; an "
+       "empty list adds no exceptions to the duplicate check.");
 }
 
 void GlobalConfig::bind_config() {
@@ -355,91 +609,382 @@ void GlobalConfig::bind_config() {
   size_t size_t_param;
   Json::Value json_param;
   // Sorted alphabetically
-  bind("agg_method_stats_files", {}, string_vector_param);
-  bind("baseline_profile_agg_method_stats_files", {}, string_vector_param);
+  bind("agg_method_stats_files", {}, string_vector_param,
+       "CSV files with per-method execution statistics. Redex uses them "
+       "to identify frequently run code, order method bodies, and select "
+       "baseline profile entries. It retries unmatched rows after each "
+       "pass so they can match newly created methods.");
+  bind("baseline_profile_agg_method_stats_files", {}, string_vector_param,
+       "Adds CSVs in `agg_method_stats_files` format for baseline "
+       "profile generation. Redex looks here only when it cannot find "
+       "the requested interaction in the main profiles or an applicable "
+       "manual profile.");
   bind("agg_method_stats_ignore_split_methods", false, bool_param,
        "Never match split methods (names containing `$split$`) to method "
        "profile rows by name. Split names give a position, not the code, so "
        "the split with a given name can hold different code from the "
        "profiled one.");
-  bind("android_sdk_api_15_file", "", string_param);
-  bind("android_sdk_api_16_file", "", string_param);
-  bind("android_sdk_api_17_file", "", string_param);
-  bind("android_sdk_api_18_file", "", string_param);
-  bind("android_sdk_api_19_file", "", string_param);
-  bind("android_sdk_api_21_file", "", string_param);
-  bind("android_sdk_api_23_file", "", string_param);
-  bind("android_sdk_api_25_file", "", string_param);
-  bind("android_sdk_api_26_file", "", string_param);
-  bind("android_sdk_api_27_file", "", string_param);
-  bind("android_sdk_api_28_file", "", string_param);
-  bind("android_sdk_api_29_file", "", string_param);
-  bind("bytecode_sort_mode", {}, string_vector_param);
-  bind("class_frequencies", "", string_param);
-  bind("coldstart_classes", "", string_param);
-  bind("coldstart_methods_file", "", string_param);
-  bind("compute_xml_reachability", false, bool_param);
-  bind("deep_data_enabled_interactions", {}, string_vector_param);
-  bind("unused_keep_rule_abort", false, bool_param);
-  bind("debug_info_kind", "", string_param);
-  bind("default_class_frequencies", "", string_param);
-  bind("default_coldstart_classes", "", string_param);
-  bind("dex_output_buffer_size", size_t{64} * 1024 * 1024, size_t_param);
-  bind("disable_violation_fixes", false, bool_param);
-  bind("emit_class_method_info_map", false, bool_param);
-  bind("emit_dexvt", false, bool_param);
+  bind("android_sdk_api_15_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 15. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_16_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 16. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_17_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 17. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_18_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 18. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_19_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 19. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_21_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 21. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_23_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 23. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_25_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 25. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_26_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 26. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_27_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 27. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_28_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 28. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_29_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 29. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("bytecode_sort_mode", {}, string_vector_param,
+       "Orders method bodies within each output dex; earlier keys take "
+       "precedence. `class_order` follows class layout, `clinit_order` "
+       "puts static initializers first, `method_profiled_order` uses "
+       "method profile data, `method_coldstart_order` follows "
+       "`coldstart_methods_file`, and `method_similarity_order` groups "
+       "similar code for compression. Unrecognized keys, and an empty "
+       "list, sort by class, method name and signature.");
+  bind("class_frequencies", "", string_param,
+       "Supplies per-class usage frequencies for dex layout. List "
+       "space-separated interaction names on the first line, then one "
+       "`Lcom/foo/Bar;,n1 n2 ...` row per class, with one percentage per "
+       "interaction. With `InterDexPass.move_coldstart_classes`, include "
+       "`ColdStart` so Redex can move eligible classes toward the "
+       "interactions that use them more.");
+  bind("coldstart_classes", "", string_param,
+       "Lists classes in startup order as whitespace-separated entries "
+       "such as `com/foo/Bar.class`. `InterDexPass` uses the list to "
+       "guide dex layout, and baseline profile generation can use it to "
+       "identify startup classes. Redex translates the names through "
+       "`proguard_map`.");
+  bind("coldstart_methods_file", "", string_param,
+       "Lists method descriptors in startup order, separated by "
+       "whitespace, for example `Lcom/foo/Bar;.run:()V`. Use "
+       "`bytecode_sort_mode` with `method_coldstart_order` to place "
+       "listed methods first, or `SortRemainingClassesPass` with "
+       "`sort_for_speed` to guide class layout. Both ignore unknown "
+       "methods and reject duplicate definitions in the list.");
+  bind("compute_xml_reachability", false, bool_param,
+       "Keeps classes and methods that Android can load or call through "
+       "the manifest or layout XML, including views and "
+       "`android:onClick` handlers. This is on unless explicitly set to "
+       "false and requires an unpacked app directory (`apk_dir`).");
+  bind("deep_data_enabled_interactions", {}, string_vector_param,
+       "Filters the method and block profiles that `redex.py` reads from "
+       "`--packed-profiles` by interaction name. When "
+       "`--baseline-profile-config` is supplied, method profiles needed "
+       "by it are passed through as well. An empty list does not filter, "
+       "and `--deep-data-enabled-interactions` overrides it.");
+  bind("unused_keep_rule_abort", false, bool_param,
+       "Fails the run and lists any keep rules that Redex reports as "
+       "unused. Use it to catch stale rules early.");
+  bind("debug_info_kind", "", string_param,
+       "Empty or `no_custom_symbolication` keeps the original line "
+       "numbers, which can be misleading for inlined code. "
+       "`per_method_debug` writes remapped positions, while "
+       "`no_positions` omits them from the dex and writes a separate "
+       "map. `iodi` and `iodi2` use instruction offsets so methods can "
+       "share debug data and reduce dex size.");
+  bind("default_class_frequencies", "", string_param,
+       "Fallback for `class_frequencies`, used only when "
+       "`class_frequencies` is empty, so a per-build value can override "
+       "one configured by default.");
+  bind("default_coldstart_classes", "", string_param,
+       "Fallback for `coldstart_classes`, used only when "
+       "`coldstart_classes` is empty, so a per-build value can override "
+       "one configured by default.");
+  bind("dex_output_buffer_size", size_t{64} * 1024 * 1024, size_t_param,
+       "Sets the size limit in bytes for each output dex. Redex aborts "
+       "if a dex reaches the limit, so raise it only if a single dex "
+       "needs more room. `bytecode_debugger` doubles the effective "
+       "limit.");
+  bind("disable_violation_fixes", false, bool_param,
+       "Stops several optimizations from updating block-level execution "
+       "counts when they generate or reroute code. Use this to compare "
+       "profile-guided optimization with and without those updates.");
+  bind("emit_class_method_info_map", false, bool_param,
+       "Writes `redex-class-method-info-map.txt` in the metadata "
+       "directory. It lists original and output names, method counts per "
+       "class, and each method's instruction size in 16-bit code units, "
+       "so you can see which methods account for the most bytecode.");
+  bind("emit_dexvt", false, bool_param,
+       "Writes newline-delimited JSON and companion files for inspecting "
+       "optimized code offline. The export includes method disassembly "
+       "before instruction lowering, final code sizes, profile data, "
+       "callers, and class and field records.");
   bind("iodi_layer_mode", "full", string_param,
        "IODI layer mode. One of \"full\", \"skip-layer-0-at-api-26\" or "
        "\"always-skip-layer-0\"");
-  bind("force_single_dex", false, bool_param);
-  bind("emit_incoming_hashes", false, bool_param);
-  bind("emit_outgoing_hashes", false, bool_param);
+  bind("force_single_dex", false, bool_param,
+       "Combines the input dex files into one before the passes run. "
+       "InterDex then keeps everything in that one dex instead of "
+       "splitting it to stay under dex reference limits, so writing the "
+       "result fails if it does not fit.");
+  bind("emit_incoming_hashes", false, bool_param,
+       "Writes class, field and method hashes to "
+       "`meta/incoming_hashes.txt` before optimization passes run. "
+       "Compare reports to spot input changes, not to prove two inputs "
+       "are identical.");
+  bind("emit_outgoing_hashes", false, bool_param,
+       "Writes class, field and method hashes to "
+       "`meta/outgoing_hashes.txt` after the optimization passes. "
+       "Compare reports to spot changes in optimized code before it is "
+       "written to dex.");
   bind("enable_check_cast_value_preservation", false, bool_param,
        "When true, constant propagation keeps a `check-cast` operand's value "
        "across the cast, instead of carrying only null");
   bind("enable_param_exit_value_summary", false, bool_param,
        "When true, infer a per-parameter exit-value summary via IPCP and use "
        "it to refine no-throw facts on statically-dispatched invoke edges");
-  bind("ignore_no_keep_rules", {}, bool_param);
-  bind("instruction_size_bitwidth_limit", 0u, uint32_param);
-  bind("instrument_pass_enabled", false, bool_param);
-  bind("json_serde_supercls", {}, string_vector_param);
-  bind("keep_all_annotation_classes", true, bool_param);
-  bind("record_accessed_rules", true, bool_param);
+  bind("ignore_no_keep_rules", {}, bool_param,
+       "By default Redex refuses to run, with an error, when the "
+       "ProGuard configuration contains no keep rules at all, because "
+       "without them it cannot tell which code is reached by reflection "
+       "or from outside the app. Set this to run anyway, e.g. for test "
+       "inputs or apps whose entry points are all kept by other means.");
+  bind("instruction_size_bitwidth_limit", 0u, uint32_param,
+       "When nonzero (valid values 0 to 31), Redex aborts while writing "
+       "the output if any method's encoded code item -- header, "
+       "instructions, try entries and handler tables, in bytes -- "
+       "exceeds 2 to the power of this value. A guard for consumers that "
+       "cannot handle large methods; 0 disables the check.");
+  bind("instrument_pass_enabled", false, bool_param,
+       "Enables tracing and profiling in `InstrumentPass`. Unlike "
+       "`--enable-instrument-pass`, this does not tell other passes that "
+       "the build is instrumented.");
+  bind("json_serde_supercls", {}, string_vector_param,
+       "Lists base class descriptors for generated JSON serializers and "
+       "deserializers. Redex excludes subclasses of those bases from a "
+       "rewrite that changes the return types of methods that never "
+       "return.");
+  bind("keep_all_annotation_classes", true, bool_param,
+       "Protects every annotation class from removal and renaming unless "
+       "a keep rule explicitly allows it; their members are not covered. "
+       "Set to false to let unused annotation types be removed and "
+       "renamed.");
+  bind("record_accessed_rules", true, bool_param,
+       "Writes sorted ProGuard rule reports to "
+       "`meta/redex-used-proguard-rules.txt` and "
+       "`meta/redex-unused-proguard-rules.txt`, covering keep rules and "
+       "`-assumenosideeffects` and `-assumevalues`. Use the unused "
+       "report to investigate stale rules.");
   bind("keep_methods", {}, string_vector_param);
-  bind("keep_packages", {}, string_vector_param);
-  bind("lower_with_cfg", {}, bool_param);
-  bind("mem_stats", true, bool_param);
-  bind("mem_stats_per_pass", true, bool_param);
-  bind("min_sdk_override", 0, int64_param);
-  bind("no_optimizations_annotations", {}, string_vector_param);
-  bind("no_optimizations_blocklist", {}, string_vector_param);
-  bind("preserve_count_integrity", false, bool_param);
-  bind("preserve_input_dexes", {}, bool_param);
-  bind("proguard_map", "", string_param);
-  bind("prune_unexported_components", {}, string_vector_param);
-  bind("pure_methods", {}, string_vector_param);
-  bind("finalish_field_names", {}, string_vector_param);
-  bind("record_keep_reasons", {}, bool_param);
-  bind("dump_keep_reasons", {}, bool_param);
-  bind("dump_proguard_lens", false, bool_param);
-  bind("string_sort_mode", "", string_param);
-  bind("write_cfg_each_pass", false, bool_param);
-  bind("dump_cfg_classes", "", string_param);
-  bind("slow_invariants_debug", false, bool_param);
+  bind("keep_packages", {}, string_vector_param,
+       "Lists class descriptor prefixes, such as `Lcom/example/json/`, "
+       "whose matching classes and subclasses Redex treats as referenced "
+       "by name. With `relaxed_keep_class_members`, this can let member "
+       "keep rules still keep instance members of a reachable matching "
+       "class. Use keep rules to protect the classes themselves.");
+  bind("lower_with_cfg", {}, bool_param,
+       "Just before instruction lowering, rebuilds and re-linearizes "
+       "every method's control-flow graph once more, which removes empty "
+       "blocks (a block holding only a `goto`) that dex2oat on Android "
+       "6.0 is known to compile into bogus machine code. The code treats "
+       "an unset key as true, so this runs unless explicitly set to "
+       "false.");
+  bind("mem_stats", true, bool_param,
+       "On Linux, records peak and current resident memory in bytes at "
+       "the end of each pass, along with changes since the pass started. "
+       "Enabling `STATS` tracing also turns on collection and prints the "
+       "measurements.");
+  bind("mem_stats_per_pass", true, bool_param,
+       "When memory collection is enabled, Redex tries to reset the "
+       "Linux peak resident memory counter before each pass and selected "
+       "output stages. Disable this to keep the whole-run peak.");
+  bind("min_sdk_override", 0, int64_param,
+       "A positive Android API level that Redex uses instead of the "
+       "manifest's `minSdkVersion` when deciding which platform APIs and "
+       "runtime behavior it may rely on. Use only a level the app really "
+       "supports; 0 or a negative value keeps the detected level.");
+  bind("no_optimizations_annotations", {}, string_vector_param,
+       "Lists annotation descriptors such as "
+       "`Lcom/example/DoNotOptimize;`. Redex marks methods carrying one "
+       "to be skipped by optimizations such as inlining into those "
+       "methods; annotating a class does not mark its methods.");
+  bind("no_optimizations_blocklist", {}, string_vector_param,
+       "Lists class descriptor prefixes such as `Lcom/example/legacy/`. "
+       "Methods in matching classes and their subclasses are marked to "
+       "be skipped by optimizations such as inlining into those methods.");
+  bind("preserve_count_integrity", false, bool_param,
+       "Use this with block-level profiles that contain execution "
+       "counts. When supported rewrites copy or combine blocks, Redex "
+       "apportions or adds counts instead of treating them like hot/cold "
+       "markers.");
+  bind("preserve_input_dexes", {}, bool_param,
+       "Runs the passes but skips writing optimized dex files, so "
+       "`redex.py` keeps the original dex files when repackaging. Use "
+       "this to collect reports without replacing the app's bytecode; "
+       "resource passes can still change the package.");
+  bind("proguard_map", "", string_param,
+       "Path to the ProGuard-style mapping file for already obfuscated "
+       "input. Redex uses the original names for keep-rule matching and "
+       "reports where the map provides them, and fails if the specified "
+       "file cannot be opened.");
+  bind("prune_unexported_components", {}, string_vector_param,
+       "List `activity`, `activity-alias`, or both to let Redex remove "
+       "unused target classes of those manifest entries that are not "
+       "exported and have no intent filters. These classes are not "
+       "renamed and their manifest entries stay in place. The setting "
+       "only applies when XML reachability is enabled for the unpacked "
+       "app.");
+  bind("pure_methods", {}, string_vector_param,
+       "Lists full method descriptors, such as "
+       "`Lcom/example/Util;.hash:(Ljava/lang/String;)I`, for calls Redex "
+       "may remove if unused or reuse if repeated. List only methods "
+       "with no observable side effects whose results depend solely on "
+       "their arguments.");
+  bind("finalish_field_names", {}, string_vector_param,
+       "Lists simple field names, such as `mValue`, whose reads Redex "
+       "may reuse across calls during common-subexpression elimination. "
+       "A name applies across classes, so list it only if matching "
+       "fields are not reassigned after initialization.");
+  bind("record_keep_reasons", {}, bool_param,
+       "Records which keep rules and entry-point checks marked classes, "
+       "methods, and fields. Enable it with `dump_keep_reasons` or "
+       "`dump_proguard_lens` to see why Redex kept a definition.");
+  bind("dump_keep_reasons", {}, bool_param,
+       "Writes `redex-keep-reasons.txt` in the metadata directory so you "
+       "can see why classes, methods, and fields were marked to keep "
+       "before optimization. Requires `record_keep_reasons`.");
+  bind("dump_proguard_lens", false, bool_param,
+       "Writes two JSON reports in the metadata directory to help "
+       "explain why code was kept or removed. "
+       "`redex-proguard-lens-initial.json` shows keep and assume rule "
+       "matches, parser warnings, and the initial state of classes and "
+       "members; `redex-proguard-lens-final.json` shows names and keep "
+       "state after the passes. Enable `record_keep_reasons` for "
+       "per-item explanations.");
+  bind("string_sort_mode", "", string_param,
+       "Changes where string data sits in each dex, not the sorted "
+       "string ID table. `class_order` puts type and static-initializer "
+       "strings ahead of other method strings for locality; "
+       "`class_strings` puts class descriptors first. Other values use "
+       "the normal sorted layout.");
+  bind("write_cfg_each_pass", false, bool_param,
+       "With `dump_cfg_classes` set, saves the accumulated control-flow "
+       "graph dump to `meta/redex-cfg-dumps.cfg` after each pass instead "
+       "of waiting until the end. This lets you inspect earlier passes "
+       "when a later pass fails.");
+  bind("dump_cfg_classes", "", string_param,
+       "Give class descriptors back to back, such as "
+       "`Lcom/foo/Bar;Lcom/foo/Baz;`, to trace how passes change their "
+       "methods. Redex writes `redex-cfg-dumps.cfg` in c1visualizer "
+       "format in the metadata directory. Set `write_cfg_each_pass` to "
+       "save the report as the run progresses.");
+  bind("slow_invariants_debug", false, bool_param,
+       "Enables extra checks on method references, control-flow graphs, "
+       "and some pass results. Use it to diagnose Redex failures; the "
+       "extra checks can slow the run.");
   bind("insert_remarks", false, bool_param);
   // Enabled for ease of testing, apps expected to opt-out
   bind("enable_bleeding_edge_app_bundle_support", true, bool_param);
-  bind("no_devirtualize_annos", {}, string_vector_param);
-  bind("create_init_class_insns", true, bool_param);
-  bind("finalize_resource_table", false, bool_param);
-  bind("check_required_resources", {}, string_vector_param);
-  bind("update_method_profiles_stats", false, bool_param);
-  bind("complement_betamap_with_method_profiles_symbols", "", string_param);
-  bind("recognize_betamap_coldstart_pct_marker", false, bool_param);
-  bind("baseline_profile", {}, json_param);
-  bind("baseline_profile_config", "", string_param);
-  bind("preprocessed_baseline_profile_directory", "", string_param);
+  bind("no_devirtualize_annos", {}, string_vector_param,
+       "Lists annotation descriptors such as "
+       "`Lcom/example/DoNotStaticize;`. `MethodDevirtualizationPass` "
+       "will not make annotated methods static, and "
+       "`RemoveUnusedArgsPass` will not change signatures in their "
+       "override groups.");
+  bind("create_init_class_insns", true, bool_param,
+       "Preserves class initialization when optimizations remove a "
+       "trigger such as a static field read. Setting it to false lets "
+       "those optimizations drop the trigger, which can delay or skip "
+       "side effects from the static initializer.");
+  bind("finalize_resource_table", false, bool_param,
+       "After all passes, rewrites `resources.arsc` once to drop global "
+       "strings and per-package key strings that no resource entry "
+       "references any more, such as those left behind by passes that "
+       "remove resources or shorten names. It needs `apk_dir` and leaves "
+       "the proto resource tables of app bundles unchanged. It is also "
+       "the step that applies `resources.sort_key_strings`.");
+  bind("check_required_resources", {}, string_vector_param,
+       "Resource entry names (bare names such as `app_name`, without "
+       "package or type) that must exist in the app's resource table. "
+       "Redex checks them before running passes and again after writing "
+       "the final resources, and aborts if any is missing, guarding "
+       "against resource removal deleting something the app looks up at "
+       "runtime.");
+  bind("update_method_profiles_stats", false, bool_param,
+       "Carries method profile data to replacements made by class "
+       "merging and to the methods that survive duplicate removal in "
+       "`VirtualMergingPass`. It adds call counts and keeps the earliest "
+       "profile order, so later profile-guided passes can still see "
+       "those calls.");
+  bind("complement_betamap_with_method_profiles_symbols", "", string_param,
+       "Adds classes from the `ColdStart` method profile to the "
+       "`coldstart_classes` list, inserting them before the list's "
+       "`ColdStart20PctEnd` and `ColdStart1PctEnd` markers. `all` "
+       "considers methods seen in at least 1% of cold starts, `anon` "
+       "limits this to likely anonymous classes, and `all-20pct` uses "
+       "only methods seen in at least 20%. Empty or `disabled` leaves "
+       "the list unchanged.");
+  bind("recognize_betamap_coldstart_pct_marker", false, bool_param,
+       "When class merging groups classes by `coldstart_classes`, use "
+       "`ColdStart20PctEnd` and `ColdStart1PctEnd` as additional group "
+       "boundaries. This keeps more startup groups separate without "
+       "making the markers dex boundaries.");
+  bind("baseline_profile", {}, json_param,
+       "Maps baseline profile names to settings such as which recorded "
+       "interactions to use and which manual profile files to include. A "
+       "non-empty object must contain `default`. A directory set in "
+       "`baseline_profile_config` takes precedence.");
+  bind("baseline_profile_config", "", string_param,
+       "Directory containing `baseline_profile_configs.json`, which has "
+       "the same structure as `baseline_profile` and replaces it when "
+       "set. File names in each entry's `manual_profiles` are resolved "
+       "relative to this directory.");
+  bind("preprocessed_baseline_profile_directory", "", string_param,
+       "Directory of class lists for `ArtProfileWriterPass`, named "
+       "`<config>-baseline-profile.txt` (`manual-baseline-profile.txt` "
+       "for the manual profile). List one original class descriptor per "
+       "line to add classes to the corresponding ART profile.");
   bind("evaluate_package_name", true, bool_param,
        "When true, AndroidManifest.xml will be consulted for the application "
        "package name, and applied during constant propagation.");

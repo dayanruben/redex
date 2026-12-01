@@ -136,6 +136,12 @@ class Value {
   // (`IntegralType::exact_type`); for any other, a type that holds every
   // contribution in every merge order (`accepts_argument`). Else nullptr.
   const DexType* exact() const;
+  // Whether the type of some reference that contributes holds `t` as ART's
+  // verifier assigns references: `Object` or an interface holds every
+  // reference, any other type only its subtypes. ART's merge of the
+  // contributions is at or above each of them, so it then holds `t` too. False
+  // when a contribution is unknown.
+  bool some_reference_holds(const DexType* t) const;
 
  private:
   friend bool accepts_argument(const DexType* parameter, const Value& passed);
@@ -243,6 +249,26 @@ std::optional<const DexType*> declare_parameter_preferring_supply(
 // holds them in every merge order.
 const DexType* declare_result(const Value& returned);
 
+// Whether ART's verifier provably rejects a reference of static type `value`
+// where a use requires `required`. The verifier accepts any reference where
+// an interface or `java.lang.Object` is required, so only a required class or
+// array can be unmet, and this answers only for a class. A false
+// `type::check_cast(value, required)` proves the rejection when that class is
+// defined in the app, or when it is external and every class and interface
+// `value` inherits from has a definition. Otherwise a missing definition may
+// hide that `value` is a subclass. A null, primitive or array `required`, or a
+// class with no definition, proves nothing here: the answer is false. `value`
+// is a reference type.
+bool provably_unassignable(const DexType* value, const DexType* required);
+
+// Whether ART's verifier holds a register of type `t` to a reference type
+// narrower than `java.lang.Object`, so that writing a wider reference to the
+// register may break a use verified against `t`. ART treats an interface type
+// like `Object` where it assigns and merges references, so `Object` and
+// interfaces are not narrower. Any other class or array is, a class with no
+// definition included. False for a null or primitive `t`.
+bool is_narrower_than_object(const DexType* t);
+
 } // namespace art
 
 // Instructions of a method that a candidate covers.
@@ -305,6 +331,10 @@ class OutlinerTypeAnalysis {
       const sparta::PatriciaTreeSet<IRInstruction*>& seeds,
       const Membership& scope);
 
+  // The definitions of each register that reach `anchor`, through moves.
+  const reaching_defs::Environment& reaching_defs_at(
+      const IRInstruction* anchor);
+
   // The definitions of `reg` that reach `anchor`, through moves.
   sparta::PatriciaTreeSet<IRInstruction*> defs_at(const IRInstruction* anchor,
                                                   reg_t reg);
@@ -351,6 +381,11 @@ class OutlinerTypeAnalysis {
   // to `I[]`, which ART merges to `Object[]`.
   const DexType* array_type_at(const IRInstruction* insn, reg_t reg);
 
+  // The instructions that produce the values `insns` write. A move or
+  // move-result stands for the definitions that reach it, looking through
+  // moves. Any other instruction is its own definition, including one without
+  // a dest such as `const-string`. Returns nullopt when a reaching-definition
+  // set is unknown.
   std::optional<UnorderedSet<const IRInstruction*>> get_defs(
       const UnorderedSet<const IRInstruction*>& insns);
 

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <optional>
 #include <variant>
+#include <vector>
 
 #include "ControlFlow.h"
 #include "DeterministicContainers.h"
@@ -80,11 +81,13 @@ struct NetSavingInput {
   struct Suffix {
     bool returns_value;
   };
-  // A region: the call block invokes the split and jumps back to the
-  // continuation, where the host resumes. `plan` says how the host's switch is
-  // edited.
+  // A region: call blocks invoke the split and jump back into the host as
+  // `plan` says, one call block per distinct continuation for per-case exits.
   struct Region {
     const RegionPlan& plan;
+    // For a multi-exit plan, the exit index that each of the split's return
+    // blocks returns, one entry per block. Empty for any other plan.
+    std::vector<size_t> selectors;
   };
   std::variant<Suffix, Region> split;
   // The switch whose cases the split takes, for a split with several entries.
@@ -105,7 +108,7 @@ struct NetSavingInput {
   // copies while the host keeps it.
   size_t evicted;
   size_t duplicated;
-  // The return sites the split adds to the dex.
+  // The return blocks the split is emitted with, one return each.
   size_t return_sites;
   // The arguments the launchpad passes, and the registers they take in the
   // invoke.

@@ -48,8 +48,15 @@ constexpr const char* METRIC_MAX_ITERATIONS = "num_max_iterations";
 } // namespace
 
 void CommonSubexpressionEliminationPass::bind_config() {
-  bind("debug", false, m_debug);
-  bind("runtime_assertions", false, m_runtime_assertions);
+  bind("debug", false, m_debug,
+       "Processes methods on one thread so this pass's method traces are "
+       "easier to follow. This can slow the pass down without changing "
+       "which optimizations it applies.");
+  bind("runtime_assertions", false, m_runtime_assertions,
+       "For testing, compares selected redundant results with the values "
+       "CSE would reuse and throws `NullPointerException` on a mismatch. "
+       "The checked computations stay in the app; floating-point results "
+       "and replacements that reload a literal are not checked.");
 }
 
 void CommonSubexpressionEliminationPass::run_pass(DexStoresVector& stores,
@@ -66,8 +73,8 @@ void CommonSubexpressionEliminationPass::run_pass(DexStoresVector& stores,
   insert_unordered_iterable(pure_methods, immutable_getters);
 
   UnorderedSet<const DexField*> finalish_fields;
-  auto shared_state = SharedState(
-      pure_methods, conf.get_finalish_field_names(), finalish_fields);
+  auto shared_state = SharedState(pure_methods, conf.get_finalish_field_names(),
+                                  finalish_fields);
   method::ClInitHasNoSideEffectsPredicate clinit_has_no_side_effects =
       [&](const DexType* type) {
         return init_classes_with_side_effects.refine(type) == nullptr;
@@ -112,8 +119,8 @@ void CommonSubexpressionEliminationPass::run_pass(DexStoresVector& stores,
                                     shared_state.get_pure_methods(),
                                     shared_state.get_method_override_graph(),
                                     /* may_allocate_registers */ true);
-          local_dce.dce(
-              code, /* normalize_new_instances */ true, method->get_class());
+          local_dce.dce(code, /* normalize_new_instances */ true,
+                        method->get_class());
 
           if (traceEnabled(CSE, 5)) {
             TRACE(CSE, 5, "[CSE] end of iteration:\n%s", SHOW(code->cfg()));

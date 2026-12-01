@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -64,7 +66,157 @@ struct Config {
 
   // Master switch for cold-region outlining. When false,
   // MethodSplittingPass runs suffix splitting only.
+  // A region is admitted only if its net saving is positive, and regions are
+  // ranked by that net: `net = W*(SAVED - ADDED_ccuc) - dex_added`, with W =
+  // `net_oat_weight` below. A region on a host that is not
+  // baseline-profile-compiled would save no compiled code, so it is refused
+  // (`Scoring_HostUncompiled`) before it is typed or evaluated.
   bool enable_region_splitting{false};
+  // Size floor of a REGION split: the code units it takes out of the host. Code
+  // the split copies while the host keeps it does not count. This floor is
+  // separate from the suffix floors (`min_hot_cold_split_size`), so tuning it
+  // leaves those floors alone, though a region it refuses no longer competes
+  // with overlapping suffixes. Cold regions in compiled/hot methods are the
+  // `compiled_code_units_cold` (OAT) lever; lowering this floor admits smaller
+  // such regions.
+  //
+  // Judge it on the terminal metric,
+  // `ArtProfileWriterPass.profile_default_compiled_code_units_cold` (ccuc), not
+  // on the code units emitted regions take. Those add up over every splitting
+  // iteration and ignore the call blocks added back into the compiled host, so
+  // they always favour a lower floor.
+  uint64_t min_region_evicted_code_units{24};
+  // The code units a host must keep for a region to be split out of it.
+  uint64_t min_region_remaining_code_units{24};
+  // Let a region return its single result when that value is WIDE
+  // (long/double). The split returns it with `return-wide`, and the call block
+  // stores it into the register PAIR (lo_reg, lo_reg+1) with
+  // `move-result-wide`. The register-class scan also refuses the region when
+  // code outside it reads the high half apart from the pair, or overwrites it
+  // before a use of the pair.
+  bool region_wide_result{true};
+  // Switch group aggregation. Cold region closures that share a switch
+  // predecessor and a continuation block, and have at most one result, also
+  // form one combined candidate, a switch group. Its split dispatches on a
+  // copy of the switch, so its cases pay for one split method and one call
+  // block instead of `net_cu_method_metadata` plus a call block each.
+  // In selection the group competes with each case's own region, and the
+  // larger net saving wins.
+  // Cases with one result return it in the same register, and the split's
+  // return type is the join of what each case leaves there
+  // (`region_live_out_supply`). Cases that share only a switch predecessor,
+  // not a continuation, are handled by `region_aggregation_different_rejoin`.
+  bool region_aggregation{true};
+
+  // Aggregate cold switch cases that share a switch predecessor but continue
+  // at different blocks. `region_aggregation` needs one shared continuation so
+  // that one call block serves every case; this flag instead gives each
+  // continuation its own call block (`invoke split(selector); goto` that
+  // block). The dispatch value is the switch's own selector, already live, so
+  // nothing is synthesized (grouping the cold arms of an `if` would need a
+  // synthesized one). Only cases that return no value are grouped this way.
+  // Requires `region_aggregation`.
+  bool region_aggregation_different_rejoin{true};
+  // Lets a region return two or more results: values the host may take back
+  // as `int`s in an `int[]`, or `float` values in a `float[]`. The call block
+  // unpacks the array into the host's registers. Such a region is never part
+  // of a switch group. The net saving charges the packing and unpacking, so a
+  // region is taken only when the code it evicts pays for them.
+  bool region_multi_primitive_array{true};
+  // Lets a region whose two or more results are all references return them
+  // in an `Object[]`. The call block loads each element back and casts it to
+  // its precise type, unless that type is `java.lang.Object`. The casts put
+  // code back into the compiled host, so `split_net_saving` charges a
+  // `check-cast` for each element the call block casts (see `Unpack`), and a
+  // region is taken only when its eviction pays for them.
+  bool region_multi_object_array{true};
+  // Lets a region return two or more results in an `Object[]` when no other
+  // array can carry them: a mix of primitives and references, or primitives
+  // that cannot share one primitive array. An `int` with a `float` cannot. A
+  // `boolean`, `byte`, `char` or `short` result goes into an `int[]` when
+  // storing it back as `int` widens no register (`primitive_array_element`),
+  // and is boxed only otherwise. The split boxes each primitive into its
+  // wrapper (`Integer.valueOf` etc.); the call block casts each reference back
+  // and unboxes each primitive (`intValue` etc.). The casts and unbox calls
+  // put code back into the compiled host, and the box calls add dex code to
+  // the split. `split_net_saving` charges both, and a region is taken only
+  // when its eviction pays for them.
+  bool region_multi_boxed_array{true};
+  // Lets a region whose two or more results are all `long` return them in a
+  // `long[]`, and one whose results are all `double` in a `double[]`. The
+  // split stores them with `aput-wide`, and the call block loads them back
+  // with `aget-wide`. A mixture holding a wide value is refused, because
+  // boxing has no wide path. Independent of `region_wide_result`: each way of
+  // returning values has its own flag.
+  bool region_multi_wide_array{true};
+  // The most values a region may return through an array. A region with more
+  // results is refused. Within the cap, the net saving decides whether a
+  // region pays. Must be at least 2 while any array return is enabled.
+  uint32_t max_region_outputs{6};
+  // Lets discovery also take a cold region that leaves for two or more
+  // different continuation blocks, which a single-exit region cannot express.
+  // The split returns the index of the exit it left by, and the call block
+  // branches on it (an `if` for two exits, a `switch` for more) to that
+  // continuation. Only a region that defines no value live at any exit
+  // qualifies. A head whose grown region has one exit takes the single-exit
+  // path.
+  bool region_multiple_exits{true};
+  // The most continuations a multi-exit region may have; a region with more is
+  // not taken. At least 2 while `region_multiple_exits` is on.
+  uint32_t max_region_exits{3};
+
+  // Let a region take cold code under a `try` together with the handler it
+  // throws to.
+  //
+  // Without this flag a region may take no block with a throw edge, in or out.
+  // Only a throw edge that crosses the region boundary is unsafe: a throw out
+  // of the split would leave the host's handler reading pre-region values,
+  // since the region's register writes happened in the split's frame. A throw
+  // edge with both ends inside the region stays inside the split.
+  //
+  // With this flag, that per-block refusal is replaced by a check of the
+  // grown region (`throw_edge_crosses`). A region with several exits applies
+  // it in the shrink that enforces single entry; a region with one exit that a
+  // throw edge crosses is refused.
+  bool region_try_with_handler{true};
+
+  // Let a region take a cold loop.
+  //
+  // `ReducedControlFlowGraph` collapses each loop (strongly connected
+  // component) into one node. Without this flag a region may take only nodes of
+  // exactly one cfg block, so every cold loop of two or more blocks is refused
+  // before anything else is considered. (A self-loop is a single block and
+  // splits without this flag.)
+  //
+  // A region takes a node of several blocks whole only if it may take every
+  // block in it, and its continuation then lies past the node. Under
+  // `region_hot_loop_interior`, a node a region may not take whole is taken
+  // block by block (see `RegionUnits`): a region may then take some blocks of
+  // that loop without its cycle, and a cycle among those blocks, such as a cold
+  // loop nested in a hot loop, only with this flag on. For a single-block node
+  // this changes nothing.
+  //
+  // A loop entered at more than one block (an irreducible cycle) is never a
+  // region's head: there is no single block for the split to start at. A region
+  // entered elsewhere may still take such a loop whole, since none of its
+  // entries is then a way into the region.
+  bool region_cyclic{true};
+
+  // Find cold regions inside a hot loop.
+  //
+  // The reduced CFG collapses each loop into one node, hot if any of its blocks
+  // is hot. A loop with one cold branch, such as error handling on a hot path,
+  // is then a single hot node, and nothing inside it is a candidate.
+  //
+  // Under this flag hotness is judged per cfg block rather than per node, and a
+  // cold block of a hot loop can be a region's head. A loop that a region may
+  // not take whole, hot or cold, is then taken block by block (see
+  // `RegionUnits`).
+  //
+  // Taking part of a loop does not cut its cycle: the back edge stays in the
+  // host, which calls the split on each iteration that enters the region. The
+  // single-entry check is what makes this sound, not whole-node membership.
+  bool region_hot_loop_interior{true};
 
   // Size floor for sub-floor suffix candidates: each suffix net gate lowers
   // both size floors of its kind to this value where it is lower.
@@ -123,14 +275,72 @@ struct Config {
   float net_oat_weight{5.5f};
 
   // Refuses a configuration no run may use. Config is untrusted input, so the
-  // checks run in opt builds too.
-  void validate() const {
-    // The weight multiplies every net saving: an infinite one makes them NaN or
-    // infinite and breaks the ranking.
-    always_assert_log(std::isfinite(net_oat_weight) && net_oat_weight > 0,
-                      "net_oat_weight must be finite and positive, got %f",
-                      static_cast<double>(net_oat_weight));
-  }
+  // checks run in opt builds too. Region capability rules apply only while
+  // `enable_region_splitting` is on.
+  void validate() const;
 };
+
+// The ways a region can return two or more values. Each packs the values into
+// one array and has its own flag. With every flag off, a region returns at most
+// one value.
+enum class ArrayTier : uint8_t { Primitive, Object, Boxed, Wide };
+
+struct ArrayTierFlag {
+  ArrayTier tier;
+  bool Config::* flag;
+};
+
+// The flag that turns on each kind of array return. Every check of a kind
+// reads its flag through this table (`is_array_tier_enabled`).
+inline constexpr auto kArrayTierFlags = std::to_array<ArrayTierFlag>({
+    {ArrayTier::Primitive, &Config::region_multi_primitive_array},
+    {ArrayTier::Object, &Config::region_multi_object_array},
+    {ArrayTier::Boxed, &Config::region_multi_boxed_array},
+    {ArrayTier::Wide, &Config::region_multi_wide_array},
+});
+
+inline bool is_array_tier_enabled(const Config& config, ArrayTier tier) {
+  for (const auto& row : kArrayTierFlags) {
+    if (row.tier == tier) {
+      return config.*row.flag;
+    }
+  }
+  not_reached();
+}
+
+inline bool is_any_array_tier_enabled(const Config& config) {
+  return std::any_of(
+      kArrayTierFlags.begin(), kArrayTierFlags.end(),
+      [&](const ArrayTierFlag& row) { return config.*row.flag; });
+}
+
+// The most results a region may return to its host: one when no array return
+// is enabled, else `max_region_outputs`, which `validate` requires to be at
+// least 2.
+inline size_t max_marshalable_live_outs(const Config& config) {
+  return is_any_array_tier_enabled(config) ? config.max_region_outputs : 1;
+}
+
+inline void Config::validate() const {
+  // The weight multiplies every net saving: an infinite one makes them NaN or
+  // infinite and breaks the ranking.
+  always_assert_log(std::isfinite(net_oat_weight) && net_oat_weight > 0,
+                    "net_oat_weight must be finite and positive, got %f",
+                    static_cast<double>(net_oat_weight));
+  if (!enable_region_splitting) {
+    return;
+  }
+  always_assert_log(
+      !region_aggregation_different_rejoin || region_aggregation,
+      "region_aggregation_different_rejoin requires region_aggregation");
+  always_assert_log(max_region_outputs >= 2 ||
+                        !is_any_array_tier_enabled(*this),
+                    "an array return needs max_region_outputs >= 2, got %u",
+                    max_region_outputs);
+  always_assert_log(!region_multiple_exits || max_region_exits >= 2,
+                    "region_multiple_exits needs max_region_exits >= 2, "
+                    "got %u",
+                    max_region_exits);
+}
 
 } // namespace method_splitting_impl

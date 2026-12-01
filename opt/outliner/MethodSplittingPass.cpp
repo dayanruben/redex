@@ -73,10 +73,15 @@ void MethodSplittingPass::bind_config() {
        "iterations treat it as the compiled host it actually is. Fixes a "
        "no-op insert of the root method. Off by default.");
   bind("excluded_prefices", m_config.excluded_prefices,
-       m_config.excluded_prefices);
+       m_config.excluded_prefices,
+       "Skips methods whose deobfuscated name starts with any listed "
+       "prefix. Use a full signature such as "
+       "`Lcom/example/Foo;.bar:(I)V` for one overload, or a prefix such "
+       "as `Lcom/example/` for a whole package.");
   bind("enable_region_splitting", m_config.enable_region_splitting,
        m_config.enable_region_splitting,
-       "Master switch for cold-region outlining (off by default).");
+       "Master switch for cold-region outlining. A region is split only when "
+       "its predicted net saving is positive.");
   // Net cost-model aggregates (see MethodSplittingConfig). The knobs exist so
   // the defaults can be swept without a recompile.
   auto bind_cu = [&](const char* name, size_t& field) {
@@ -92,6 +97,76 @@ void MethodSplittingPass::bind_config() {
        "units a split may spend per compiled code unit it moves out. The "
        "default is about 5.5, because ART emits about 11 OAT bytes per "
        "compiled code unit and a DEX code unit is 2 bytes.");
+  bind("min_region_evicted_code_units",
+       m_config.min_region_evicted_code_units,
+       m_config.min_region_evicted_code_units,
+       "Size floor of a region split: the code units it takes out of the "
+       "host.");
+  bind("min_region_remaining_code_units",
+       m_config.min_region_remaining_code_units,
+       m_config.min_region_remaining_code_units,
+       "The code units a host must keep for a region to be split out of it.");
+  bind("region_wide_result", m_config.region_wide_result,
+       m_config.region_wide_result,
+       "Let a region return one long or double value (return-wide in the "
+       "split, move-result-wide at the launchpad).");
+  bind("region_aggregation", m_config.region_aggregation,
+       m_config.region_aggregation,
+       "Also consider cold switch cases that share the switch and the rejoin, "
+       "and return at most one value, as one region whose split dispatches on "
+       "a copy of the switch; it competes with the single regions.");
+  bind("region_aggregation_different_rejoin",
+       m_config.region_aggregation_different_rejoin,
+       m_config.region_aggregation_different_rejoin,
+       "Also group cold switch cases that share the switch but not the rejoin, "
+       "each case returning to its own rejoin through its own launchpad. Only "
+       "for cases that return no value. Requires region_aggregation.");
+  bind("region_multi_primitive_array", m_config.region_multi_primitive_array,
+       m_config.region_multi_primitive_array,
+       "Let a region return two or more int values in an int[], or two or more "
+       "float values in a float[].");
+  bind("region_multi_object_array", m_config.region_multi_object_array,
+       m_config.region_multi_object_array,
+       "Let a region return two or more object values in an Object[], cast "
+       "back to their types at the launchpad. The net saving charges the "
+       "casts.");
+  bind("region_multi_boxed_array", m_config.region_multi_boxed_array,
+       m_config.region_multi_boxed_array,
+       "Let a region return two or more non-wide values that no int[], float[] "
+       "or plain Object[] can carry (mixed kinds, or boolean, byte, char or "
+       "short values) in an Object[], boxing each primitive and unboxing it at "
+       "the launchpad. The net saving charges the boxing, unboxing and casts.");
+  bind("region_multi_wide_array", m_config.region_multi_wide_array,
+       m_config.region_multi_wide_array,
+       "Let a region return two or more long values in a long[], or two or "
+       "more double values in a double[].");
+  bind("max_region_outputs", m_config.max_region_outputs,
+       m_config.max_region_outputs,
+       "The most values a region may return in an array. At least 2 while any "
+       "array return is on.");
+  bind("region_multiple_exits", m_config.region_multiple_exits,
+       m_config.region_multiple_exits,
+       "Split a cold region that leaves to two or more blocks: the split "
+       "returns which exit it took, and the launchpad branches on it. Only for "
+       "regions that return no value.");
+  bind("max_region_exits", m_config.max_region_exits, m_config.max_region_exits,
+       "The most continuations a multi-exit region may have. At least 2 while "
+       "region_multiple_exits is on.");
+  bind("region_try_with_handler", m_config.region_try_with_handler,
+       m_config.region_try_with_handler,
+       "Let a region hold cold code inside a `try` when the handler it throws "
+       "to comes out with it. A throw edge may not cross the region boundary; "
+       "one with both ends inside the region stays inside the split.");
+  bind("region_cyclic", m_config.region_cyclic, m_config.region_cyclic,
+       "Let a region take a cold loop, whole, when every block of the loop may "
+       "be part of a region. A loop with more than one entry is never a seed, "
+       "but a region entered elsewhere may take it whole.");
+  bind("region_hot_loop_interior", m_config.region_hot_loop_interior,
+       m_config.region_hot_loop_interior,
+       "Find cold regions inside hot loops by judging hotness per block "
+       "instead of per loop (a loop counts as hot when any of its blocks is). "
+       "A cold loop with a block no region may take is also split block by "
+       "block.");
   bind(
       "min_suffix_sub_floor_split_size",
       m_config.min_suffix_sub_floor_split_size,
@@ -149,7 +224,27 @@ void Stats::export_metrics(PassManager& mgr) const {
   mgr.set_metric("excluded_methods", excluded_methods.load());
   mgr.set_metric("iterations", iterations);
   suffix_fates.export_metrics(mgr);
+  region_fates.export_metrics(mgr);
   mgr.set_metric("suffix_sub_floor_emitted", suffix_sub_floor_emitted.load());
+  mgr.set_metric("region_emitted_dup_code_units",
+                 region_emitted_dup_code_units.load());
+  mgr.set_metric("region_multi_exit_candidates",
+                 region_multi_exit_candidates.load());
+  mgr.set_metric("region_multi_exit_emitted", region_multi_exit_emitted.load());
+  mgr.set_metric("region_multi_exit_refused_too_many_exits",
+                 region_multi_exit_refused_too_many_exits.load());
+  mgr.set_metric("region_multi_exit_refused_illegal_exit",
+                 region_multi_exit_refused_illegal_exit.load());
+  mgr.set_metric("region_multi_exit_refused_cycle",
+                 region_multi_exit_refused_cycle.load());
+  mgr.set_metric("region_multi_exit_refused_live_out",
+                 region_multi_exit_refused_live_out.load());
+  mgr.set_metric("region_emitted_predicted_saved",
+                 region_emitted_predicted_saved.load());
+  mgr.set_metric("region_emitted_predicted_added_ccuc",
+                 region_emitted_predicted_added_ccuc.load());
+  mgr.set_metric("region_emitted_predicted_dex_added",
+                 region_emitted_predicted_dex_added.load());
 }
 
 } // namespace method_splitting_impl
@@ -194,7 +289,7 @@ void MethodSplittingPass::run_pass(DexStoresVector& stores,
       concurrent_new_hot_split_methods;
   InsertOnlyConcurrentMap<DexMethod*, size_t>
       concurrent_splittable_no_optimizations_methods;
-  auto env = make_split_environment(stores, conf, mgr);
+  auto env = make_split_environment(stores, conf, mgr, name());
   split_methods_in_stores(stores, env, m_config, &stats, name_infix,
                           &concurrent_hot_methods,
                           &concurrent_new_hot_split_methods,

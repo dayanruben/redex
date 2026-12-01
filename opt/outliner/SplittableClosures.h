@@ -23,6 +23,7 @@
 #include "NeverInlineEligibility.h"
 #include "RefChecker.h"
 #include "RegionPlan.h"
+#include "SplitNetSaving.h"
 
 namespace api {
 class AndroidSDK;
@@ -58,39 +59,78 @@ class StoreRefCheckers {
 };
 
 // Where a candidate ranks in phase-2 selection and in its dex's emission
-// order. Emission ranks suffixes by `key`, the size product `split_size *
-// original_size / (split_size + remaining_size)`.
+// order. With region splitting on, a candidate whose net saving was evaluated
+// and is positive is ranked by it (`net_tier`): every region, and every suffix
+// whose net saving was evaluated and pays. The candidate that pays most wins an
+// overlap, whatever its kind, and wins any overlap against a size-ranked
+// suffix, a Hot one included.
+// Every other suffix comes after. The emission order ranks those suffixes by
+// the size product `split_size * original_size / (split_size +
+// remaining_size)`; phase-2 selection orders them by `suffix_nodes` instead.
+// Only a compiled host's candidates are evaluated: on any other host every net
+// would be only `-dex_added`, which would rank the cheapest single-case splits
+// ahead of the switch group that takes them all.
 struct SelectionRank {
+  bool net_tier;
   double key;
-  // How many nodes of the reduced CFG (which collapses each loop into one node)
-  // a suffix holds; a suffix that holds another's entry contains it, and so
-  // holds more.
+  SplitKind kind;
+  // How many nodes of the reduced CFG (which collapses each loop into one
+  // node) a suffix spans; a suffix that holds another's entry contains it,
+  // and so spans more. 0 for a region.
   size_t suffix_nodes;
 };
 
-// The order of two ranks, `less` when `a` goes first: the larger key goes
-// first.
-std::weak_ordering compare_rank(const SelectionRank& a, const SelectionRank& b);
+// The order of two ranks in phase-2 selection, `less` when `a` goes first:
+// - candidates ranked by net saving go ahead of the rest;
+// - of two suffixes that are not, the one spanning more nodes goes first,
+//   because it contains the other when they overlap; their keys are not read;
+// - otherwise the larger key goes first;
+// - on an equal key, a suffix goes first, because its call block just returns
+//   what the split returns: it needs no jump back into the host and stores no
+//   results into host registers;
+// - of two suffixes with an equal key, the one spanning more nodes goes first.
+// `precedes_by_identity` tells equivalent ranks apart.
+std::weak_ordering compare_selection_rank(const SelectionRank& a,
+                                          const SelectionRank& b);
+
+// The order of two ranks in a dex's emission order: as
+// `compare_selection_rank`, except that it never reads `suffix_nodes`. Two
+// suffixes that are not ranked by net saving go by key, and two suffixes with
+// an equal key are equivalent whatever nodes they span.
+std::weak_ordering compare_emission_rank(const SelectionRank& a,
+                                         const SelectionRank& b);
 
 // The order of two candidates of one method whose ranks are equivalent: a
-// single entry before a switch group, then by id.
+// single entry before a switch group, then by id, then by head ids, then by
+// region size. `id()` is not unique: every switch group off one switch
+// predecessor shares it. Head ids tell every other pair apart except the
+// regions one head can give (see `RegionStrategy`), and the nearer of two such
+// regions holds fewer blocks. So this is a total order.
 template <typename Candidate>
 bool precedes_by_identity(const Candidate& a, const Candidate& b) {
   if (a.is_switch() != b.is_switch()) {
     return a.is_switch() < b.is_switch();
   }
-  return a.id() < b.id();
+  if (a.id() != b.id()) {
+    return a.id() < b.id();
+  }
+  auto a_heads = a.head_ids();
+  auto b_heads = b.head_ids();
+  if (a_heads != b_heads) {
+    return a_heads < b_heads;
+  }
+  return a.region_block_count() < b.region_block_count();
 }
 
 // The orders candidates are visited in once their ranks are set.
 enum class CandidateOrder : uint8_t {
-  // Phase-2 selection over one method's candidates. The size keys are not read:
-  // a suffix that holds another's entry contains it and holds more nodes, so
-  // candidates holding more go first.
+  // Phase-2 selection over one method's candidates, by
+  // `compare_selection_rank`.
   Selection,
-  // Emission over one dex's selected candidates: by rank, then by method,
-  // then a single entry before a switch group, then by DESCENDING id, which
-  // keeps the names suffix splits get. Split names are numbered in this order.
+  // Emission over one dex's selected candidates: by emission rank, then by
+  // method, then a single entry before a switch group, then by DESCENDING id,
+  // which keeps the names suffix splits get, then by head ids. Split names are
+  // numbered in this order.
   Emission,
 };
 
@@ -98,16 +138,13 @@ enum class CandidateOrder : uint8_t {
 // decides the candidates the order's rule leaves tied.
 template <CandidateOrder Order, typename Candidate>
 bool precedes(const Candidate& a, const Candidate& b) {
-  if constexpr (Order == CandidateOrder::Selection) {
-    if (a.rank.suffix_nodes != b.rank.suffix_nodes) {
-      return a.rank.suffix_nodes > b.rank.suffix_nodes;
-    }
-    return precedes_by_identity(a, b);
-  } else {
-    const auto order = compare_rank(a.rank, b.rank);
-    if (std::is_neq(order)) {
-      return std::is_lt(order);
-    }
+  const auto order = Order == CandidateOrder::Emission
+                         ? compare_emission_rank(a.rank, b.rank)
+                         : compare_selection_rank(a.rank, b.rank);
+  if (std::is_neq(order)) {
+    return std::is_lt(order);
+  }
+  if constexpr (Order == CandidateOrder::Emission) {
     const auto* a_method = a.method_closures->method;
     const auto* b_method = b.method_closures->method;
     if (a_method != b_method) {
@@ -116,8 +153,12 @@ bool precedes(const Candidate& a, const Candidate& b) {
     if (a.is_switch() != b.is_switch()) {
       return a.is_switch() < b.is_switch();
     }
-    return a.id() > b.id();
+    if (a.id() != b.id()) {
+      return a.id() > b.id();
+    }
+    return a.head_ids() < b.head_ids();
   }
+  return precedes_by_identity(a, b);
 }
 
 // Represents a single argument to a method closure. It must either have a type,
@@ -156,6 +197,8 @@ struct SplittableClosure {
   // The code units of the closures' blocks. The candidate's fate counts these
   // code units.
   size_t covered_code_units{0};
+  // The code a region split copies while the host keeps it.
+  size_t duplicated_dex_code_units{0};
   // Whether only a net gate's lowered size floors admit the candidate.
   bool below_legacy_floors{false};
 
@@ -163,7 +206,10 @@ struct SplittableClosure {
 
   bool is_region() const { return kind == SplitKind::Region; }
 
-  // id is unique among all splittable closures where is_switch() is the same.
+  // Not unique: for a switch-group candidate this is the switch block's id,
+  // and every group off one switch predecessor shares it; the regions grown
+  // from one head share their head's id. Comparators must add further
+  // tie-breaks -- see `head_ids()` and `region_block_count()`.
   size_t id() const {
     if (switch_block != nullptr) {
       return switch_block->id();
@@ -171,8 +217,26 @@ struct SplittableClosure {
     return only(closures)->target->id();
   }
 
-  // Head-block ids in `closures` order.
+  // Head-block ids in `closures` order, a tie-break between candidates. A
+  // region switch group's closures are sorted by target id; a suffix switch
+  // group's may be in case-key order instead. Either order is deterministic.
+  // Computed on demand, because only rare exact ties read it.
   std::vector<cfg::BlockId> head_ids() const { return head_ids(closures); }
+
+  // How many blocks the regions of `closures` hold, the tie-break between the
+  // regions one head can give. 0 for a suffix.
+  size_t region_block_count() const { return region_block_count(closures); }
+
+  static size_t region_block_count(
+      const std::vector<const Closure*>& closures) {
+    size_t n = 0;
+    for (const auto* c : closures) {
+      if (c->region) {
+        n += c->region->members.blocks().size();
+      }
+    }
+    return n;
+  }
 
   // The head-block ids of `closures`, in order, also for a candidate that is
   // not a `SplittableClosure` yet.

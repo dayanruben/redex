@@ -6,11 +6,15 @@
  */
 
 #include <algorithm>
+#include <cstdlib>
 #include <deque>
+#include <iostream>
 #include <limits>
 #include <memory>
+#include <regex>
 
 #include <gtest/gtest.h>
+#include <json/value.h>
 
 #include "ArtTypeCheck.h"
 #include "MethodClosures.h"
@@ -19,9 +23,12 @@
 #include "MethodSplittingTestUtil.h"
 #include "SplittableClosures.h"
 
+#include "ConfigFiles.h"
 #include "Creators.h"
+#include "Debug.h"
 #include "DeterministicContainers.h"
 #include "DexClass.h"
+#include "DexLimits.h"
 #include "IRAssembler.h"
 #include "IRTypeChecker.h"
 #include "RedexTest.h"
@@ -423,6 +430,108 @@ TEST_F(MethodSplitterTest, SplitNameSkipsExistingMethods) {
     named_cold0 += d->str() == "bar$split$cold0" ? 1 : 0;
   }
   EXPECT_EQ(named_cold0, 1);
+}
+
+// The type check every split gets when it is built runs with the build's own
+// type checker settings (`ir_type_checker`), passed down from the split
+// environment: a build that accepts an `invoke-super` to an interface method
+// also accepts a suffix split that copies it.
+TEST_F(MethodSplitterTest, SplitTypeCheckFollowsTheBuildOnInvokeSuper) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ClassCreator ic{DexType::make_type("LSuperIface;")};
+  ic.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  ic.set_super(type::java_lang_Object());
+  auto* iface = ic.create();
+  auto* m_def = DexMethod::make_method("LSuperIface;.m:()V")
+                    ->make_concrete(ACC_PUBLIC,
+                                    assembler::ircode_from_string(R"(
+      (
+        (load-param-object v0)
+        (return-void)
+      ))"),
+                                    /* is_virtual */ true);
+  iface->add_method(m_def);
+  m_def->get_code()->build_cfg();
+  ClassCreator cc{DexType::make_type("LSuperCaller;")};
+  cc.set_super(type::java_lang_Object());
+  cc.add_interface(iface->get_type());
+  auto* cls = cc.create();
+  auto* bar = DexMethod::make_method("LSuperCaller;.bar:(I)V")
+                  ->make_concrete(ACC_PUBLIC, assembler::ircode_from_string(R"(
+      (
+        (load-param-object v0)
+        (load-param v1)
+        (add-int v1 v1 v1)
+        (add-int v1 v1 v1)
+        (add-int v1 v1 v1)
+        (add-int v1 v1 v1)
+        (add-int v1 v1 v1)
+        (add-int v1 v1 v1)
+        (add-int v1 v1 v1)
+        (add-int v1 v1 v1)
+        (invoke-super (v0) "LSuperIface;.m:()V")
+        (return-void)
+      ))"),
+                                  /* is_virtual */ true);
+  cls->add_method(bar);
+  // Splits `bar` in a build whose `ir_type_checker.validate_invoke_super` is
+  // `validate_invoke_super`, and which type-checks after MethodSplittingPass
+  // only when `type_checks_after_the_pass`.
+  auto split = [&](bool validate_invoke_super,
+                   bool type_checks_after_the_pass = true) {
+    Json::Value json_conf;
+    json_conf["ir_type_checker"]["validate_invoke_super"] =
+        validate_invoke_super;
+    json_conf["ir_type_checker"]["run_after_each_pass"] = false;
+    if (type_checks_after_the_pass) {
+      json_conf["ir_type_checker"]["run_after_passes"].append(
+          "MethodSplittingPass");
+    }
+    ConfigFiles conf(json_conf);
+    conf.parse_global_config();
+    bar->get_code()->build_cfg();
+    DexStoresVector stores;
+    stores.emplace_back("test_store");
+    stores.front().get_dexen().push_back(DexClasses{iface, cls});
+    auto env = method_splitting_test::split_environment(
+        stores, /* normal_primary_dex */ true);
+    env.type_checker_config = method_splitting_impl::split_type_checker_config(
+        *conf.get_global_config().get_config_by_name<IRTypeCheckerConfig>(
+            "ir_type_checker"),
+        "MethodSplittingPass");
+    method_splitting_impl::Stats stats;
+    method_splitting_impl::split_methods_in_stores(stores, env, defaultConfig(),
+                                                   &stats);
+    return stats.added_methods.size();
+  };
+  // The check throws, and the child matches its message itself: the work queue
+  // first writes the failing worker's backtrace to stderr, and on macOS that
+  // text holds NUL bytes, past which a death test's regex never looks.
+  EXPECT_EXIT(
+      {
+        try {
+          split(/* validate_invoke_super */ true);
+        } catch (const RedexException& e) {
+          std::cerr << e.what();
+          std::_Exit(std::regex_search(e.what(),
+                                       std::regex("is not type-consistent at "
+                                                  "emission[\\s\\S]*illegal "
+                                                  "invoke-super"))
+                         ? 0
+                         : 1);
+        }
+        std::_Exit(2);
+      },
+      ::testing::ExitedWithCode(0), "");
+  // A build that does not type-check after the splitting pass, as app builds
+  // do not, does not check the split either. Run in a child, like the check
+  // above, so that `bar` is still unsplit for the last case.
+  EXPECT_EXIT(std::_Exit(split(/* validate_invoke_super */ true,
+                               /* type_checks_after_the_pass */ false) == 1
+                             ? 0
+                             : 1),
+              ::testing::ExitedWithCode(0), "");
+  EXPECT_EQ(split(/* validate_invoke_super */ false), 1u);
 }
 
 TEST_F(MethodSplitterTest, KeepsConstructorCodeBeforeReceiverInitialization) {
@@ -1495,11 +1604,14 @@ method_splitting_impl::Config loop_config() {
   return config;
 }
 
-// Splits the methods of `cls`, with `extra` in the same store.
+// Splits the methods of `cls`, with `extra` in the same store. With
+// `host_compiled`, the baseline profile compiles them, which a region needs:
+// only then does taking cold code out of a host shrink the OAT.
 void split_with(DexClass* cls,
                 const std::vector<DexClass*>& extra,
                 const method_splitting_impl::Config& config,
-                method_splitting_impl::Stats* stats) {
+                method_splitting_impl::Stats* stats,
+                bool host_compiled = false) {
   DexStoresVector stores;
   stores.emplace_back("test_store");
   DexClasses dex{cls};
@@ -1507,7 +1619,14 @@ void split_with(DexClass* cls,
   stores.front().get_dexen().push_back(std::move(dex));
   auto env = method_splitting_test::split_environment(
       stores, /* normal_primary_dex */ true);
-  method_splitting_impl::split_methods_in_stores(stores, env, config, stats);
+  InsertOnlyConcurrentSet<const DexMethod*> hot_methods;
+  if (host_compiled) {
+    for (auto* m : cls->get_dmethods()) {
+      hot_methods.insert(m);
+    }
+  }
+  method_splitting_impl::split_methods_in_stores(
+      stores, env, config, stats, /* name_infix */ "", &hot_methods);
 }
 
 } // namespace
@@ -1711,6 +1830,174 @@ TEST_F(MethodSplitterTest,
       1u);
 }
 
+// A cold region whose arguments reach it from two hot paths: an interface, a
+// class, a `long` and a `float`. ART assigns any reference to the interface
+// parameter, and the others merge to no wider a type than the uses accept, so
+// each parameter takes the type the region's uses accept, and the host and the
+// split type-check.
+TEST_F(MethodSplitterTest, RegionAcceptsReferenceWideAndFloatLiveIns) {
+  auto extra = make_accept_classes();
+  auto [cls, m] = create("(ILAcceptA;LAcceptB;LAcceptSub1;LAcceptSub2;JF)V", R"(
+    (
+      (load-param v0)
+      (load-param-object v1)
+      (load-param-object v2)
+      (load-param-object v3)
+      (load-param-object v4)
+      (load-param-wide v5)
+      (load-param v7)
+      (.src_block "LFoo;.bar:(ILAcceptA;LAcceptB;LAcceptSub1;LAcceptSub2;JF)V" 0 (1.0 1.0))
+      (sput v0 "LFoo;.hot0:I")
+      (sput v0 "LFoo;.hot1:I")
+      (sput v0 "LFoo;.hot2:I")
+      (sput v0 "LFoo;.hot3:I")
+      (sput v0 "LFoo;.hot4:I")
+      (sput v0 "LFoo;.hot5:I")
+      (sput v0 "LFoo;.hot6:I")
+      (sput v0 "LFoo;.hot7:I")
+      (sput v0 "LFoo;.hot8:I")
+      (sput v0 "LFoo;.hot9:I")
+      (sput v0 "LFoo;.hot10:I")
+      (sput v0 "LFoo;.hot11:I")
+      (move-object v8 v1)
+      (move-object v9 v3)
+      (move-wide v10 v5)
+      (move v12 v7)
+      (if-eqz v0 :join)
+      (.src_block "LFoo;.bar:(ILAcceptA;LAcceptB;LAcceptSub1;LAcceptSub2;JF)V" 1 (1.0 1.0))
+      (move-object v8 v2)
+      (move-object v9 v4)
+      (const-wide v10 7)
+      (const v12 0)
+    (:join)
+      (.src_block "LFoo;.bar:(ILAcceptA;LAcceptB;LAcceptSub1;LAcceptSub2;JF)V" 2 (1.0 1.0))
+      (if-nez v0 :rejoin)
+      (.src_block "LFoo;.bar:(ILAcceptA;LAcceptB;LAcceptSub1;LAcceptSub2;JF)V" 3 (0.0 0.0))
+      (invoke-static (v8) "LFoo;.takeI:(LAcceptI;)V")
+      (invoke-static (v9) "LFoo;.takeBase:(LAcceptBase;)V")
+      (invoke-static (v10) "LFoo;.takeLong:(J)V")
+      (invoke-static (v12) "LFoo;.takeFloat:(F)V")
+      (invoke-static (v8) "LFoo;.takeI:(LAcceptI;)V")
+      (invoke-static (v9) "LFoo;.takeBase:(LAcceptBase;)V")
+      (invoke-static (v10) "LFoo;.takeLong:(J)V")
+      (invoke-static (v12) "LFoo;.takeFloat:(F)V")
+      (invoke-static (v8) "LFoo;.takeI:(LAcceptI;)V")
+      (invoke-static (v9) "LFoo;.takeBase:(LAcceptBase;)V")
+      (invoke-static (v10) "LFoo;.takeLong:(J)V")
+      (invoke-static (v12) "LFoo;.takeFloat:(F)V")
+    (:rejoin)
+      (.src_block "LFoo;.bar:(ILAcceptA;LAcceptB;LAcceptSub1;LAcceptSub2;JF)V" 4 (1.0 1.0))
+      (sput v0 "LFoo;.hot0:I")
+      (sput v0 "LFoo;.hot1:I")
+      (sput v0 "LFoo;.hot2:I")
+      (sput v0 "LFoo;.hot3:I")
+      (sput v0 "LFoo;.hot4:I")
+      (sput v0 "LFoo;.hot5:I")
+      (sput v0 "LFoo;.hot6:I")
+      (sput v0 "LFoo;.hot7:I")
+      (sput v0 "LFoo;.hot8:I")
+      (sput v0 "LFoo;.hot9:I")
+      (sput v0 "LFoo;.hot10:I")
+      (sput v0 "LFoo;.hot11:I")
+      (return-void)
+    ))");
+  m->get_code()->build_cfg();
+  // A suffix through the region's hot continuation would take the region too.
+  auto config = loop_config();
+  config.enable_region_splitting = true;
+  config.min_hot_split_size = 100000;
+  config.min_hot_cold_split_size = 100000;
+  method_splitting_impl::Stats stats;
+  split_with(cls, extra, config, &stats, /* host_compiled */ true);
+  ASSERT_EQ(stats.added_methods.size(), 1u);
+  auto [split, kind] = stats.added_methods.front();
+  EXPECT_EQ(kind, method_splitting_impl::SplitKind::Region);
+  EXPECT_EQ(show(split->get_proto()), "(LAcceptI;LAcceptBase;JF)V");
+  for (auto* method : {m, split}) {
+    method->get_code()->cfg().simplify();
+    IRTypeChecker checker(method);
+    checker.run();
+    EXPECT_TRUE(checker.good()) << show(method) << ": " << checker.what();
+  }
+}
+
+// A cold loop that a region takes whole, with an argument it uses as an array
+// of an interface. As in
+// `LoopHeadedSplitRefusesAnInterfaceArrayItsCallMergesWider`, ART verifies the
+// original method, but the host alone passes an `LAcceptA;[]` or an
+// `LAcceptB;[]`, which ART merges to `Object[]`, and an `LAcceptI;[]` parameter
+// rejects that. The region's parameter must hold every value that reaches the
+// loop header, and no `LAcceptI;[]` holds the host's arrays in every order, so
+// the loop stays in the host.
+TEST_F(MethodSplitterTest,
+       RegionOfALoopRefusesAnInterfaceArrayItsCallMergesWider) {
+  auto extra = make_accept_classes();
+  auto [cls, m] = create("(I[LAcceptA;[LAcceptB;)V", R"(
+    (
+      (load-param v0)
+      (load-param-object v1)
+      (load-param-object v2)
+      (.src_block "LFoo;.bar:(I[LAcceptA;[LAcceptB;)V" 0 (1.0 1.0))
+      (sput v0 "LFoo;.hot0:I")
+      (sput v0 "LFoo;.hot1:I")
+      (sput v0 "LFoo;.hot2:I")
+      (sput v0 "LFoo;.hot3:I")
+      (sput v0 "LFoo;.hot4:I")
+      (sput v0 "LFoo;.hot5:I")
+      (sput v0 "LFoo;.hot6:I")
+      (sput v0 "LFoo;.hot7:I")
+      (sput v0 "LFoo;.hot8:I")
+      (sput v0 "LFoo;.hot9:I")
+      (sput v0 "LFoo;.hot10:I")
+      (sput v0 "LFoo;.hot11:I")
+      (move-object v8 v1)
+      (if-eqz v0 :two)
+    (:loop)
+      (.src_block "LFoo;.bar:(I[LAcceptA;[LAcceptB;)V" 2 (0.0 0.0))
+      (invoke-static (v8) "LFoo;.takeIs:([LAcceptI;)V")
+      (invoke-static (v8) "LFoo;.takeIs:([LAcceptI;)V")
+      (invoke-static (v8) "LFoo;.takeIs:([LAcceptI;)V")
+      (invoke-static (v8) "LFoo;.takeIs:([LAcceptI;)V")
+      (invoke-static (v8) "LFoo;.takeIs:([LAcceptI;)V")
+      (invoke-static (v8) "LFoo;.takeIs:([LAcceptI;)V")
+      (invoke-static () "LFoo;.nextIs:()[LAcceptI;")
+      (move-result-object v8)
+      (add-int v0 v0 v0)
+      (if-nez v0 :loop)
+      (.src_block "LFoo;.bar:(I[LAcceptA;[LAcceptB;)V" 3 (1.0 1.0))
+      (sput v0 "LFoo;.hot0:I")
+      (sput v0 "LFoo;.hot1:I")
+      (sput v0 "LFoo;.hot2:I")
+      (sput v0 "LFoo;.hot3:I")
+      (sput v0 "LFoo;.hot4:I")
+      (sput v0 "LFoo;.hot5:I")
+      (sput v0 "LFoo;.hot6:I")
+      (sput v0 "LFoo;.hot7:I")
+      (sput v0 "LFoo;.hot8:I")
+      (sput v0 "LFoo;.hot9:I")
+      (sput v0 "LFoo;.hot10:I")
+      (sput v0 "LFoo;.hot11:I")
+      (return-void)
+    (:two)
+      (.src_block "LFoo;.bar:(I[LAcceptA;[LAcceptB;)V" 1 (1.0 1.0))
+      (move-object v8 v2)
+      (goto :loop)
+    ))");
+  m->get_code()->build_cfg();
+  // A suffix through the loop's hot continuation would take the loop too.
+  auto config = loop_config();
+  config.enable_region_splitting = true;
+  config.min_hot_split_size = 100000;
+  config.min_hot_cold_split_size = 100000;
+  method_splitting_impl::Stats stats;
+  split_with(cls, extra, config, &stats, /* host_compiled */ true);
+  EXPECT_TRUE(stats.added_methods.empty());
+  EXPECT_EQ(
+      stats.snapshot().region_fates
+          [method_splitting_impl::CandidateFate::Evaluation_LiveInDemandUnmet],
+      1u);
+}
+
 // The host passes only the constant 65, which a `char` parameter holds.
 TEST_F(MethodSplitterTest, LoopHeadedSplitAdmitsAConstantItsParameterHolds) {
   auto [cls, m] = create("(I)V", R"(
@@ -1905,7 +2192,7 @@ DexMethod* make_source_block_copy(DexClass* cls,
   }
   auto split = method_splitting_impl::SplitMethod::create(
       *sc, cls->get_type(), DexString::make_string("profileCopy"),
-      sc->get_arg_types());
+      sc->get_arg_types(), IRTypeCheckerConfig());
   split.add_to_target();
   split.apply_code_changes();
   return split.get_new_method();
@@ -2230,7 +2517,7 @@ TEST_F(MethodSplitterTest, PreCreatedCopiesPreserveSharedAndEvictedProfiles) {
           splits.push_back(method_splitting_impl::SplitMethod::create(
               closures.back(), cls->get_type(),
               DexString::make_string("copy" + std::to_string(i)),
-              closures.back().get_arg_types()));
+              closures.back().get_arg_types(), IRTypeCheckerConfig()));
           splits.back().add_to_target();
         }
         // All copies exist before any host edges are rewritten.
@@ -2385,7 +2672,7 @@ TEST_F(MethodSplitterTest, TopLevelSwitchCasesWithSourceBlocksKeepTheirValues) {
     auto split = method_splitting_impl::SplitMethod::create(
         sc, cls->get_type(),
         DexString::make_string("outlined$" + std::to_string(index++)),
-        sc.get_arg_types());
+        sc.get_arg_types(), IRTypeCheckerConfig());
     split.apply_code_changes();
   }
   size_t source_blocks = 0;
@@ -2595,19 +2882,19 @@ TEST_F(MethodSplitterTest, RemainingFloorOfASwitchGroupAtItsBoundary) {
   EXPECT_EQ(split_count("(I)V", switchGroupCode(), config), 0u);
 }
 
-// The order of two ranks: the larger key goes first.
+// The order of two ranks in emission: the larger key goes first.
 TEST_F(MethodSplitterTest, SelectionRankOrder) {
   const auto rank = [](double key) {
     return method_splitting_impl::SelectionRank{.key = key, .suffix_nodes = 0};
   };
   const auto before = [](const method_splitting_impl::SelectionRank& a,
                          const method_splitting_impl::SelectionRank& b) {
-    return std::is_lt(method_splitting_impl::compare_rank(a, b)) &&
-           std::is_gt(method_splitting_impl::compare_rank(b, a));
+    return std::is_lt(method_splitting_impl::compare_emission_rank(a, b)) &&
+           std::is_gt(method_splitting_impl::compare_emission_rank(b, a));
   };
   EXPECT_TRUE(before(rank(7), rank(5)));
-  EXPECT_TRUE(
-      std::is_eq(method_splitting_impl::compare_rank(rank(5), rank(5))));
+  EXPECT_TRUE(std::is_eq(
+      method_splitting_impl::compare_emission_rank(rank(5), rank(5))));
 }
 
 // The orders of one method's candidates in selection and of one dex's
@@ -2715,7 +3002,147 @@ TEST_F(MethodSplitterTest, TopLevelSwitchCasesSplitWithoutAKind) {
     auto split = method_splitting_impl::SplitMethod::create(
         sc, cls->get_type(),
         DexString::make_string("outlined$" + std::to_string(index++)),
-        sc.get_arg_types());
+        sc.get_arg_types(), IRTypeCheckerConfig());
     split.apply_code_changes();
+  }
+}
+
+namespace {
+
+// A host whose suffix computes on a long: its split takes a `J` argument, and
+// nothing else in the test's dex references `J`.
+std::string longSuffixCode(size_t adds) {
+  std::string code = "((load-param v0)\n(int-to-long v2 v0)\n";
+  for (size_t i = 0; i < adds; ++i) {
+    code += "(add-long v2 v2 v2)\n";
+  }
+  return code + "(long-to-int v0 v2)\n(return v0))";
+}
+
+// A host whose suffix computes on an int: its split's proto `(I)I` names only
+// the type the host's own proto already references.
+std::string intSuffixCode(size_t adds) {
+  std::string code = "((load-param v0)\n";
+  for (size_t i = 0; i < adds; ++i) {
+    code += "(add-int v0 v0 v0)\n";
+  }
+  return code + "(return v0))";
+}
+
+size_t count_type_refs(const std::vector<DexClass*>& classes) {
+  UnorderedSet<const DexType*> types;
+  for (auto* cls : classes) {
+    cls->gather_types(types);
+  }
+  return types.size();
+}
+
+size_t count_method_refs(const std::vector<DexClass*>& classes) {
+  UnorderedSet<DexMethodRef*> methods;
+  for (auto* cls : classes) {
+    cls->gather_methods(methods);
+  }
+  return methods.size();
+}
+
+struct OneDexSplit {
+  method_splitting_impl::StatsSnapshot stats;
+  // The host class of each split.
+  std::vector<DexType*> split_hosts;
+};
+
+OneDexSplit split_one_dex(const std::vector<DexClass*>& classes,
+                          const method_splitting_impl::Config& config,
+                          size_t reserved_mrefs,
+                          size_t reserved_trefs) {
+  DexStoresVector stores;
+  stores.emplace_back("test_store");
+  stores.front().get_dexen().emplace_back(classes.begin(), classes.end());
+  auto env = method_splitting_test::split_environment(
+      stores, /* normal_primary_dex */ true, /* min_sdk */ 0, reserved_mrefs,
+      reserved_trefs);
+  method_splitting_impl::Stats stats;
+  method_splitting_impl::split_methods_in_stores(stores, env, config, &stats);
+  OneDexSplit res{.stats = stats.snapshot(), .split_hosts = {}};
+  for (const auto& [split, kind] : stats.added_methods) {
+    (void)kind;
+    res.split_hosts.push_back(split->get_class());
+  }
+  return res;
+}
+
+} // namespace
+
+// The long host's split ranks first and needs one new type ref, `J`. With room
+// for none, it is refused, and the int host's split, which needs none, still
+// fits. With room for one, both fit.
+TEST_F(MethodSplitterTest, TypeRefRefusalKeepsLaterCandidates) {
+  for (size_t room : {0, 1}) {
+    auto [long_cls, long_method] = create("(I)I", longSuffixCode(12));
+    auto [int_cls, int_method] = create("(I)I", intSuffixCode(5));
+    long_method->get_code()->build_cfg();
+    int_method->get_code()->build_cfg();
+    const std::vector<DexClass*> classes{long_cls, int_cls};
+    // The dex may hold `room` more type refs: its count must stay below the
+    // maximum.
+    const size_t reserved_trefs = get_max_type_refs(/* min_sdk */ 0) -
+                                  count_type_refs(classes) - 1 - room;
+    auto res = split_one_dex(classes, defaultConfig(), /* reserved_mrefs */ 0,
+                             reserved_trefs);
+    EXPECT_EQ(res.stats.suffix_fates.recorded(),
+              res.stats.suffix_fates.candidates);
+    if (room == 0) {
+      EXPECT_EQ(res.split_hosts, std::vector<DexType*>{int_cls->get_type()});
+      EXPECT_EQ(res.stats.suffix_fates
+                    [method_splitting_impl::CandidateFate::Emission_DexLimit],
+                1u);
+      EXPECT_EQ(res.stats.dex_limits_hit, 1u);
+    } else {
+      EXPECT_EQ(res.split_hosts.size(), 2u);
+      EXPECT_EQ(res.stats.suffix_fates
+                    [method_splitting_impl::CandidateFate::Emission_DexLimit],
+                0u);
+      EXPECT_EQ(res.stats.dex_limits_hit, 0u);
+    }
+  }
+}
+
+// Every split adds a method ref. With room for one, the top-ranked candidate
+// takes it and every later one is refused.
+TEST_F(MethodSplitterTest, MethodRefExhaustionRefusesTheRest) {
+  auto [large_cls, large_method] = create("(I)I", intSuffixCode(12));
+  auto [small_cls, small_method] = create("(I)I", intSuffixCode(5));
+  large_method->get_code()->build_cfg();
+  small_method->get_code()->build_cfg();
+  const std::vector<DexClass*> classes{large_cls, small_cls};
+  const size_t reserved_mrefs = kMaxMethodRefs - count_method_refs(classes) - 1;
+  auto res = split_one_dex(classes, defaultConfig(), reserved_mrefs,
+                           /* reserved_trefs */ 0);
+  EXPECT_EQ(res.stats.suffix_fates.recorded(),
+            res.stats.suffix_fates.candidates);
+  EXPECT_EQ(res.split_hosts, std::vector<DexType*>{large_cls->get_type()});
+  EXPECT_EQ(res.stats.suffix_fates
+                [method_splitting_impl::CandidateFate::Emission_DexLimit],
+            1u);
+  EXPECT_EQ(res.stats.dex_limits_hit, 1u);
+}
+
+// A dex that can take no more method refs is not split again: a later round
+// could only refuse its candidates. With room left after the first round, the
+// changed methods are revisited.
+TEST_F(MethodSplitterTest, DexOutOfMethodRefsIsNotRevisited) {
+  for (size_t room : {1, 3}) {
+    auto [large_cls, large_method] = create("(I)I", intSuffixCode(12));
+    auto [small_cls, small_method] = create("(I)I", intSuffixCode(5));
+    large_method->get_code()->build_cfg();
+    small_method->get_code()->build_cfg();
+    const std::vector<DexClass*> classes{large_cls, small_cls};
+    auto config = defaultConfig();
+    config.max_iteration = 2;
+    const size_t reserved_mrefs =
+        kMaxMethodRefs - count_method_refs(classes) - room;
+    auto res =
+        split_one_dex(classes, config, reserved_mrefs, /* reserved_trefs */ 0);
+    EXPECT_EQ(res.stats.iterations, room == 1 ? 1u : 2u) << room;
   }
 }

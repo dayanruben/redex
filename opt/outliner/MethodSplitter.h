@@ -14,8 +14,10 @@
 #include <vector>
 
 #include "ConcurrentContainers.h"
+#include "ControlFlow.h"
 #include "DeterministicContainers.h"
 #include "DexClass.h"
+#include "GlobalConfig.h"
 #include "MethodSplittingConfig.h"
 #include "MethodSplittingStats.h"
 #include "RegionPlan.h"
@@ -31,25 +33,45 @@ using DexStoresVector = std::vector<DexStore>;
 
 namespace method_splitting_impl {
 
-// A region split's plan, and the continuation read from the live CFG
-// (`live_continuation`). The continuation discovery found is provisional: an
-// earlier split in the same method may have redirected an out-edge of a region
-// block.
+// Appends to `block` the boxing of `value`, a primitive of type `primitive`:
+// `invoke-static` of its wrapper's `valueOf`, and a `move-result-object` into
+// a new temp of `cfg`, which is returned.
+reg_t emit_box(cfg::ControlFlowGraph& cfg,
+               cfg::Block* block,
+               reg_t value,
+               const DexType* primitive);
+
+// Appends to `block` the unboxing of `boxed`, a reference to the wrapper of
+// `primitive`, into `dst`: a `check-cast` of `boxed` to the wrapper,
+// `invoke-virtual` of the wrapper's `xxxValue`, and its `move-result`.
+void emit_unbox(cfg::Block* block,
+                reg_t boxed,
+                reg_t dst,
+                const DexType* primitive);
+
+// A region split's plan and its continuations, read from the CFG as it is
+// just before emission. The continuations discovery recorded may be out of
+// date: an earlier split in the same method may have redirected a region
+// block's out-edge. The exit index a multi-exit split returns indexes `exits`.
 struct RegionEmission {
   const RegionPlan* plan;
-  cfg::Block* continuation;
+  LiveExits exits;
 };
 
 class SplitMethod {
  public:
   // Creates a new static method according to a splittable closure. A region
-  // split takes its plan and its live continuation; a suffix split takes
-  // nullopt.
+  // split takes its plan and the live exits its preflight resolved; a suffix
+  // split takes nullopt.
+  // Every split is type-checked as it is built, with `type_checker_config`,
+  // the build's own settings, and a failure stops the build; nullopt skips the
+  // check.
   static SplitMethod create(
       const SplittableClosure& splittable_closure,
       DexType* target_type,
       const DexString* split_name,
       const std::vector<const DexType*>& arg_types,
+      const std::optional<IRTypeCheckerConfig>& type_checker_config,
       std::optional<RegionEmission> region = std::nullopt);
 
   // Adds the new method to its parent class.
@@ -70,13 +92,14 @@ class SplitMethod {
         m_new_method(new_method),
         m_launchpad_template(launchpad_template),
         m_launchpad_sb(std::move(launchpad_sb)),
-        m_region(region) {}
+        m_region(std::move(region)) {}
 
   static SplitMethod create_region_split(
       const SplittableClosure& splittable_closure,
       DexType* target_type,
       const DexString* split_name,
       const std::vector<const DexType*>& arg_types,
+      const std::optional<IRTypeCheckerConfig>& type_checker_config,
       RegionEmission region);
 
   const SplittableClosure& m_splittable_closure;
@@ -88,14 +111,17 @@ class SplitMethod {
 };
 
 // What splitting needs from the pass that runs it: the min-sdk level, a
-// reference checker per store, and the references InterDex reserved in every
-// dex.
+// reference checker per store, the references InterDex reserved in every dex,
+// and the build's type checker settings.
 struct SplitEnvironment {
   int32_t min_sdk;
   StoreRefCheckers store_ref_checkers;
   bool create_init_class_insns;
   size_t reserved_mrefs;
   size_t reserved_trefs;
+  // The settings each new split is type-checked with, or nullopt where the
+  // build does not type-check after the splitting pass.
+  std::optional<IRTypeCheckerConfig> type_checker_config{IRTypeCheckerConfig{}};
 };
 
 void split_methods_in_stores(
@@ -115,7 +141,14 @@ void split_methods_in_stores(
 // for the min-sdk level.
 SplitEnvironment make_split_environment(const DexStoresVector& stores,
                                         ConfigFiles& conf,
-                                        PassManager& mgr);
+                                        PassManager& mgr,
+                                        const std::string& pass_name);
+
+// The settings the pass named `pass_name` type-checks each new split with: the
+// build's own where the build type-checks after that pass, and nullopt
+// elsewhere, where the splits are not checked.
+std::optional<IRTypeCheckerConfig> split_type_checker_config(
+    const IRTypeCheckerConfig& build_config, const std::string& pass_name);
 
 struct SelectedSplits {
   // The methods with at least one split. A closure dropped because its dex ran

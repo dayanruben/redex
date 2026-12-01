@@ -116,6 +116,7 @@ check_PROGRAMS = \
     init_class_test \
     init_class_pruner_test \
     init_class_lowering_pass_test \
+    insert_debug_info_pass_test \
     instruction_sequence_outliner_test \
     instrument_test \
     int_type_patcher_test \
@@ -151,6 +152,24 @@ check_PROGRAMS = \
     method_splitter_test_fixture_test \
     method_splitter_region_no_live_out_test \
     method_splitter_region_builder_test \
+    method_splitter_region_multi_block_no_live_out_test \
+    method_splitter_region_determinism_test \
+    method_splitter_region_int_live_out_test \
+    method_splitter_region_object_live_out_test \
+    method_splitter_region_wide_live_out_test \
+    method_splitter_region_boxed_element_test \
+    method_splitter_region_return_type_ref_budget_test \
+    method_splitter_region_supply_set_test \
+    method_splitter_region_multi_live_out_array_test \
+    method_splitter_region_multi_exit_test \
+    method_splitter_region_contained_construction_test \
+    method_splitter_region_helpers_test \
+    method_splitter_region_hardening_test \
+    method_splitter_region_loop_test \
+    method_splitter_region_throw_test \
+    method_splitter_region_decomposition_test \
+    method_splitter_region_hot_loop_membership_test \
+    method_splitter_region_combination_test \
     method_splitter_suffix_net_gate_test \
     method_dedup_method_handle_test \
     method_util_test \
@@ -198,7 +217,9 @@ check_PROGRAMS = \
     ref_checker_test \
     reflection_analysis_test \
     reg_alloc_test \
+    region_growth_test \
     region_plan_test \
+    region_reaching_defs_test \
     registers_test \
     remark_test \
     remove_builders_test \
@@ -447,6 +468,7 @@ dexvt_test_SOURCES = DexVtTest.cpp
 dex_type_environment_test_SOURCES = type-analysis/DexTypeEnvironmentTest.cpp
 
 dex_util_test_SOURCES = DexUtilTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
+dex_util_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 dominators_test_SOURCES = DominatorsTest.cpp
 
@@ -490,6 +512,8 @@ init_class_test_SOURCES = InitClassTest.cpp
 init_class_pruner_test_SOURCES = InitClassPrunerTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 
 init_class_lowering_pass_test_SOURCES = InitClassLoweringPassTest.cpp
+
+insert_debug_info_pass_test_SOURCES = InsertDebugInfoPassTest.cpp
 
 unreachable_lowering_pass_test_SOURCES = UnreachableLoweringPassTest.cpp
 
@@ -579,6 +603,78 @@ method_splitter_region_no_live_out_test_SOURCES = \
 
 method_splitter_region_builder_test_SOURCES = \
 	MethodSplitterRegionBuilderTest.cpp
+
+method_splitter_region_multi_block_no_live_out_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionMultiBlockNoLiveOutTest.cpp
+
+method_splitter_region_determinism_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionDeterminismTest.cpp
+
+method_splitter_region_int_live_out_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionIntLiveOutTest.cpp
+
+method_splitter_region_object_live_out_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionObjectLiveOutTest.cpp
+
+method_splitter_region_wide_live_out_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionWideLiveOutTest.cpp
+
+method_splitter_region_boxed_element_test_SOURCES = \
+	MethodSplitterRegionBoxedElementTest.cpp
+
+method_splitter_region_return_type_ref_budget_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionReturnTypeRefBudgetTest.cpp
+
+method_splitter_region_multi_live_out_array_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionMultiLiveOutArrayTest.cpp
+
+method_splitter_region_multi_exit_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionMultiExitTest.cpp
+
+method_splitter_region_contained_construction_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionContainedConstructionTest.cpp
+
+method_splitter_region_loop_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionLoopTest.cpp
+
+method_splitter_region_throw_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionThrowTest.cpp
+
+method_splitter_region_combination_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionCombinationTest.cpp
+
+method_splitter_region_decomposition_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionDecompositionTest.cpp
+
+method_splitter_region_hot_loop_membership_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionHotLoopMembershipTest.cpp
+
+method_splitter_region_hardening_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRandomCfg.cpp \
+	MethodSplitterRegionHardeningTest.cpp
+
+method_splitter_region_helpers_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionHelpersTest.cpp
+
+method_splitter_region_supply_set_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionSupplySetTest.cpp
 
 method_splitter_suffix_net_gate_test_SOURCES = \
 	MethodSplitterTestFixture.cpp \
@@ -690,7 +786,11 @@ reflection_analysis_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 reg_alloc_test_SOURCES = RegAllocTest.cpp OpcodeList.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 reg_alloc_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
+region_growth_test_SOURCES = RegionGrowthTest.cpp
+
 region_plan_test_SOURCES = RegionPlanTest.cpp
+
+region_reaching_defs_test_SOURCES = RegionReachingDefsTest.cpp
 
 registers_test_SOURCES = RegistersTest.cpp OpcodeList.cpp
 

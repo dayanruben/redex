@@ -5563,3 +5563,530 @@ TEST_F(MethodInlineTest, no_inline_init_relaxed_anonymous_class_by_default) {
   EXPECT_EQ(anonymous_cls->get_ctors().size(), 1);
   EXPECT_TRUE(is_final(anonymous_cls->get_ifields().front()));
 }
+
+namespace {
+
+enum class SoleImplementationInlining { Direct, Registered, Explicit, Pass };
+
+bool run_cross_store_inliner(DexStoresVector& stores,
+                             const ConfigFiles& conf,
+                             DexMethod* caller,
+                             DexMethod* callee,
+                             SoleImplementationInlining mode,
+                             size_t* cross_store) {
+  auto scope = build_class_scope(stores);
+  walk::parallel::code(scope, [&](auto*, IRCode& code) { code.build_cfg(); });
+  api::LevelChecker::init(0, scope);
+  UnorderedMap<IRInstruction*, DexMethod*> invokes;
+  for (auto& mie : InstructionIterable(caller->get_code()->cfg())) {
+    if (opcode::is_an_invoke(mie.insn->opcode())) {
+      invokes.emplace(mie.insn, callee);
+    }
+  }
+  always_assert(!invokes.empty());
+  auto* original_ref = unordered_any(invokes)->first->get_method();
+  always_assert(unordered_all_of(invokes, [original_ref](const auto& p) {
+    return p.first->get_method() == original_ref;
+  }));
+  bool inlined;
+  if (mode == SoleImplementationInlining::Pass) {
+    Json::Value config;
+    config["inliner"]["virtual"] = true;
+    config["inliner"]["true_virtual_inline"] = true;
+    config["inliner"]["run_const_prop"] = false;
+    config["InterDexPass"]["normal_primary_dex"] = conf.normal_primary_dex();
+    ConfigFiles pass_conf(config);
+    pass_conf.parse_global_config();
+    MethodInlinePass pass;
+    PassManager manager({&pass}, pass_conf);
+    manager.run_passes(stores, pass_conf);
+    caller->get_code()->build_cfg();
+    const auto& metrics = manager.get_pass_info().at(0).metrics;
+    *cross_store = metrics.at("cross_store");
+    inlined = metrics.at("calls_inlined") != 0;
+  } else {
+    inliner::InlinerConfig inliner_config;
+    inliner_config.populate(scope);
+    inliner_config.virtual_inline = true;
+    inliner_config.true_virtual_inline = true;
+    // Enable consideration of callees with multiple call sites.
+    inliner_config.multiple_callers = true;
+    inliner_config.use_call_site_summaries = false;
+    inliner_config.shrinker.run_const_prop = false;
+    inliner_config.shrinker.compute_pure_methods = false;
+    CalleeCallerInsns true_virtual_callers;
+    if (mode == SoleImplementationInlining::Registered) {
+      for (const auto& p : UnorderedIterable(invokes)) {
+        true_virtual_callers[callee].caller_insns[caller].insert(p.first);
+      }
+    }
+    UnorderedSet<DexMethod*> candidates{callee};
+    ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+    init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
+        scope, /* create_init_class_insns */ false);
+    MultiMethodInliner inliner(
+        scope, init_classes_with_side_effects, stores, conf, candidates,
+        std::ref(concurrent_method_resolver), inliner_config, /* min_sdk */ 0,
+        MultiMethodInlinerMode::InterDex, true_virtual_callers);
+    if (mode == SoleImplementationInlining::Explicit) {
+      inliner.inline_callees(caller, invokes);
+    } else {
+      inliner.inline_methods();
+    }
+    *cross_store = inliner.get_info().cross_store;
+    inlined = inliner.get_inlined().count(callee) != 0;
+  }
+  bool caller_still_invokes = false;
+  for (auto& mie : InstructionIterable(caller->get_code()->cfg())) {
+    if (opcode::is_an_invoke(mie.insn->opcode()) &&
+        mie.insn->get_method() == original_ref) {
+      caller_still_invokes = true;
+    }
+  }
+  always_assert(inlined != caller_still_invokes);
+  return inlined;
+}
+
+bool inline_sole_implementation_across_dexes(
+    const ConfigFiles& conf,
+    bool impl_in_module,
+    size_t* cross_store,
+    SoleImplementationInlining mode = SoleImplementationInlining::Registered,
+    bool root_secondary_implementation = false,
+    bool two_calls = false) {
+  auto* intf_cls = assembler::class_from_string(R"(
+    (interface (public) "LI;"
+      (method "LI;.get:()I")
+    )
+  )");
+
+  auto* impl_cls = assembler::class_from_string(R"(
+    (class (public) "LImpl;" implements "LI;"
+      (method (public) "LImpl;.get:()I"
+        (
+          (load-param-object v0)
+          (const v1 42)
+          (return v1)
+        )
+      )
+    )
+  )");
+  auto* impl_get = impl_cls->get_vmethods().at(0);
+
+  auto* use_cls = assembler::class_from_string(std::string(R"(
+    (class (public) "LUse;"
+      (method (public static) "LUse;.use:(LI;)I"
+        (
+          (load-param-object v0)
+          (invoke-interface (v0) "LI;.get:()I")
+          (move-result v1)
+  )") +
+                                               (two_calls ? R"(
+          (invoke-interface (v0) "LI;.get:()I")
+          (move-result v2)
+          (add-int v1 v1 v2)
+  )"
+                                                          : "") +
+                                               R"(
+          (return v1)
+        )
+      )
+    )
+  )");
+  auto* caller = use_cls->get_dmethods().at(0);
+
+  DexStoresVector stores;
+  {
+    DexStore store("classes");
+    if (root_secondary_implementation) {
+      store.add_classes({intf_cls, use_cls});
+      store.add_classes({impl_cls});
+    } else {
+      store.add_classes({});
+      store.add_classes(impl_in_module
+                            ? std::vector<DexClass*>{intf_cls, use_cls}
+                            : std::vector<DexClass*>{intf_cls, impl_cls});
+    }
+    stores.push_back(std::move(store));
+  }
+  if (!root_secondary_implementation) {
+    DexStore store("module", {"classes"});
+    store.add_classes({impl_in_module ? impl_cls : use_cls});
+    stores.push_back(std::move(store));
+  }
+
+  return run_cross_store_inliner(stores, conf, caller, impl_get, mode,
+                                 cross_store);
+}
+
+} // namespace
+
+// The module depends on the root store, so a module caller may reference the
+// root-store implementation's class, and the implementation may be inlined.
+TEST_F(MethodInlineTest, root_implementation_inlined_into_module_caller) {
+  size_t cross_store = 0;
+  EXPECT_TRUE(inline_sole_implementation_across_dexes(
+      conf, /* impl_in_module */ false, &cross_store));
+  EXPECT_EQ(cross_store, 0u);
+}
+
+TEST_F(MethodInlineTest, explicit_root_implementation_inlined_into_module) {
+  size_t cross_store = 0;
+  EXPECT_TRUE(inline_sole_implementation_across_dexes(
+      conf, /* impl_in_module */ false, &cross_store,
+      SoleImplementationInlining::Explicit));
+  EXPECT_EQ(cross_store, 0u);
+}
+
+TEST_F(MethodInlineTest, pass_inlines_root_implementation_into_module) {
+  size_t cross_store = 0;
+  EXPECT_TRUE(inline_sole_implementation_across_dexes(
+      conf, /* impl_in_module */ false, &cross_store,
+      SoleImplementationInlining::Pass));
+  EXPECT_EQ(cross_store, 0u);
+}
+
+TEST_F(MethodInlineTest, both_module_calls_to_root_implementation_inlined) {
+  size_t cross_store = 0;
+  EXPECT_TRUE(inline_sole_implementation_across_dexes(
+      conf, /* impl_in_module */ false, &cross_store,
+      SoleImplementationInlining::Registered,
+      /* root_secondary_implementation */ false, /* two_calls */ true));
+  EXPECT_EQ(cross_store, 0u);
+}
+
+namespace {
+
+// Builds `LCallee;` in a secondary dex of the root store, with a static
+// `get:()I` and a constructor whose bodies reference only `java.lang` types,
+// and `LCaller;` in the primary dex, whose static `call:()I` either calls
+// `LCallee;.get` directly or constructs a `LCallee;`. Returns whether the
+// called method was inlined into `LCaller;.call`.
+bool inline_direct_call_from_primary_dex(bool normal_primary_dex,
+                                         bool call_constructor,
+                                         size_t* cross_store) {
+  auto* callee_cls = assembler::class_from_string(R"(
+    (class (public) "LCallee;"
+      (method (public constructor) "LCallee;.<init>:()V"
+        (
+          (load-param-object v0)
+          (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+          (return-void)
+        )
+      )
+      (method (public static) "LCallee;.get:()I"
+        (
+          (const v0 42)
+          (return v0)
+        )
+      )
+    )
+  )");
+  auto* callee = call_constructor ? callee_cls->get_dmethods().at(0)
+                                  : callee_cls->get_dmethods().at(1);
+  always_assert(method::is_init(callee) == call_constructor);
+
+  auto* caller_cls = assembler::class_from_string(call_constructor ? R"(
+    (class (public) "LCaller;"
+      (method (public static) "LCaller;.call:()I"
+        (
+          (new-instance "LCallee;")
+          (move-result-pseudo-object v0)
+          (invoke-direct (v0) "LCallee;.<init>:()V")
+          (const v1 0)
+          (return v1)
+        )
+      )
+    )
+  )"
+                                                                   : R"(
+    (class (public) "LCaller;"
+      (method (public static) "LCaller;.call:()I"
+        (
+          (invoke-static () "LCallee;.get:()I")
+          (move-result v0)
+          (return v0)
+        )
+      )
+    )
+  )");
+  auto* caller = caller_cls->get_dmethods().at(0);
+
+  DexStoresVector stores;
+  {
+    DexStore store("classes");
+    store.add_classes({caller_cls});
+    store.add_classes({callee_cls});
+    stores.push_back(std::move(store));
+  }
+
+  Json::Value conf_json;
+  conf_json["InterDexPass"]["normal_primary_dex"] = normal_primary_dex;
+  ConfigFiles conf(conf_json);
+
+  return run_cross_store_inliner(stores, conf, caller, callee,
+                                 SoleImplementationInlining::Direct,
+                                 cross_store);
+}
+
+} // namespace
+
+// The body of `get` references no class, so inlining it into the primary dex
+// adds no reference, even when the primary dex is kept separate.
+TEST_F(MethodInlineTest, secondary_dex_static_method_inlined_into_primary) {
+  size_t cross_store = 0;
+  EXPECT_TRUE(inline_direct_call_from_primary_dex(
+      /* normal_primary_dex */ false, /* call_constructor */ false,
+      &cross_store));
+  EXPECT_EQ(cross_store, 0u);
+}
+
+// Constructor inlining has an additional check: the verifier must be able to
+// resolve the receiver class to check calls on the new object. Here the caller
+// already names `LCallee;` in `new-instance`, but with `normal_primary_dex`
+// off the store check still rejects inlining its constructor.
+TEST_F(MethodInlineTest, secondary_dex_constructor_not_inlined_into_primary) {
+  size_t cross_store = 0;
+  EXPECT_FALSE(inline_direct_call_from_primary_dex(
+      /* normal_primary_dex */ false, /* call_constructor */ true,
+      &cross_store));
+  EXPECT_EQ(cross_store, 1u);
+}
+
+// With a normal primary dex, the same constructor is inlined.
+TEST_F(MethodInlineTest,
+       secondary_dex_constructor_inlined_into_normal_primary) {
+  size_t cross_store = 0;
+  EXPECT_TRUE(inline_direct_call_from_primary_dex(
+      /* normal_primary_dex */ true, /* call_constructor */ true,
+      &cross_store));
+  EXPECT_EQ(cross_store, 0u);
+}
+
+namespace {
+
+bool inline_inherited_method_into_primary(bool invoke_super,
+                                          bool normal_primary_dex,
+                                          SoleImplementationInlining mode,
+                                          size_t* cross_store,
+                                          bool two_calls = false) {
+  auto* base = assembler::class_from_string(R"(
+    (class (public) "LBase;"
+      (method (public) "LBase;.get:()I"
+        ((load-param-object v0) (const v1 42) (return v1)))
+    )
+  )");
+  auto* named = assembler::class_from_string(R"(
+    (class (public) "LNamed;" extends "LBase;")
+  )");
+  auto* other = assembler::class_from_string(R"(
+    (class (public) "LOther;" extends "LBase;"
+      (method (public) "LOther;.get:()I"
+        ((load-param-object v0) (const v1 0) (return v1)))
+    )
+  )");
+  always_assert(!invoke_super || !two_calls);
+  auto* caller_cls = assembler::class_from_string(invoke_super ? R"(
+    (class (public) "LCaller;" extends "LNamed;"
+      (method (public) "LCaller;.call:()I"
+        ((load-param-object v0)
+         (invoke-super (v0) "LNamed;.get:()I")
+         (move-result v1) (return v1)))
+    )
+  )"
+                                                  : two_calls  ? R"(
+    (class (public) "LCaller;"
+      (method (public static) "LCaller;.call:(LNamed;)I"
+        ((load-param-object v0)
+         (invoke-virtual (v0) "LNamed;.get:()I")
+         (move-result v1)
+         (invoke-virtual (v0) "LNamed;.get:()I")
+         (move-result v2)
+         (add-int v1 v1 v2)
+         (return v1)))
+    )
+  )"
+                                                               : R"(
+    (class (public) "LCaller;"
+      (method (public static) "LCaller;.call:(LNamed;)I"
+        ((load-param-object v0)
+         (invoke-virtual (v0) "LNamed;.get:()I")
+         (move-result v1) (return v1)))
+    )
+  )");
+  auto* caller = invoke_super ? caller_cls->get_vmethods().at(0)
+                              : caller_cls->get_dmethods().at(0);
+  DexStore root("classes");
+  root.add_classes({caller_cls});
+  root.add_classes({base, named, other});
+  DexStoresVector stores;
+  stores.push_back(std::move(root));
+  Json::Value config;
+  config["InterDexPass"]["normal_primary_dex"] = normal_primary_dex;
+  ConfigFiles conf(config);
+  return run_cross_store_inliner(stores, conf, caller,
+                                 base->get_vmethods().at(0), mode, cross_store);
+}
+
+} // namespace
+
+TEST_F(MethodInlineTest, inherited_method_inlined_into_primary_via_subclass) {
+  size_t cross_store = 0;
+  EXPECT_TRUE(inline_inherited_method_into_primary(
+      /* invoke_super */ false, /* normal_primary_dex */ false,
+      SoleImplementationInlining::Pass, &cross_store));
+  EXPECT_EQ(cross_store, 0u);
+}
+
+// Both invokes name `LNamed;.get` and resolve to `LBase;.get`. The test checks
+// that both invokes are inlined.
+TEST_F(MethodInlineTest, both_calls_to_inherited_method_inlined_via_subclass) {
+  size_t cross_store = 0;
+  EXPECT_TRUE(inline_inherited_method_into_primary(
+      /* invoke_super */ false, /* normal_primary_dex */ false,
+      SoleImplementationInlining::Registered, &cross_store,
+      /* two_calls */ true));
+  EXPECT_EQ(cross_store, 0u);
+}
+
+TEST_F(MethodInlineTest,
+       inherited_method_inlined_into_primary_via_invoke_super) {
+  size_t cross_store = 0;
+  EXPECT_TRUE(inline_inherited_method_into_primary(
+      /* invoke_super */ true, /* normal_primary_dex */ false,
+      SoleImplementationInlining::Pass, &cross_store));
+  EXPECT_EQ(cross_store, 0u);
+}
+
+TEST_F(MethodInlineTest, explicit_inline_of_inherited_method_via_subclass) {
+  size_t cross_store = 0;
+  EXPECT_TRUE(inline_inherited_method_into_primary(
+      /* invoke_super */ false, /* normal_primary_dex */ false,
+      SoleImplementationInlining::Explicit, &cross_store));
+  EXPECT_EQ(cross_store, 0u);
+}
+
+TEST_F(MethodInlineTest, secondary_implementation_inlined_into_normal_primary) {
+  Json::Value config;
+  config["InterDexPass"]["normal_primary_dex"] = true;
+  ConfigFiles conf(config);
+  size_t cross_store = 0;
+  EXPECT_TRUE(inline_sole_implementation_across_dexes(
+      conf, /* impl_in_module */ false, &cross_store,
+      SoleImplementationInlining::Pass,
+      /* root_secondary_implementation */ true));
+  EXPECT_EQ(cross_store, 0u);
+}
+
+namespace {
+
+// Builds a static `LCaller;.call:()I` that calls a static `helper:()I`, whose
+// body calls `LTarget;.get:()I`. With `normal_primary_dex` off, the
+// primary-dex fixture puts `LTarget;` in a root-store secondary dex. The
+// other fixture puts the caller in a root-store secondary dex and `LTarget;`
+// in a module. In both fixtures the helper shares the caller's dex, but not
+// necessarily its class. Returns whether the helper was inlined into the
+// caller.
+bool inline_helper_with_illegal_reference(bool helper_in_caller_class,
+                                          bool caller_in_primary_dex,
+                                          size_t* cross_store) {
+  auto* target_cls = assembler::class_from_string(R"(
+    (class (public) "LTarget;"
+      (method (public static) "LTarget;.get:()I"
+        ((const v0 42) (return v0)))
+    )
+  )");
+  DexClass* caller_cls;
+  DexClass* helper_cls = nullptr;
+  if (helper_in_caller_class) {
+    caller_cls = assembler::class_from_string(R"(
+      (class (public) "LCaller;"
+        (method (public static) "LCaller;.call:()I"
+          ((invoke-static () "LCaller;.helper:()I") (move-result v0)
+           (return v0)))
+        (method (public static) "LCaller;.helper:()I"
+          ((invoke-static () "LTarget;.get:()I") (move-result v0)
+           (return v0)))
+      )
+    )");
+  } else {
+    caller_cls = assembler::class_from_string(R"(
+      (class (public) "LCaller;"
+        (method (public static) "LCaller;.call:()I"
+          ((invoke-static () "LHelper;.helper:()I") (move-result v0)
+           (return v0)))
+      )
+    )");
+    helper_cls = assembler::class_from_string(R"(
+      (class (public) "LHelper;"
+        (method (public static) "LHelper;.helper:()I"
+          ((invoke-static () "LTarget;.get:()I") (move-result v0)
+           (return v0)))
+      )
+    )");
+  }
+  auto* caller = DexMethod::get_method("LCaller;.call:()I")->as_def();
+  auto* helper =
+      DexMethod::get_method(helper_in_caller_class ? "LCaller;.helper:()I"
+                                                   : "LHelper;.helper:()I")
+          ->as_def();
+
+  DexClasses callers{caller_cls};
+  if (helper_cls != nullptr) {
+    callers.push_back(helper_cls);
+  }
+  DexStoresVector stores;
+  DexStore root("classes");
+  if (caller_in_primary_dex) {
+    root.add_classes(std::move(callers));
+    root.add_classes({target_cls});
+    stores.push_back(std::move(root));
+  } else {
+    root.add_classes({});
+    root.add_classes(std::move(callers));
+    stores.push_back(std::move(root));
+    DexStore module("module", {"classes"});
+    module.add_classes({target_cls});
+    stores.push_back(std::move(module));
+  }
+
+  Json::Value config;
+  config["InterDexPass"]["normal_primary_dex"] = false;
+  ConfigFiles conf(config);
+  return run_cross_store_inliner(stores, conf, caller, helper,
+                                 SoleImplementationInlining::Direct,
+                                 cross_store);
+}
+
+} // namespace
+
+// The helper's reference into the secondary dex is already in the caller's
+// class, so inlining adds none.
+TEST_F(MethodInlineTest, same_class_helper_inlined_into_primary) {
+  size_t cross_store = 0;
+  EXPECT_TRUE(inline_helper_with_illegal_reference(
+      /* helper_in_caller_class */ true, /* caller_in_primary_dex */ true,
+      &cross_store));
+  EXPECT_EQ(cross_store, 0u);
+}
+
+// Another primary-dex class would gain the reference into the secondary dex.
+TEST_F(MethodInlineTest, other_primary_class_helper_not_inlined) {
+  size_t cross_store = 0;
+  EXPECT_FALSE(inline_helper_with_illegal_reference(
+      /* helper_in_caller_class */ false, /* caller_in_primary_dex */ true,
+      &cross_store));
+  EXPECT_GT(cross_store, 0u);
+}
+
+// The helper is in another root-store class, and inlining it would give the
+// caller's class a reference to a module class.
+TEST_F(
+    MethodInlineTest,
+    other_root_class_helper_not_inlined_when_caller_would_gain_module_reference) {
+  size_t cross_store = 0;
+  EXPECT_FALSE(inline_helper_with_illegal_reference(
+      /* helper_in_caller_class */ false, /* caller_in_primary_dex */ false,
+      &cross_store));
+  EXPECT_GT(cross_store, 0u);
+}
