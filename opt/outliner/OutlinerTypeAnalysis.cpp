@@ -412,9 +412,10 @@ const DexType* Value::exact() const {
   if (t != nullptr && m_integral) {
     return integral()->exact_type();
   }
-  // Redex joins `A[]` and `B[]`, whose classes share only the interface `I`, to
-  // `I[]`, but ART merges them to `Object[]`, which `I[]` does not hold. So a
-  // type is exact only when it holds every value in every merge order.
+  // `upper()` folds `{A[], B[], I[]}`, where the classes `A` and `B` share
+  // only the interface `I`, to `I[]`, but ART may merge `A[]` and `B[]` first,
+  // to `Object[]`, which `I[]` does not hold. So a type is exact only when it
+  // holds every value in every merge order.
   return t != nullptr && accepts_argument(t, *this) ? t : nullptr;
 }
 
@@ -738,9 +739,10 @@ art::Value OutlinerTypeAnalysis::supply_at(const IRInstruction* anchor,
     return value;
   }
   case IRType::REFERENCE: {
-    // Type inference joins the references, and its join of arrays whose
-    // elements share an interface (`[LA;` and `[LB;` give `[LI;`) is narrower
-    // than ART's merge (`[Ljava/lang/Object;`), so keep each producer's value.
+    // Type inference joins the references, and for arrays of interfaces, as of
+    // `[LA;`, `[LB;` and `[LI;` where A and B implement I, it gives no type,
+    // while ART's merge depends on the order of merges: keep each producer's
+    // value.
     if (auto defs = known_defs_at(anchor, reg)) {
       return value_of_producers(*defs);
     }

@@ -18,6 +18,7 @@
 #include "ControlFlow.h"
 #include "Creators.h"
 #include "DexCallSite.h"
+#include "DexStore.h"
 #include "EnumAnalyzeGeneratedMethods.h"
 #include "EnumClinitAnalysis.h"
 #include "EnumConfig.h"
@@ -454,6 +455,13 @@ std::set<optimize_enums::UnsafeType> rejection_reasons(
         }
       });
   return reasons;
+}
+
+// Options for OptimizeEnumsPass that set `name` to `value`.
+Json::Value pass_option(const std::string& name, bool value) {
+  Json::Value options;
+  options[name] = value;
+  return options;
 }
 
 TEST_F(OptimizeEnumsTest, analyzeRConstMembers) {
@@ -3592,6 +3600,29 @@ TEST_F(OptimizeEnumsTest,
             inline_enum_values::Result::kIneligible);
 }
 
+// javac calls `$values()` once, but other DEX producers may call it again in
+// <clinit>, as in this Java-like code (`make_tab_enum` emits the first call):
+//
+//   static {
+//     A = new Tab("A", 0);
+//     $VALUES = $values();
+//     ALL = Arrays.asList($values());
+//   }
+//
+// Inlining one call would leave the other calling the deleted method, and
+// inlining both would duplicate the array construction, so `$values()` stays.
+TEST_F(OptimizeEnumsTest, inlineEnumValuesKeepsValuesCalledTwiceByClinit) {
+  auto* tab = make_tab_enum(R"(
+        (invoke-static () "LTab;.$values:()[LTab;")
+        (move-result-object v4)
+        (invoke-static (v4) "Ljava/util/Arrays;.asList:([Ljava/lang/Object;)Ljava/util/List;")
+  )",
+                            "");
+  EXPECT_EQ(inline_enum_values::run(tab),
+            inline_enum_values::Result::kIneligible);
+  EXPECT_NE(DexMethod::get_method("LTab;.$values:()[LTab;"), nullptr);
+}
+
 // An Object parameter passed to a method handle call may reach any code, so an
 // enum passed for it cannot be boxed:
 //
@@ -5203,14 +5234,17 @@ TEST_F(OptimizeEnumsTest, instanceParameterObservationUsesArgumentIndex) {
   EXPECT_EQ(summary.returned_param, std::nullopt);
 }
 
-// Runs OptimizeEnumsPass on `store` and returns the metrics it reports.
-UnorderedMap<std::string, int64_t> run_optimize_enums(DexStore store) {
+// Runs OptimizeEnumsPass, configured by `options`, on `store` and returns the
+// metrics it reports.
+UnorderedMap<std::string, int64_t> run_optimize_enums(
+    DexStore store, const Json::Value& options = Json::objectValue) {
   DexStoresVector stores({std::move(store)});
   optimize_enums::OptimizeEnumsPass pass;
-  Json::Value conf_obj = Json::nullValue;
+  Json::Value conf_obj;
+  conf_obj["OptimizeEnumsPass"] = options;
   ConfigFiles conf(conf_obj);
   conf.parse_global_config();
-  PassManager manager({&pass});
+  PassManager manager({&pass}, conf, RedexOptions{});
   manager.run_passes(stores, conf);
   for (const auto& info : manager.get_pass_info()) {
     if (info.pass == &pass) {
@@ -5219,6 +5253,25 @@ UnorderedMap<std::string, int64_t> run_optimize_enums(DexStore store) {
   }
   ADD_FAILURE() << "OptimizeEnumsPass did not run";
   return {};
+}
+
+// Without `box_enums_with_interfaces`, an enum that implements an interface
+// stays an enum for that reason alone.
+TEST_F(OptimizeEnumsTest, enumWithInterfaceStaysEnumWhenOptionIsOff) {
+  auto store = create_enum_store();
+  ClassCreator ic(DexType::make_type("LMarker;"));
+  ic.set_super(type::java_lang_Object());
+  ic.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* marker = ic.create();
+  store.add_classes({marker});
+  auto* bar = type_class(DexType::get_type("LBar;"));
+  bar->set_interfaces(DexTypeList::make_type_list({marker->get_type()}));
+
+  auto metrics = run_optimize_enums(
+      std::move(store), pass_option("box_enums_with_interfaces", false));
+
+  EXPECT_TRUE(is_enum(bar));
+  EXPECT_EQ(metrics["reason.HasInterfaces"], 1);
 }
 
 // The opcodes of the method of `LOuter;` whose name starts with `prefix`.
@@ -5674,4 +5727,126 @@ TEST_F(OptimizeEnumsTest, switchMapArrayStoredInNoFieldIsSkipped) {
     }
   }
   EXPECT_EQ(cases, std::set<int32_t>{0});
+}
+
+namespace {
+
+void run_pass_on_stores(DexStoresVector& stores) {
+  walk::code(build_class_scope(stores),
+             [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  ConfigFiles conf(Json::nullValue);
+  conf.parse_global_config();
+  manager.run_passes(stores, conf);
+}
+
+bool refers_to_type(const DexMethod* method, const DexType* type) {
+  for (const auto& mie : InstructionIterable(method->get_code())) {
+    auto* insn = mie.insn;
+    if (insn->has_method() && insn->get_method()->get_class() == type) {
+      return true;
+    }
+    if (insn->has_type() && insn->get_type() == type) {
+      return true;
+    }
+    if (insn->has_field() && insn->get_field()->get_class() == type) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Root store:
+
+  public class Base {
+    public static void use(Bar state) { <code using state> }
+  }
+
+Feature store (a feature module): enum Bar, and
+
+  class Feature { static void init() { Base.use(Bar.Y); } }
+
+Code of the root store may name the feature's Bar in a signature, like a
+listener that a feature calls, but no root-store code may refer to Bar's
+class. Runs the pass with `code`, instructions that use `state` in `v0`, as the
+body of `Base.use`, and returns whether `Base.use` then refers to Bar's class.
+*/
+bool base_store_refers_to_feature_enum(const std::string& code) {
+  auto root = create_enum_store();
+  auto* bar_type = DexType::make_type("LBar;");
+  auto* bar = type_class(bar_type);
+  auto& dex = root.get_dexen().at(0);
+  dex.erase(std::remove(dex.begin(), dex.end(), bar), dex.end());
+
+  ClassCreator bc(DexType::make_type("LBase;"));
+  bc.set_super(type::java_lang_Object());
+  bc.set_access(ACC_PUBLIC);
+  auto* use = assembler::method_from_string(R"(
+    (method (public static) "LBase;.use:(LBar;)V"
+      (
+        (load-param-object v0)
+        )" + code + R"(
+        (return-void)
+      )
+    )
+  )");
+  bc.add_method(use);
+  auto* base = bc.create();
+  root.add_classes({base});
+
+  ClassCreator fc(DexType::make_type("LFeature;"));
+  fc.set_super(type::java_lang_Object());
+  fc.add_method(assembler::method_from_string(R"(
+    (method (public static) "LFeature;.init:()V"
+      (
+        (sget-object "LBar;.Y:LBar;")
+        (move-result-pseudo-object v0)
+        (invoke-static (v0) "LBase;.use:(LBar;)V")
+        (return-void)
+      )
+    )
+  )"));
+  auto* feature_cls = fc.create();
+  DexStore feature("feature");
+  feature.add_classes({bar, feature_cls});
+
+  DexStoresVector stores({root, feature});
+  EXPECT_TRUE(XStoreRefs(stores, /* normal_primary_dex */ false)
+                  .illegal_ref(base->get_type(), bar_type));
+  run_pass_on_stores(stores);
+  return refers_to_type(use, bar_type);
+}
+
+} // namespace
+
+// Replacing Bar's constants by Integers would turn each of these calls into a
+// call of a helper on Bar's class.
+TEST_F(OptimizeEnumsTest, toStringInBaseStoreKeepsAFeatureEnum) {
+  EXPECT_FALSE(base_store_refers_to_feature_enum(
+      R"((invoke-virtual (v0) "Ljava/lang/Enum;.toString:()Ljava/lang/String;"))"));
+}
+
+TEST_F(OptimizeEnumsTest, nameInBaseStoreKeepsAFeatureEnum) {
+  EXPECT_FALSE(base_store_refers_to_feature_enum(
+      R"((invoke-virtual (v0) "Ljava/lang/Enum;.name:()Ljava/lang/String;"))"));
+}
+
+TEST_F(OptimizeEnumsTest, hashCodeInBaseStoreKeepsAFeatureEnum) {
+  EXPECT_FALSE(base_store_refers_to_feature_enum(
+      R"((invoke-virtual (v0) "Ljava/lang/Enum;.hashCode:()I"))"));
+}
+
+TEST_F(OptimizeEnumsTest, valueOfInBaseStoreKeepsAFeatureEnum) {
+  EXPECT_FALSE(base_store_refers_to_feature_enum(
+      R"((invoke-static (v0) "Ljava/lang/String;.valueOf:(Ljava/lang/Object;)Ljava/lang/String;"))"));
+}
+
+TEST_F(OptimizeEnumsTest, appendInBaseStoreKeepsAFeatureEnum) {
+  EXPECT_FALSE(base_store_refers_to_feature_enum(R"(
+        (new-instance "Ljava/lang/StringBuilder;")
+        (move-result-pseudo-object v1)
+        (invoke-direct (v1) "Ljava/lang/StringBuilder;.<init>:()V")
+        (invoke-virtual (v1 v0) "Ljava/lang/StringBuilder;.append:(Ljava/lang/Object;)Ljava/lang/StringBuilder;")
+  )"));
 }

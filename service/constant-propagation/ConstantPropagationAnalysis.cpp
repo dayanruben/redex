@@ -1535,8 +1535,7 @@ bool EnumFieldAnalyzer::analyze_invoke(const EnumFieldAnalyzerState& state,
                                        ConstantEnvironment* env) {
   auto op = insn->opcode();
   if (op == OPCODE_INVOKE_VIRTUAL) {
-    auto* method =
-        resolve_method_deprecated(insn->get_method(), MethodSearch::Virtual);
+    auto* method = resolve_method(insn->get_method(), MethodSearch::Virtual);
     if (method == nullptr) {
       return false;
     }
@@ -1782,8 +1781,11 @@ bool NewObjectAnalyzer::analyze_instance_of(
       (cls->is_external() && obj_type != insn->get_type())) {
     return false;
   }
-  auto res = type::check_cast(obj_type, insn->get_type());
-  env->set(RESULT_REGISTER, SignedConstantDomain(res ? 1 : 0));
+  auto res = type::is_instance_of_if_known(obj_type, insn->get_type());
+  if (!res) {
+    return false;
+  }
+  env->set(RESULT_REGISTER, SignedConstantDomain(*res ? 1 : 0));
   return true;
 }
 

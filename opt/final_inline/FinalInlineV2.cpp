@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "CFGMutation.h"
+#include "ClassInitStrategy.h"
 #include "ConfigFiles.h"
 #include "ConstantPropagationState.h"
 #include "Debug.h"
@@ -24,9 +25,11 @@
 #include "Resolver.h"
 #include "Show.h"
 #include "Shrinker.h"
+#include "StaticFieldReadAnalysis.h"
 #include "Timer.h"
 #include "Trace.h"
 #include "Walkers.h"
+#include "WorkQueue.h"
 
 /*
  * dx-generated class initializers often use verbose bytecode sequences to
@@ -130,45 +133,6 @@ class encoding_visitor
   const DexType* m_declaring_type;
 };
 
-class ClassInitStrategy final : public call_graph::SingleCalleeStrategy {
- public:
-  explicit ClassInitStrategy(
-      const method_override_graph::Graph& method_override_graph,
-      const Scope& scope)
-      : call_graph::SingleCalleeStrategy(method_override_graph, scope) {}
-
-  // Besides calls, links each instruction to the class initializers it may
-  // start, so that a graph rooted at only some of the class initializers still
-  // holds all the code they may run.
-  call_graph::CallSites get_callsites(const DexMethod* method) const override {
-    auto callsites = SingleCalleeStrategy::get_callsites(method);
-    const auto* code = method->get_code();
-    if (code == nullptr) {
-      return callsites;
-    }
-    cfg_adapter::iterate_with_iterator(
-        const_cast<IRCode*>(code), [&](const IRList::iterator& it) {
-          for (auto* clinit : get_clinits_run_by(method, it->insn)) {
-            callsites.emplace_back(clinit, it->insn);
-          }
-          return cfg_adapter::LOOP_CONTINUE;
-        });
-    return callsites;
-  }
-
-  call_graph::RootAndDynamic get_roots() const override {
-    call_graph::RootAndDynamic root_and_dynamic;
-    auto& roots = root_and_dynamic.roots;
-
-    walk::methods(m_scope, [&](DexMethod* method) {
-      if (method::is_clinit(method)) {
-        roots.insert(method);
-      }
-    });
-    return root_and_dynamic;
-  }
-};
-
 void encode_values(DexClass* cls,
                    const FieldEnvironment& field_env,
                    const PatriciaTreeSet<const DexField*>& blocklist,
@@ -189,232 +153,45 @@ void encode_values(DexClass* cls,
   }
 }
 
+// Joins into `values` each field's value on entry to every initializer
+// instruction that runs code which may read it (`reads.at_insn`). `fp_iter`
+// has run on `cfg`.
+void join_values_seen_during_clinit(
+    const cp::StaticFieldReadAnalysis::ClinitReads& reads,
+    const cp::intraprocedural::FixpointIterator& fp_iter,
+    const cfg::ControlFlowGraph& cfg,
+    cp::ConstantFieldPartition* values) {
+  if (reads.at_insn.empty()) {
+    return;
+  }
+  for (cfg::Block* b : cfg.blocks()) {
+    auto env = fp_iter.get_entry_state_at(b);
+    auto last_insn = b->get_last_insn();
+    for (const auto& mie : InstructionIterable(b)) {
+      auto* insn = mie.insn;
+      auto it = reads.at_insn.find(insn);
+      if (it != reads.at_insn.end()) {
+        for (const auto* field : it->second.elements()) {
+          values->update(field, [&](ConstantValue* value) {
+            value->join_with(env.get_field_environment().get(field));
+          });
+        }
+      }
+      fp_iter.analyze_instruction(insn, &env, insn == last_insn->insn);
+    }
+  }
+}
+
 } // namespace
 
 namespace final_inline {
-
-call_graph::Graph build_class_init_graph(const Scope& scope) {
-  Timer t("Build class init graph");
-  auto graph = call_graph::Graph(
-      ClassInitStrategy(*method_override_graph::build_graph(scope), scope));
-  return graph;
-}
-
-StaticFieldReadAnalysis::StaticFieldReadAnalysis(
-    const call_graph::Graph& call_graph,
-    const UnorderedSet<std::string>& allowed_opaque_callee_names)
-    : m_graph(call_graph) {
-
-  // By default, the analysis gives up when it sees a true virtual callee.
-  // However, we can allow some methods to be treated as if no field is read
-  // from the callees so the analysis gives up less often.
-  for (const auto& name : UnorderedIterable(allowed_opaque_callee_names)) {
-    DexMethodRef* callee = DexMethod::get_method(name);
-    if (callee != nullptr) {
-      m_allowed_opaque_callees.emplace(callee);
-    }
-  }
-}
-
-/*
- * If a field is both read and written to in its initializer, then we can
- * update its encoded value with the value at exit only if the reads (sgets) are
- * are dominated by the writes (sputs) -- otherwise we may change program
- * semantics. Checking for dominance takes some work, and static fields are
- * rarely read in their class' <clinit>, so we simply avoid inlining all fields
- * that are read in their class' <clinit>.
- *
- * This analysis is an interprocedural analysis that collects all static field
- * reads from the current method, the methods it calls and the class
- * initializers its instructions start.
- */
-
-StaticFieldReadAnalysis::Result StaticFieldReadAnalysis::analyze(
-    const DexMethod* method) {
-  UnorderedSet<const DexMethod*> pending;
-
-  Result last = Result::bottom();
-  while (true) {
-    Result new_result = analyze(method, pending);
-    if (pending.count(method) == 0 || new_result == last) {
-      pending.erase(method);
-      m_finalized.emplace(method);
-      return new_result;
-    } else {
-      last = new_result;
-    }
-  }
-}
-
-StaticFieldReadAnalysis::Result StaticFieldReadAnalysis::analyze(
-    const DexMethod* method, UnorderedSet<const DexMethod*>& pending_methods) {
-
-  if (method == nullptr) {
-    return {};
-  }
-
-  if (m_finalized.count(method) != 0u) {
-    return m_summaries.at(method);
-  }
-
-  auto* code = const_cast<IRCode*>(method->get_code());
-  if (code == nullptr) {
-    return {};
-  }
-
-  Result ret{};
-  cfg_adapter::iterate_with_iterator(code, [&](const IRList::iterator& it) {
-    for_each_field_access(it->insn, [&](IROpcode op, DexFieldRef* field_ref,
-                                        const DexMethodHandle* method_handle) {
-      if (!opcode::is_an_sget(op)) {
-        return;
-      }
-      // Reads are recorded as the field they resolve to, as writes are; a
-      // handle reads the field that ART resolves for it.
-      auto* field = method_handle == nullptr
-                        ? resolve_field(field_ref, FieldSearch::Static)
-                        : resolve_field_handle(method_handle);
-      if (field != nullptr) {
-        ret.add(field);
-      }
-    });
-    return cfg_adapter::LOOP_CONTINUE;
-  });
-
-  pending_methods.emplace(method);
-  m_summaries[method] = ret;
-
-  bool callee_pending = false;
-
-  // Joins what `callees` read into `ret`; returns false once `ret` is top.
-  auto join_callees = [&](const call_graph::MethodSet& callees) {
-    for (const DexMethod* callee : UnorderedIterable(callees)) {
-      Result callee_result;
-      if (pending_methods.count(callee) != 0u) {
-        callee_pending = true;
-        callee_result = m_summaries.at(callee);
-      } else {
-        callee_result = analyze(callee, pending_methods);
-      }
-      ret.join_with(callee_result);
-      if (ret.is_top()) {
-        callee_pending = false;
-        return false;
-      }
-      if (pending_methods.count(callee) != 0u) {
-        callee_pending = true;
-      }
-    }
-    return true;
-  };
-
-  cfg_adapter::iterate_with_iterator(code, [&](const IRList::iterator& it) {
-    auto* insn = it->insn;
-    if (opcode::is_invoke_polymorphic(insn->opcode()) ||
-        opcode::is_invoke_custom(insn->opcode()) ||
-        (opcode::is_a_method_invoke(insn->opcode()) &&
-         method::runs_method_handle_target(insn->get_method()))) {
-      // The method handle or call site decides at run time what runs.
-      ret = Result::top();
-      callee_pending = false;
-      return cfg_adapter::LOOP_BREAK;
-    }
-    // The class initializers an instruction starts run whatever else it runs,
-    // even when it calls a method assumed to read nothing.
-    call_graph::MethodSet clinits;
-    for (auto* clinit : get_clinits_run_by(method, insn)) {
-      clinits.insert(clinit);
-    }
-    if (!clinits.empty() && !join_callees(clinits)) {
-      return cfg_adapter::LOOP_BREAK;
-    }
-    bool keep_going = true;
-    for_each_invoke(insn, [&](IROpcode op, DexMethodRef* method_ref,
-                              const DexMethodHandle* method_handle) {
-      if (!keep_going) {
-        return;
-      }
-      // Like the callee of an invoke, a method that is external or allowed to
-      // be opaque is assumed to read none of the fields.
-      auto reads_nothing = [&](const DexMethod* callee) {
-        return is_external_call(method_ref, callee) ||
-               (callee != nullptr &&
-                (!callee->is_concrete() ||
-                 m_allowed_opaque_callees.count(callee) != 0u));
-      };
-      auto give_up = [&]() {
-        TRACE(FINALINLINE, 2, "%s has opaque callees %s", SHOW(method),
-              SHOW(method_ref));
-        ret = Result::top();
-        callee_pending = false;
-        keep_going = false;
-      };
-      bool dispatches =
-          opcode::is_invoke_virtual(op) || opcode::is_invoke_interface(op);
-      if (method_handle != nullptr && !dispatches) {
-        // The call graph has no edges for the calls that method handles make.
-        // A handle that does not dispatch runs one of these methods, which for
-        // an invoke-direct handle can depend on the ART version.
-        auto handle_callees =
-            resolve_method_handle_callees(method_handle, method);
-        if (handle_callees.empty()) {
-          // Its target is unknown, unless it is external.
-          if (!reads_nothing(nullptr)) {
-            give_up();
-          }
-          return;
-        }
-        call_graph::MethodSet analyzed_callees;
-        for (auto* callee : handle_callees) {
-          if (!reads_nothing(callee)) {
-            analyzed_callees.insert(callee);
-          }
-        }
-        keep_going = join_callees(analyzed_callees);
-        return;
-      }
-      auto* callee_method_def =
-          method_handle == nullptr
-              ? resolve_method_deprecated(method_ref, opcode_to_search(op),
-                                          method)
-              : resolve_method_handle(method_handle, method);
-      if (reads_nothing(callee_method_def)) {
-        return;
-      }
-      // A call whose target is unknown, and a method handle that dispatches,
-      // have no callees in the graph, so the analysis gives up on them. The
-      // graph also links the call to the class initializers it may start,
-      // which are joined above and are not callees.
-      call_graph::MethodSet callees;
-      if (method_handle == nullptr) {
-        for (const auto* callee :
-             UnorderedIterable(resolve_callees_in_graph(m_graph, insn))) {
-          if (!method::is_clinit(callee)) {
-            callees.insert(callee);
-          }
-        }
-      }
-      if (callees.empty()) {
-        give_up();
-        return;
-      }
-      keep_going = join_callees(callees);
-    });
-    return keep_going ? cfg_adapter::LOOP_CONTINUE : cfg_adapter::LOOP_BREAK;
-  });
-  if (!callee_pending) {
-    pending_methods.erase(method);
-  }
-  m_summaries[method] = ret;
-  return ret;
-}
 
 /*
  * This method determines the values of the static fields after the <clinit>
  * has finished running and generates their encoded_value equivalents.
  *
- * Additionally, for static final fields, this method collects and returns them
- * as part of the WholeProgramState object.
+ * Additionally, for static final fields, it returns, as a WholeProgramState,
+ * the values that code outside the <clinit> can see.
  */
 cp::WholeProgramState analyze_and_simplify_clinits(
     const Scope& scope,
@@ -426,7 +203,7 @@ cp::WholeProgramState analyze_and_simplify_clinits(
     const cp::NullCheckMethods& null_check_methods,
     const method_override_graph::Graph& method_override_graph,
     const method::MethodHandleFields& method_handle_fields,
-    size_t* init_cycles,
+    const init_deps::ClinitOrder& clinit_order,
     size_t* deleted_methods) {
   const UnorderedSet<DexMethodRef*> pure_methods = get_pure_methods();
   cp::WholeProgramState wps(blocklist_types);
@@ -434,16 +211,19 @@ cp::WholeProgramState analyze_and_simplify_clinits(
       cp::get_clinit_only_written_fields(scope, method_handle_fields);
 
   auto graph =
-      call_graph::Graph(ClassInitStrategy(method_override_graph, scope));
-  StaticFieldReadAnalysis analysis(graph, allowed_opaque_callee_names);
+      call_graph::Graph(cp::ClassInitStrategy(method_override_graph, scope));
+  cp::StaticFieldReadAnalysis analysis(graph, allowed_opaque_callee_names);
 
-  for (DexClass* cls : reverse_tsort_by_clinit_deps(scope, *init_cycles)) {
+  for (DexClass* cls : clinit_order.ordered) {
     auto* clinit = cls->get_clinit();
     if (clinit != nullptr && !method::is_optimizable(clinit)) {
       continue;
     }
     ConstantEnvironment env;
     cp::set_encoded_values(cls, &env);
+    // The values that code other than the initializer may read from the
+    // fields, besides their values at its end in `env`.
+    cp::ConstantFieldPartition seen;
     if (clinit != nullptr) {
       auto* code = clinit->get_code();
       {
@@ -460,16 +240,20 @@ cp::WholeProgramState analyze_and_simplify_clinits(
         const ConstantEnvironment entry_env = env;
         intra_cp.run(entry_env);
         env = intra_cp.get_exit_state_at(cfg.exit_block());
+        // Compute this before the re-run and the transform below, which
+        // replace the constant-propagation states and the instructions
+        // `reads.at_insn` is keyed by. The pass keeps the encoded values of the
+        // fields in `reads.at_insn` as they are, so the values this
+        // constant-propagation run computed for them are the values those
+        // reads see.
+        const auto reads = analysis.analyze_clinit(cls);
+        join_values_seen_during_clinit(reads, intra_cp, cfg, &seen);
 
         // Generate the new encoded_values and, if needed, re-run the analysis.
-        StaticFieldReadAnalysis::Result res = analysis.analyze(clinit);
-
-        if (res.is_bottom() || res.is_top()) {
-          TRACE(FINALINLINE, 1, "Skipped encoding for class %s.", SHOW(cls));
-        } else {
-          encode_values(cls, env.get_field_environment(), res.elements(),
-                        xstores);
-        }
+        // When what a clinit instruction runs is unknown, read_during_clinit
+        // holds every field of the class, so nothing is encoded.
+        encode_values(cls, env.get_field_environment(),
+                      reads.read_during_clinit.elements(), xstores);
         auto fresh_env = ConstantEnvironment();
         cp::set_encoded_values(cls, &fresh_env);
         // Encoding changes nothing else the analysis reads, so from the same
@@ -495,7 +279,23 @@ cp::WholeProgramState analyze_and_simplify_clinits(
         (*deleted_methods)++;
       }
     }
-    wps.collect_static_finals(cls, env.get_field_environment());
+    auto field_env = env.get_field_environment();
+    for (const auto* field : cls->get_sfields()) {
+      field_env.update(field, [&](const ConstantValue& value) {
+        return value.join(seen.get(field));
+      });
+    }
+    // The initializers that run before this one read the fields before ART
+    // installs their encoded values, so they see the default values. That
+    // holds whatever the encoded values are, so those reads do not prevent
+    // encoding.
+    const auto read_before_clinit = analysis.analyze_reads_before_clinit(cls);
+    for (const auto* field : read_before_clinit.elements()) {
+      field_env.update(field, [](const ConstantValue& value) {
+        return value.join(ConstantValue(SignedConstantDomain(0)));
+      });
+    }
+    wps.collect_static_finals(cls, field_env);
   }
   return wps;
 }
@@ -525,13 +325,20 @@ cp::WholeProgramState analyze_and_simplify_inits(
   UnorderedSet<const DexField*> eligible_fields;
   insert_unordered_iterable(eligible_fields, eligible_ifields);
   cp::WholeProgramState wps(blocklist_types);
-  for (DexClass* cls : reverse_tsort_by_init_deps(scope, possible_cycles)) {
+  // Analyzes the <init> of `cls` and returns the values of its instance fields
+  // after it, or nothing if the class is not analyzed. It finds in `wps` the
+  // same values as when the classes ran one at a time: those of the classes it
+  // reads fields of, which earlier levels have recorded, and no others. A
+  // class it reads through a cycle comes in a later level, and a field written
+  // outside its own class's <init> is never recorded.
+  auto analyze_and_simplify_init =
+      [&](DexClass* cls) -> std::optional<FieldEnvironment> {
     if (cls->is_external()) {
-      continue;
+      return std::nullopt;
     }
     auto ctors = cls->get_ctors();
     if (ctors.size() > 1) {
-      continue;
+      return std::nullopt;
     }
     if (ctors.size() == 1) {
       bool has_same_type_arg = false;
@@ -542,7 +349,7 @@ cp::WholeProgramState analyze_and_simplify_inits(
         }
       }
       if (has_same_type_arg) {
-        continue;
+        return std::nullopt;
       }
     }
     ConstantEnvironment env;
@@ -551,7 +358,7 @@ cp::WholeProgramState analyze_and_simplify_inits(
     if (ctors.size() == 1) {
       auto* ctor = ctors[0];
       if (!method::is_optimizable(ctor)) {
-        continue;
+        return std::nullopt;
       }
       auto* code = ctor->get_code();
       auto& cfg = code->cfg();
@@ -584,8 +391,20 @@ cp::WholeProgramState analyze_and_simplify_inits(
       LocalDce(&init_classes_with_side_effects, pure_methods)
           .dce(cfg, /* normalize_new_instances */ true, ctor->get_class());
     }
-    wps.collect_instance_finals(cls, eligible_ifields,
-                                env.get_field_environment());
+    return env.get_field_environment();
+  };
+  for (const auto& level : group_by_init_deps(scope, possible_cycles)) {
+    std::vector<std::optional<FieldEnvironment>> field_envs(level.size());
+    workqueue_run_for<size_t>(0, level.size(), [&](size_t i) {
+      field_envs[i] = analyze_and_simplify_init(level[i]);
+    });
+    // Recording after the whole level keeps `wps` unchanged while it is read.
+    for (size_t i = 0; i < level.size(); ++i) {
+      if (field_envs[i]) {
+        wps.collect_instance_finals(level[i], eligible_ifields,
+                                    std::move(*field_envs[i]));
+      }
+    }
   }
   return wps;
 }
@@ -696,16 +515,17 @@ FinalInlinePassV2::Stats FinalInlinePassV2::run(
     const method::MethodHandleFields& method_handle_fields,
     const Config& config,
     std::optional<DexStoresVector*> stores) {
-  size_t clinit_cycles = 0;
   size_t deleted_clinits = 0;
+  const auto clinit_order = reverse_tsort_by_clinit_deps(scope);
   auto wps = final_inline::analyze_and_simplify_clinits(
       scope, init_classes_with_side_effects, xstores, config.blocklist_types,
       {}, null_check_methods, method_override_graph, method_handle_fields,
-      &clinit_cycles, &deleted_clinits);
+      clinit_order, &deleted_clinits);
   auto res = inline_final_gets(stores, scope, conf, min_sdk,
                                init_classes_with_side_effects, xstores, wps,
                                config.blocklist_types, cp::FieldType::STATIC);
-  return {res.inlined_count, res.init_classes, clinit_cycles, deleted_clinits};
+  return {res.inlined_count, res.init_classes, clinit_order.init_cycles,
+          deleted_clinits, clinit_order.left_out.size()};
 }
 
 FinalInlinePassV2::Stats FinalInlinePassV2::run_inline_ifields(
@@ -772,6 +592,8 @@ void FinalInlinePassV2::run_pass(DexStoresVector& stores,
   mgr.incr_metric("num_init_classes", sfield_stats.init_classes);
   mgr.incr_metric("num_possible_clinit_cycles", sfield_stats.possible_cycles);
   mgr.incr_metric("num_possible_init_cycles", ifield_stats.possible_cycles);
+  mgr.incr_metric("num_classes_left_out_of_clinit_order",
+                  sfield_stats.left_out_classes);
 }
 
 static FinalInlinePassV2 s_pass;

@@ -7,6 +7,9 @@
 
 #include <algorithm>
 #include <fstream>
+#include <iterator>
+#include <set>
+#include <sstream>
 
 #include <boost/filesystem/directory.hpp>
 #include <boost/filesystem/operations.hpp>
@@ -16,6 +19,7 @@
 #include "ApkResources.h"
 #include "ConfigFiles.h"
 #include "Creators.h"
+#include "DedupResources.h"
 #include "DexAnnotation.h"
 #include "DexClass.h"
 #include "GlobalConfig.h"
@@ -27,8 +31,10 @@
 #include "RedexResources.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
+#include "ResourceValueMergingPass.h"
 #include "ResourcesTestDefs.h"
 #include "ResourcesValidationHelper.h"
+#include "SplitResourceTables.h"
 #include "Styles.h"
 #include "androidfw/ResourceTypes.h"
 #include "arsc/TestStructures.h"
@@ -68,6 +74,79 @@ void setup_resources_and_run(
   ApkResources resources(tmp_dir.path);
   callback(tmp_dir.path, &resources);
 }
+
+// Moves every file the resource table names to a short path directly under
+// res/ and points the table at it, as the resource path shortening of Android
+// build tools does: res/raw/keep_resources1.xml becomes, say, res/3.xml.
+void shorten_resource_paths(const std::string& extract_dir) {
+  ApkResources resources(extract_dir);
+  auto res_table = resources.load_res_table();
+  std::map<std::string, std::string> old_to_new;
+  for (auto id : res_table->sorted_res_ids) {
+    for (const auto& file : res_table->get_files_by_rid(id)) {
+      if (!old_to_new.contains(file)) {
+        auto short_path = std::string(RES_DIRECTORY) + "/" +
+                          std::to_string(old_to_new.size()) +
+                          path(file).extension().string();
+        old_to_new.emplace(file, std::move(short_path));
+      }
+    }
+  }
+  for (const auto& [old_path, new_path] : old_to_new) {
+    auto old_file = path(extract_dir) / old_path;
+    if (exists(old_file)) {
+      rename(old_file, path(extract_dir) / new_path);
+    }
+  }
+  res_table->obfuscate_resource_and_serialize(resources.find_resources_files(),
+                                              old_to_new, {}, {}, {});
+}
+
+// Moves the last resource of type raw to a new type named raw.2, as
+// SplitResourceTablesPass does when it splits a type, and returns its file.
+std::string split_last_raw_resource(const std::string& extract_dir) {
+  ApkResources resources(extract_dir);
+  auto res_table = resources.load_res_table();
+  auto raw_types =
+      res_table->get_types_by_name(UnorderedSet<std::string>{"raw"});
+  auto raw_type = *unordered_any(raw_types);
+  uint32_t last_raw_id = 0;
+  for (auto id : res_table->sorted_res_ids) {
+    if ((id & TYPE_MASK_BIT) == raw_type) {
+      last_raw_id = id;
+    }
+  }
+  auto file = res_table->get_files_by_rid(last_raw_id).at(0);
+  std::vector<std::string> type_names;
+  res_table->get_type_names(&type_names);
+  auto new_type_idx = static_cast<uint8_t>(type_names.size() + 1);
+  std::vector<android::ResTable_config> configs;
+  res_table->get_configurations(APPLICATION_PACKAGE, "raw", &configs);
+  std::vector<android::ResTable_config*> config_ptrs;
+  config_ptrs.reserve(configs.size());
+  for (auto& config : configs) {
+    config_ptrs.emplace_back(&config);
+  }
+  res_table->define_type(APPLICATION_PACKAGE, new_type_idx, "raw.2",
+                         config_ptrs, {last_raw_id});
+  res_table->delete_resource(last_raw_id);
+  uint32_t new_id =
+      PACKAGE_RESID_START | (new_type_idx << TYPE_INDEX_BIT_SHIFT);
+  res_table->remap_res_ids_and_serialize(resources.find_resources_files(),
+                                         {{last_raw_id, new_id}});
+  return extract_dir + "/" + file;
+}
+
+std::string read_file(const std::string& file_path) {
+  std::ifstream in(file_path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+const UnorderedSet<std::string> EXPECTED_KEEP_RESOURCES{
+    "CronetProviderClassName", "FooProviderClassName",
+    "BarProviderClassName",    "AnakinProviderClassName",
+    "YodaProviderClassName",   "PadmeProviderClassName",
+    "NabooProviderClassName",  "ObiWanProviderClassName"};
 
 DexStoresVector make_empty_stores() {
   DexStoresVector stores;
@@ -382,7 +461,7 @@ TEST(ApkResources, TestReachableRoots) {
             temp_dir_path, global_resources_config, options);
         // For this test, no roots from code are applicable.
         DexStoresVector stores = make_empty_stores();
-        auto roots = reachable_resources.get_resource_roots(stores);
+        auto roots = reachable_resources.get_resource_roots(stores, {});
         for (const auto& name : expected_resource_roots) {
           auto expected_id = res_table->name_to_ids.at(name).at(0);
           EXPECT_EQ(roots.count(expected_id), 1)
@@ -393,15 +472,40 @@ TEST(ApkResources, TestReachableRoots) {
 }
 
 TEST(ApkResources, TestKeepResources) {
-  UnorderedSet<std::string> expected_keep_resources{
-      "CronetProviderClassName", "FooProviderClassName",
-      "BarProviderClassName",    "AnakinProviderClassName",
-      "YodaProviderClassName",   "PadmeProviderClassName",
-      "NabooProviderClassName",  "ObiWanProviderClassName"};
   setup_resources_and_run(
       [&](const std::string& /* unused */, ApkResources* resources) {
         auto keep_resources_found = resources->get_all_keep_resources();
-        EXPECT_EQ(expected_keep_resources, keep_resources_found);
+        EXPECT_EQ(EXPECTED_KEEP_RESOURCES, keep_resources_found);
+      });
+}
+
+// Keep lists in raw files are still read after path shortening moves them out
+// of res/raw/.
+TEST(ApkResources, TestKeepResourcesWithShortenedPaths) {
+  setup_resources_and_run(
+      [&](const std::string& extract_dir, ApkResources* resources) {
+        shorten_resource_paths(extract_dir);
+        auto keep_resources_found = resources->get_all_keep_resources();
+        EXPECT_EQ(EXPECTED_KEEP_RESOURCES, keep_resources_found);
+      });
+}
+
+// Passes renumber resource ids in every file find_all_xml_files returns, so it
+// must leave out raw files wherever path shortening put them.
+TEST(ApkResources, FindAllXmlFilesLeavesOutShortenedRawFiles) {
+  setup_resources_and_run(
+      [&](const std::string& extract_dir, ApkResources* resources) {
+        shorten_resource_paths(extract_dir);
+        auto res_table = resources->load_res_table();
+        auto raw_id = res_table->name_to_ids.at("keep_resources2").at(0);
+        auto raw_file =
+            extract_dir + "/" + res_table->get_files_by_rid(raw_id).at(0);
+        auto layout_id = res_table->name_to_ids.at("activity_main").at(0);
+        auto layout_file =
+            extract_dir + "/" + res_table->get_files_by_rid(layout_id).at(0);
+        auto xml_files = resources->find_all_xml_files();
+        EXPECT_EQ(xml_files.count(raw_file), 0) << raw_file;
+        EXPECT_EQ(xml_files.count(layout_file), 1) << layout_file;
       });
 }
 
@@ -438,6 +542,7 @@ TEST(ApkResources, StyleAnalysis) {
                                      global_resource_config,
                                      options,
                                      stores,
+                                     {},
                                      additional_roots);
         auto ambiguous = style_analysis.ambiguous_styles();
         EXPECT_EQ(ambiguous.size(), ambiguous_style_names.size());
@@ -463,7 +568,7 @@ TEST_F(ApkResourcesCodeRootsTest, RFieldReadThroughMethodHandleIsRoot) {
         auto get_roots = [&](DexStoresVector& stores) {
           resources::ReachableResources reachable_resources(
               temp_dir_path, global_resources_config, options);
-          return reachable_resources.get_resource_roots(stores);
+          return reachable_resources.get_resource_roots(stores, {});
         };
         auto stores_without_code = make_empty_stores();
         auto roots_without_code = get_roots(stores_without_code);
@@ -521,7 +626,7 @@ TEST_F(ApkResourcesCodeRootsTest, CallSiteArgumentsAreRoots) {
     auto get_roots = [&](DexStoresVector& stores) {
       resources::ReachableResources reachable_resources(
           temp_dir_path, global_resources_config, options);
-      return reachable_resources.get_resource_roots(stores);
+      return reachable_resources.get_resource_roots(stores, {});
     };
     auto stores_without_code = make_empty_stores();
     auto roots_without_code = get_roots(stores_without_code);
@@ -587,6 +692,43 @@ TEST_F(ApkResourcesCodeRootsTest, CallSiteArgumentsAreRoots) {
   });
 }
 
+// A file stays raw when SplitResourceTablesPass moves its resource from type
+// raw to a type such as raw.2: passes leave it out of compiled XML and still
+// read its keep list.
+TEST(ApkResources, RawFilesOfSplitRawTypesStayRaw) {
+  setup_resources_and_run(
+      [&](const std::string& extract_dir, ApkResources* resources) {
+        auto raw_file = split_last_raw_resource(extract_dir);
+        auto xml_files = resources->find_all_xml_files();
+        EXPECT_EQ(xml_files.count(raw_file), 0) << raw_file;
+        EXPECT_EQ(EXPECTED_KEEP_RESOURCES, resources->get_all_keep_resources());
+      });
+}
+
+// A file stays raw when a resource of another type, such as an array item,
+// names it too.
+TEST(ApkResources, FilesThatRawResourcesNameStayRaw) {
+  setup_resources_and_run([&](const std::string& extract_dir,
+                              ApkResources* resources) {
+    std::string raw_path;
+    {
+      auto res_table = resources->load_res_table();
+      auto raw_id = res_table->name_to_ids.at("keep_resources2").at(0);
+      raw_path = res_table->get_files_by_rid(raw_id).at(0);
+      auto layout_id = res_table->name_to_ids.at("activity_main").at(0);
+      auto layout_path = res_table->get_files_by_rid(layout_id).at(0);
+      res_table->obfuscate_resource_and_serialize(
+          resources->find_resources_files(), {{layout_path, raw_path}}, {}, {},
+          {});
+    }
+    auto files = resources->load_res_table()->get_resource_files();
+    EXPECT_EQ(files.raw.count(raw_path), 1) << raw_path;
+    EXPECT_EQ(files.compiled.count(raw_path), 0) << raw_path;
+    auto raw_file = extract_dir + "/" + raw_path;
+    EXPECT_EQ(resources->find_all_xml_files().count(raw_file), 0) << raw_file;
+  });
+}
+
 class ApkResourcesPassTest : public RedexTest {};
 
 // A resource that only a tools:keep list keeps survives every pass that
@@ -613,4 +755,520 @@ TEST_F(ApkResourcesPassTest, KeepListsHoldAcrossPasses) {
           << "delete_unused_files=" << delete_unused_files;
     });
   }
+}
+
+// A reachable raw XML file is plain text wherever its path puts it, so
+// renumbering resource ids leaves it as it is.
+TEST_F(ApkResourcesPassTest, OptimizeResourcesLeavesRawFilesAlone) {
+  setup_resources_and_run([&](const std::string& extract_dir,
+                              ApkResources* resources) {
+    shorten_resource_paths(extract_dir);
+    std::string raw_file;
+    {
+      auto res_table = resources->load_res_table();
+      auto raw_id = res_table->name_to_ids.at("keep_resources2").at(0);
+      raw_file = extract_dir + "/" + res_table->get_files_by_rid(raw_id).at(0);
+    }
+    ASSERT_EQ(raw_file.find("/res/raw/"), std::string::npos);
+    auto raw_contents = read_file(raw_file);
+    ASSERT_FALSE(raw_contents.empty());
+
+    Json::Value pass_config;
+    pass_config["assume_reachable_prefixes"].append("keep_resources");
+    run_optimize_resources(extract_dir, pass_config);
+
+    EXPECT_EQ(read_file(raw_file), raw_contents);
+  });
+}
+
+// OptimizeResourcesPass leaves the files of the resources it removes behind
+// unless delete_unused_files is set. No resource names such a file any more,
+// so passes leave it alone, a raw one under res/raw/ too.
+TEST_F(ApkResourcesPassTest, FindAllXmlFilesLeavesOutLeftoverFiles) {
+  setup_resources_and_run([&](const std::string& extract_dir,
+                              ApkResources* resources) {
+    run_optimize_resources(extract_dir, Json::objectValue);
+    auto leftover_file = extract_dir + "/res/raw/keep_resources1.xml";
+    ASSERT_TRUE(exists(leftover_file));
+    ASSERT_EQ(resources->load_res_table()->name_to_ids.count("keep_resources1"),
+              0);
+    auto xml_files = resources->find_all_xml_files();
+    EXPECT_EQ(xml_files.count(leftover_file), 0) << leftover_file;
+  });
+}
+
+// A string value can spell the path of a file that no resource names, such as
+// a raw file that a removed resource left behind. Passes leave that file alone.
+TEST_F(ApkResourcesPassTest, OptimizeResourcesLeavesUnnamedFilesAlone) {
+  setup_resources_and_run(
+      [&](const std::string& extract_dir, ApkResources* resources) {
+        Json::Value pass_config;
+        pass_config["assume_reachable_prefixes"].append("keep_me");
+        run_optimize_resources(extract_dir, pass_config);
+        const std::string leftover_path = "res/raw/keep_resources1.xml";
+        auto leftover_file = extract_dir + "/" + leftover_path;
+        ASSERT_TRUE(exists(leftover_file));
+        {
+          auto res_table = resources->load_res_table();
+          ASSERT_EQ(res_table->name_to_ids.count("keep_resources1"), 0);
+          std::vector<std::string> values;
+          res_table->resolve_string_values_for_resource_reference(
+              res_table->name_to_ids.at("keep_me_unused_str").at(0), &values);
+          ASSERT_EQ(values.size(), 1);
+          res_table->obfuscate_resource_and_serialize(
+              resources->find_resources_files(),
+              {{values.at(0), leftover_path}}, {}, {}, {});
+        }
+        auto leftover_contents = read_file(leftover_file);
+
+        run_optimize_resources(extract_dir, pass_config);
+
+        EXPECT_EQ(read_file(leftover_file), leftover_contents);
+      });
+}
+
+namespace {
+
+// In instrumented builds (`cleanup_r_class_rewriting` off), an R class
+// <clinit> may call app code. Here the call comes after the store, so the
+// array the field holds at the end of the <clinit> is unknown:
+//
+//   public final class R$styleable {
+//     public static int[] ids;
+//     static {
+//       int[] a = {0x7f010000};
+//       ids = a;
+//       Hook.track();
+//     }
+//   }
+//
+// Without the array's ids, which resources the code uses is unknown, so
+// `pass`, which changes resources based on the R class arrays, changes
+// nothing.
+void expect_unknown_r_class_array_declines(Pass* pass) {
+  setup_resources_and_run([&](const std::string& temp_dir_path,
+                              ApkResources* /* unused */) {
+    auto* hook_cls = assembler::class_from_string(R"(
+      (class (public) "Lcom/example/Hook;"
+        (method (public static) "Lcom/example/Hook;.track:()V"
+          (
+            (return-void)
+          )
+        )
+      )
+    )");
+    auto* r_cls = assembler::class_from_string(R"(
+      (class (public final) "Lcom/example/R$styleable;"
+        (field (public static) "Lcom/example/R$styleable;.ids:[I")
+        (method (static constructor) "Lcom/example/R$styleable;.<clinit>:()V"
+          (
+            (const v0 1)
+            (new-array v0 "[I")
+            (move-result-pseudo-object v1)
+            (fill-array-data v1 #4 (7f010000))
+            (sput-object v1 "Lcom/example/R$styleable;.ids:[I")
+            (invoke-static () "Lcom/example/Hook;.track:()V")
+            (return-void)
+          )
+        )
+      )
+    )");
+    auto* clinit_code = r_cls->get_clinit()->get_code();
+    const auto clinit_before = assembler::to_string(clinit_code);
+    const auto arsc_path = temp_dir_path + "/resources.arsc";
+    const auto arsc_before = read_file(arsc_path);
+
+    DexStoresVector stores;
+    DexStore store("classes");
+    store.add_classes({hook_cls, r_cls});
+    stores.emplace_back(std::move(store));
+
+    Json::Value json_conf;
+    json_conf["apk_dir"] = temp_dir_path;
+    json_conf["redex"]["passes"].append(pass->name());
+    ConfigFiles conf(json_conf);
+    conf.parse_global_config();
+    conf.get_global_config()
+        .get_config_by_name<ResourceConfig>("resources")
+        ->cleanup_r_class_rewriting = false;
+    auto out_dir = redex::make_tmp_dir("ApkResourcesTestOut%%%%%%%%");
+    boost::filesystem::create_directories(
+        boost::filesystem::path(out_dir.path) / "meta");
+    conf.set_outdir(out_dir.path);
+
+    PassManager manager({pass}, conf);
+    manager.run_passes(stores, conf);
+
+    const auto& pass_info = manager.get_pass_info();
+    ASSERT_EQ(pass_info.size(), 1);
+    EXPECT_EQ(pass_info.front().metrics.at("skipped_for_unknown_r_class_array"),
+              1);
+    EXPECT_EQ(assembler::to_string(clinit_code), clinit_before);
+    EXPECT_EQ(read_file(arsc_path), arsc_before);
+  });
+}
+
+} // namespace
+
+TEST_F(ApkResourcesCodeRootsTest, UnknownRClassArrayDeclinesOptimizeResources) {
+  OptimizeResourcesPass pass;
+  expect_unknown_r_class_array_declines(&pass);
+}
+
+TEST_F(ApkResourcesCodeRootsTest, UnknownRClassArrayDeclinesDedupResources) {
+  DedupResourcesPass pass;
+  expect_unknown_r_class_array_declines(&pass);
+}
+
+TEST_F(ApkResourcesCodeRootsTest,
+       UnknownRClassArrayDeclinesSplitResourceTables) {
+  SplitResourceTablesPass pass;
+  expect_unknown_r_class_array_declines(&pass);
+}
+
+TEST_F(ApkResourcesCodeRootsTest,
+       UnknownRClassArrayDeclinesResourceValueMerging) {
+  ResourceValueMergingPass pass;
+  expect_unknown_r_class_array_declines(&pass);
+}
+
+namespace {
+
+struct OptimizeResourcesOutcome {
+  // The names of the resources left in the table.
+  std::set<std::string> names;
+  int64_t skipped_for_unknown_r_class_array{0};
+  // Whether resources.arsc is byte for byte what it was before the pass.
+  bool arsc_unchanged{false};
+};
+
+// Runs `pass` on a copy of the sample resources, with the given classes as the
+// app's code.
+OptimizeResourcesOutcome run_pass_on_sample_resources(Pass* pass,
+                                                      const Scope& classes) {
+  OptimizeResourcesOutcome outcome;
+  setup_resources_and_run([&](const std::string& temp_dir_path,
+                              ApkResources* /* unused */) {
+    DexStoresVector stores;
+    DexStore store("classes");
+    store.add_classes(classes);
+    stores.emplace_back(std::move(store));
+
+    auto arsc_path = temp_dir_path + "/resources.arsc";
+    auto arsc_before = read_file(arsc_path);
+    Json::Value json;
+    json["apk_dir"] = temp_dir_path;
+    json["redex"]["passes"].append(pass->name());
+    ConfigFiles config(json);
+    config.parse_global_config();
+    auto out_dir = redex::make_tmp_dir("ResourcePassOut%%%%%%%%");
+    create_directories(boost::filesystem::path(out_dir.path) / "meta");
+    config.set_outdir(out_dir.path);
+    PassManager manager({pass}, config);
+    manager.run_passes(stores, config);
+
+    const auto& metrics = manager.get_pass_info().at(0).metrics;
+    auto it = metrics.find(resources::METRIC_SKIPPED_FOR_UNKNOWN_R_CLASS_ARRAY);
+    if (it != metrics.end()) {
+      outcome.skipped_for_unknown_r_class_array = it->second;
+    }
+    outcome.arsc_unchanged = read_file(arsc_path) == arsc_before;
+    ApkResources after(temp_dir_path);
+    auto res_table = after.load_res_table();
+    for (const auto& [name, _] : res_table->name_to_ids) {
+      outcome.names.insert(name);
+    }
+  });
+  return outcome;
+}
+
+OptimizeResourcesOutcome run_optimize_resources(const Scope& classes) {
+  OptimizeResourcesPass pass;
+  return run_pass_on_sample_resources(&pass, classes);
+}
+
+// A class parsed from `def` after replacing each "@ID@" with `id` in hex.
+DexClass* class_with_id(std::string def, uint32_t id) {
+  std::ostringstream hex;
+  hex << std::hex << id;
+  for (auto pos = def.find("@ID@"); pos != std::string::npos;
+       pos = def.find("@ID@")) {
+    def.replace(pos, 4, hex.str());
+  }
+  return assembler::class_from_string(def);
+}
+
+// Reads the first element of R$id.ids, the only reference to its resource.
+DexClass* make_user_class() {
+  return assembler::class_from_string(R"(
+    (class (public) "Lcom/fb/bundles/User;"
+      (method (public static) "Lcom/fb/bundles/User;.first:()I"
+        (
+          (sget-object "Lcom/fb/bundles/R$id;.ids:[I")
+          (move-result-pseudo-object v0)
+          (const v1 0)
+          (aget v0 v1)
+          (move-result-pseudo v2)
+          (return v2)
+        )
+      )
+    )
+  )");
+}
+
+constexpr const char* R_COLOR_COPYING_ID_X = R"(
+  (class (public final) "Lcom/fb/bundles/R$color;"
+    (field (public static) "Lcom/fb/bundles/R$color;.y:I")
+    (method (static constructor) "Lcom/fb/bundles/R$color;.<clinit>:()V"
+      (
+        (sget "Lcom/fb/bundles/R$id;.x:I")
+        (move-result-pseudo v0)
+        (sput v0 "Lcom/fb/bundles/R$color;.y:I")
+        (return-void)
+      )
+    )
+  )
+)";
+
+constexpr const char* R_ATTR = R"(
+  (class (public final) "Lcom/fb/bundles/R$attr;"
+    (field (public static) "Lcom/fb/bundles/R$attr;.z:I")
+  )
+)";
+
+// R.id and R.color copy each other's int field, and R.id.ids is {id}.
+Scope make_r_class_cycle_without_root(uint32_t id) {
+  auto* r_id = class_with_id(R"(
+    (class (public final) "Lcom/fb/bundles/R$id;"
+      (field (public static) "Lcom/fb/bundles/R$id;.x:I")
+      (field (public static final) "Lcom/fb/bundles/R$id;.ids:[I")
+      (method (static constructor) "Lcom/fb/bundles/R$id;.<clinit>:()V"
+        (
+          (sget "Lcom/fb/bundles/R$color;.y:I")
+          (move-result-pseudo v0)
+          (sput v0 "Lcom/fb/bundles/R$id;.x:I")
+          (const v1 1)
+          (new-array v1 "[I")
+          (move-result-pseudo-object v2)
+          (fill-array-data v2 #4 (@ID@))
+          (sput-object v2 "Lcom/fb/bundles/R$id;.ids:[I")
+          (return-void)
+        )
+      )
+    )
+  )",
+                             id);
+  return {r_id, assembler::class_from_string(R_COLOR_COPYING_ID_X)};
+}
+} // namespace
+
+class OptimizeResourcesRClassArraysTest : public RedexTest {
+ public:
+  // A resource that OptimizeResourcesPass deletes when no code references it.
+  std::pair<uint32_t, std::string> find_unreferenced_resource() {
+    std::map<uint32_t, std::string> id_to_name;
+    setup_resources_and_run(
+        [&](const std::string& /* unused */, ApkResources* resources) {
+          id_to_name = resources->load_res_table()->id_to_name;
+        });
+    auto kept = run_optimize_resources({}).names;
+    for (const auto& [id, name] : id_to_name) {
+      if (kept.count(name) == 0) {
+        return {id, name};
+      }
+    }
+    always_assert_log(false, "Every resource is kept without code");
+    return {};
+  }
+};
+
+// Synthetic example:
+//   class R { static class id { static int[] ids = {ID}; } }
+//   class User { static int first() { return R.id.ids[0]; } }
+// The array is the only reference to the resource, which keeps it.
+TEST_F(OptimizeResourcesRClassArraysTest, ResourceInRClassArrayIsKept) {
+  auto [id, name] = find_unreferenced_resource();
+  auto* r_id = class_with_id(R"(
+    (class (public final) "Lcom/fb/bundles/R$id;"
+      (field (public static final) "Lcom/fb/bundles/R$id;.ids:[I")
+      (method (static constructor) "Lcom/fb/bundles/R$id;.<clinit>:()V"
+        (
+          (const v1 1)
+          (new-array v1 "[I")
+          (move-result-pseudo-object v2)
+          (fill-array-data v2 #4 (@ID@))
+          (sput-object v2 "Lcom/fb/bundles/R$id;.ids:[I")
+          (return-void)
+        )
+      )
+    )
+  )",
+                             id);
+
+  auto outcome = run_optimize_resources({r_id, make_user_class()});
+
+  EXPECT_EQ(outcome.names.count(name), 1) << name;
+  EXPECT_EQ(outcome.skipped_for_unknown_r_class_array, 0);
+}
+
+// Synthetic example:
+//   class R {
+//     static class id { static int x = R.color.y; static int[] ids = {ID}; }
+//     static class color { static int y = R.id.x; }
+//   }
+// Both R classes depend on each other and on nothing else, so the arrays of
+// neither can be read in initialization order. The pass must not delete the
+// resource that only the array references.
+TEST_F(OptimizeResourcesRClassArraysTest,
+       RClassCycleWithoutRootLeavesResourcesAlone) {
+  auto [id, name] = find_unreferenced_resource();
+  auto classes = make_r_class_cycle_without_root(id);
+  classes.push_back(make_user_class());
+
+  auto outcome = run_optimize_resources(classes);
+
+  EXPECT_EQ(outcome.names.count(name), 1) << name;
+  EXPECT_EQ(outcome.skipped_for_unknown_r_class_array, 1);
+  EXPECT_TRUE(outcome.arsc_unchanged);
+}
+
+// Synthetic example:
+//   class R {
+//     static class attr { static int z; }
+//     static class id {
+//       static int x = R.attr.z + R.color.y;
+//       static int[] ids = {ID};
+//     }
+//     static class color { static int y = R.id.x; }
+//   }
+// The cycle is reachable from R.attr.
+TEST_F(OptimizeResourcesRClassArraysTest, RClassInitCycleLeavesResourcesAlone) {
+  auto [id, name] = find_unreferenced_resource();
+  auto* r_id = class_with_id(R"(
+    (class (public final) "Lcom/fb/bundles/R$id;"
+      (field (public static) "Lcom/fb/bundles/R$id;.x:I")
+      (field (public static final) "Lcom/fb/bundles/R$id;.ids:[I")
+      (method (static constructor) "Lcom/fb/bundles/R$id;.<clinit>:()V"
+        (
+          (sget "Lcom/fb/bundles/R$attr;.z:I")
+          (move-result-pseudo v0)
+          (sget "Lcom/fb/bundles/R$color;.y:I")
+          (move-result-pseudo v3)
+          (add-int v0 v0 v3)
+          (sput v0 "Lcom/fb/bundles/R$id;.x:I")
+          (const v1 1)
+          (new-array v1 "[I")
+          (move-result-pseudo-object v2)
+          (fill-array-data v2 #4 (@ID@))
+          (sput-object v2 "Lcom/fb/bundles/R$id;.ids:[I")
+          (return-void)
+        )
+      )
+    )
+  )",
+                             id);
+  auto* r_color = assembler::class_from_string(R_COLOR_COPYING_ID_X);
+  auto* r_attr = assembler::class_from_string(R_ATTR);
+
+  auto outcome =
+      run_optimize_resources({r_attr, r_id, r_color, make_user_class()});
+
+  EXPECT_EQ(outcome.names.count(name), 1) << name;
+  EXPECT_EQ(outcome.skipped_for_unknown_r_class_array, 1);
+  EXPECT_TRUE(outcome.arsc_unchanged);
+}
+
+// Synthetic example:
+//   class R {
+//     static class id { static int[] ids; }
+//     static class styleable { static { id.ids = new int[] {ID}; } }
+//   }
+// R.id has no <clinit>: the initializer of another R class stores the array.
+TEST_F(OptimizeResourcesRClassArraysTest,
+       ArrayStoredOutsideItsClinitLeavesResourcesAlone) {
+  auto [id, name] = find_unreferenced_resource();
+  auto* r_id = assembler::class_from_string(R"(
+    (class (public final) "Lcom/fb/bundles/R$id;"
+      (field (public static) "Lcom/fb/bundles/R$id;.ids:[I")
+    )
+  )");
+  auto* r_styleable = class_with_id(R"(
+    (class (public final) "Lcom/fb/bundles/R$styleable;"
+      (method (static constructor) "Lcom/fb/bundles/R$styleable;.<clinit>:()V"
+        (
+          (const v1 1)
+          (new-array v1 "[I")
+          (move-result-pseudo-object v2)
+          (fill-array-data v2 #4 (@ID@))
+          (sput-object v2 "Lcom/fb/bundles/R$id;.ids:[I")
+          (return-void)
+        )
+      )
+    )
+  )",
+                                    id);
+
+  auto outcome = run_optimize_resources({r_id, r_styleable, make_user_class()});
+
+  EXPECT_EQ(outcome.names.count(name), 1) << name;
+  EXPECT_EQ(outcome.skipped_for_unknown_r_class_array, 1);
+}
+
+// Synthetic example of code that stores R.id.ids through a setter method handle
+// that the <clinit> of R.id creates:
+//   class R { static class id { static int[] ids = {0};
+//     static { Holder.setter = <static-put handle of R.id.ids>; } } }
+//   class Setter {
+//     static void set() { Holder.setter.invokeExact(new int[] {ID}); }
+//   }
+// The array R.id.ids holds after set() runs is not in the <clinit>.
+TEST_F(OptimizeResourcesRClassArraysTest,
+       ArrayStoredThroughMethodHandleLeavesResourcesAlone) {
+  auto [id, name] = find_unreferenced_resource();
+  auto* holder = assembler::class_from_string(R"(
+    (class (public) "Lcom/fb/bundles/Holder;"
+      (field (public static) "Lcom/fb/bundles/Holder;.setter:Ljava/lang/invoke/MethodHandle;")
+    )
+  )");
+  auto* r_id = assembler::class_from_string(R"(
+    (class (public final) "Lcom/fb/bundles/R$id;"
+      (field (public static) "Lcom/fb/bundles/R$id;.ids:[I")
+      (method (static constructor) "Lcom/fb/bundles/R$id;.<clinit>:()V"
+        (
+          (const v1 1)
+          (new-array v1 "[I")
+          (move-result-pseudo-object v2)
+          (fill-array-data v2 #4 (0))
+          (sput-object v2 "Lcom/fb/bundles/R$id;.ids:[I")
+          (const-method-handle static-put "Lcom/fb/bundles/R$id;.ids:[I")
+          (move-result-pseudo-object v0)
+          (sput-object v0 "Lcom/fb/bundles/Holder;.setter:Ljava/lang/invoke/MethodHandle;")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* setter = class_with_id(R"(
+    (class (public) "Lcom/fb/bundles/Setter;"
+      (method (public static) "Lcom/fb/bundles/Setter;.set:()V"
+        (
+          (sget-object "Lcom/fb/bundles/Holder;.setter:Ljava/lang/invoke/MethodHandle;")
+          (move-result-pseudo-object v0)
+          (const v1 1)
+          (new-array v1 "[I")
+          (move-result-pseudo-object v2)
+          (fill-array-data v2 #4 (@ID@))
+          (invoke-polymorphic (v0 v2) "Ljava/lang/invoke/MethodHandle;.invokeExact:([Ljava/lang/Object;)Ljava/lang/Object;" "([I)V")
+          (return-void)
+        )
+      )
+    )
+  )",
+                               id);
+
+  auto outcome =
+      run_optimize_resources({holder, r_id, setter, make_user_class()});
+
+  EXPECT_EQ(outcome.names.count(name), 1) << name;
+  EXPECT_EQ(outcome.skipped_for_unknown_r_class_array, 1);
 }

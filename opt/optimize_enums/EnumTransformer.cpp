@@ -21,7 +21,6 @@
 #include "EnumUpcastAnalysis.h"
 #include "EnumUtilsHolders.h"
 #include "Mutators.h"
-#include "OptData.h"
 #include "RedexContext.h"
 #include "Resolver.h"
 #include "Show.h"
@@ -70,7 +69,8 @@
  * and keep them in their original class while also changing their invocations
  * to static.
  * 3. Clean up the static fields of candidate enums and update these enum
- * classes to inherit java.lang.Object instead of java.lang.Enum.
+ * classes to inherit java.lang.Object instead of java.lang.Enum and to
+ * implement no interface.
  * 4. Update specs of methods and fields based on name mangling.
  */
 
@@ -258,8 +258,7 @@ struct EnumUtil {
     if (method_ref == nullptr) {
       return add_substitute_of_name(enum_type, prev_sb);
     } else {
-      auto* method =
-          resolve_method_deprecated(method_ref, MethodSearch::Virtual);
+      auto* method = resolve_method(method_ref, MethodSearch::Virtual);
       always_assert(method);
       return method_ref;
     }
@@ -1378,7 +1377,6 @@ class EnumTransformer final {
       TRACE(ENUM, 2, "\tcleaning enum %s with num const values %zu",
             SHOW(enum_cls), num_enum_constants);
       clean_generated_methods_fields(enum_cls);
-      opt_metadata::log_opt(ENUM_OPTIMIZED, enum_cls);
       TRACE(ENUM, 2, "\tOptimized %s to %zu Integers", SHOW(enum_cls),
             num_enum_constants);
       if (enum_cls->rstate.is_cls_kotlin()) {
@@ -1973,7 +1971,10 @@ class EnumTransformer final {
   }
 
   /**
-   * Change candidates' superclass from Enum to Object.
+   * Change candidates' superclass from Enum to Object and drop their
+   * interfaces: their methods are static now, so the class no longer
+   * implements them, and the usage analysis rejected every enum that code
+   * uses as one of its interfaces.
    */
   void post_update_enum_classes(Scope& scope) {
     for (auto* cls : scope) {
@@ -1985,6 +1986,8 @@ class EnumTransformer final {
                         SHOW(cls),
                         SHOW(cls->get_super_class()));
       cls->set_super_class(m_enum_util->OBJECT_TYPE);
+      // Interfaces' static initializers may then never run: a Redex liberty.
+      cls->set_interfaces(DexTypeList::make_type_list({}));
       cls->set_access(cls->get_access() & ~ACC_ENUM);
     }
   }

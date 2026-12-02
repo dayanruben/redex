@@ -546,6 +546,12 @@ bool can_change_signature(const DexMethod* method) {
          !method->rstate.no_optimizations();
 }
 
+bool may_have_runtime_implementations(const DexMethod* method) {
+  return method->is_virtual() &&
+         is_interface(type_class(method->get_class())) &&
+         (root(method) || !can_rename(method));
+}
+
 bool runs_method_handle_target(const DexMethodRef* method) {
   return method->get_class() ==
              DexType::get_type("Ljava/lang/invoke/MethodHandle;") &&
@@ -667,6 +673,25 @@ bool MethodHandleFields::contains(const DexField* definition) const {
   }
   auto it = undefined.find(definition->get_name());
   return it != undefined.end() && it->second.contains(definition->get_type());
+}
+
+InsertOnlyConcurrentSet<const DexMethod*>
+gather_possible_targets_of_unknown_calls(const Scope& scope) {
+  PossibleCallTargets possible_targets(scope);
+  InsertOnlyConcurrentSet<const DexMethod*> targets;
+  walk::parallel::opcodes(scope, [&](DexMethod* caller, IRInstruction* insn) {
+    if (!opcode::is_a_method_invoke(insn->opcode())) {
+      return;
+    }
+    auto* ref = insn->get_method();
+    auto search = opcode_to_search(insn);
+    if (resolve_method(ref, search, caller) == nullptr) {
+      possible_targets.for_each(
+          ref, search, /* resolved */ nullptr,
+          [&](DexMethod* method) { targets.insert(method); });
+    }
+  });
+  return targets;
 }
 
 InsertOnlyConcurrentSet<const DexField*> gather_fields_named_by_method_handles(

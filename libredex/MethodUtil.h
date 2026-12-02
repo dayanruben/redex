@@ -65,6 +65,13 @@ bool may_be_invoke_target(const DexMethod* method);
 bool can_change_signature(const DexMethod* method);
 
 /**
+ * Whether a call of `method` may run an implementation created at run time,
+ * such as a class from `Proxy.newProxyInstance`: `method` is an interface
+ * method that is kept or whose name is kept.
+ */
+bool may_have_runtime_implementations(const DexMethod* method);
+
+/**
  * Whether calling `method` runs the target of a method handle that the call
  * receives, which can be any code: `MethodHandle.invokeWithArguments`. (Calls
  * of the signature-polymorphic `MethodHandle.invoke` and `invokeExact` are
@@ -107,6 +114,16 @@ gather_methods_named_by_method_handles(const Scope& scope);
  */
 InsertOnlyConcurrentSet<const DexMethod*> gather_method_handle_callees(
     const Scope& scope);
+
+/**
+ * Every method that an invoke in `scope` that resolves to no method may run
+ * (see `PossibleCallTargets`). Such a call names none of these methods, so a
+ * pass cannot rewrite it when it changes how one of them is called (its name,
+ * its prototype or whether it is static): it must leave these methods as they
+ * are.
+ */
+InsertOnlyConcurrentSet<const DexMethod*>
+gather_possible_targets_of_unknown_calls(const Scope& scope);
 
 /**
  * The fields that the method handles in `scope` get or put: for every method

@@ -104,6 +104,15 @@ bool is_enum_array(const DexType* type);
 bool is_reference_array(const DexType* type);
 
 /*
+ * Whether every array is an instance of the type `descriptor` names, which
+ * holds exactly for Object, Cloneable and Serializable. No other non-array type
+ * is a supertype of any array type (JLS 4.10.3). Callers pass an element
+ * descriptor, `t->str().substr(get_array_level(t))`, so the element type is
+ * neither looked up nor created.
+ */
+bool is_array_supertype(std::string_view descriptor);
+
+/*
  * Return the shorty char for this type.
  * int -> I
  * bool -> Z
@@ -117,6 +126,11 @@ char type_shorty(const DexType* type);
  * That is, if `base_type` is an ancestor or an interface implemented by `type`.
  * However, if this function returns false, `type` may still be castable to
  * `base_type`.
+ *
+ * An array is castable to java.lang.Object, Cloneable and Serializable, and
+ * to an array of one of them of lower rank; it is castable to an array of the
+ * same rank whose element type its own element type is castable to, judged
+ * only for element types that exist, and to no array of higher rank.
  *
  * A return value of false indicates uncastability if `base_type` is
  * app-internal.
@@ -256,10 +270,28 @@ std::optional<int32_t> evaluate_type_check(const DexType* src_type,
  * `base_type` and is not loaded itself, or when no class or interface above
  * `type` leads to `base_type` and one of those it visited is not loaded. For a
  * loaded `base_type` that is neither an interface nor Object, only superclasses
- * are visited.
+ * are visited. For arrays, it follows Java's array rules (JLS 4.10.3): an array
+ * is an instance of Object, Cloneable and Serializable, of an array of those of
+ * lower rank, and of no other type that is not an array; arrays of the same
+ * rank compare by their element types.
  */
 std::optional<bool> is_instance_of_if_known(const DexType* type,
                                             const DexType* base_type);
+
+/*
+ * Whether replacing a value of array type `type` by one of a narrower or wider
+ * type, as when removing, forwarding past or weakening a cast, can change what
+ * ART's verifier merges it with other values to, so that the merge loses a
+ * type a use relies on. That holds unless the innermost element type is a
+ * primitive or a class with no interface among its supertypes, all known to
+ * Redex: such classes merge to their closest common superclass, a class too.
+ * Any interface can be lost: ART merges two classes to their closest common
+ * superclass, which drops the interfaces both implement, and newer versions
+ * merge a class and an interface to an interface the class implements, picked
+ * by rules Redex does not model. A parameter of an interface type accepts any
+ * reference, but an `I[]` accepts no `Object[]`.
+ */
+bool merge_can_lose_array_bound(const DexType* type);
 
 /**
  * Whether the access flags of `accessee`, a method or field, let code in
@@ -342,12 +374,14 @@ inline bool can_access_type(const DexMethod* accessor, const DexType* type) {
  * cannot see is refused, because nothing shows that the device lets the method
  * name it. A class qualifies when it is public or in the method's package,
  * or, when `app_classes_made_public_later` is set, when it is defined in the
- * app: the pass runs while the `NeedsEverythingPublic` property is established
- * and a later pass destroys it (`MakePublicPass`, which makes every app class
- * public), so nothing checks access in between. A class Redex knows only as
- * external, such as one of the Android framework, must be public: another
- * class loader may define it, and then it is in another runtime package than
- * the method, whatever the names of their packages (JVMS 5.3, 5.4.4).
+ * app: the pass makes such a class public itself (as the inliner does with
+ * visibility changes), or it runs while the `NeedsEverythingPublic` property
+ * is established and a later pass destroys it (`MakePublicPass`, which makes
+ * every app class public), so nothing checks access in between. A class Redex
+ * knows only as external, such as one of the Android framework, must be
+ * public: another class loader may define it, and then it is in another
+ * runtime package than the method, whatever the names of their packages (JVMS
+ * 5.3, 5.4.4).
  */
 inline bool can_name_type_from(const DexType* accessor_class,
                                const DexType* type,
@@ -398,8 +432,12 @@ bool is_kotlin_internal_type(const DexType* type);
  * Whether `source_type`, which the caller guarantees is a subtype of
  * `target_type` in the current hierarchy (`check_cast`), is one at the min SDK
  * that `api` describes too: the relation is checked, not only that the types
- * exist. Arrays are compared by element type, and `java.lang.Object` as the
- * target is always accepted.
+ * exist. An array is accepted as an Object, a Cloneable or a Serializable, or
+ * as an array of one of them of lower rank; a source of lower rank than the
+ * target is refused; arrays of the same rank are compared by element type, and
+ * refused where one has no `DexType`. `java.lang.Object` as the target is
+ * always accepted. For a source that is not an array, or for the element
+ * types of arrays of the same rank:
  *
  * - False when the target has no class, or is external and missing from
  *   `api`. Without an API file `api` is empty.

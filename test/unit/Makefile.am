@@ -46,7 +46,10 @@ check_PROGRAMS = \
     branch_prefix_hoisting_test \
     bridge_synth_inline_pass_test \
     builder_analysis_test \
+    call_graph_unresolved_calls_test \
     call_site_summary_reductions_test \
+    call_targets_test \
+    calls_running_no_app_code_test \
     callsite_never_inline_cloning_end_to_end_test \
     callsite_never_inline_cloning_test \
     cfg_inliner_test \
@@ -108,6 +111,7 @@ check_PROGRAMS = \
     field_op_tracker_test \
     final_inline_v2_test \
     fp_ev_test \
+    framework_api_test \
     global_type_analysis_test \
     graph_util_test \
     hierarchy_util_test \
@@ -116,6 +120,8 @@ check_PROGRAMS = \
     init_class_test \
     init_class_pruner_test \
     init_class_lowering_pass_test \
+    init_deps_test \
+    inliner_boundary_types_test \
     insert_debug_info_pass_test \
     instruction_sequence_outliner_test \
     instrument_test \
@@ -229,6 +235,7 @@ check_PROGRAMS = \
     remove_uninstantiables_test \
     remove_unused_args_test \
     removed_reachability_graph_test \
+    rename_classes_v2_test \
     renamer_test \
     resolver_test \
     resolve_proguard_value_test \
@@ -339,7 +346,13 @@ bridge_synth_inline_pass_test_SOURCES = BridgeSynthInlinePassTest.cpp
 
 builder_analysis_test_SOURCES = BuilderAnalysisTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 
+call_graph_unresolved_calls_test_SOURCES = CallGraphUnresolvedCallsTest.cpp
+
 call_site_summary_reductions_test_SOURCES = CallSiteSummaryReductionsTest.cpp
+
+call_targets_test_SOURCES = CallTargetsTest.cpp
+
+calls_running_no_app_code_test_SOURCES = CallsRunningNoAppCodeTest.cpp
 
 callsite_never_inline_cloning_end_to_end_test_SOURCES = \
     CallsiteNeverInlineCloningEndToEndTest.cpp
@@ -496,6 +509,10 @@ final_inline_v2_test_SOURCES = FinalInlineV2Test.cpp $(top_srcdir)/test/common/R
 
 fp_ev_test_SOURCES = FpEvTest.cpp
 
+framework_api_test_SOURCES = FrameworkApiTest.cpp
+EXTRA_framework_api_test_DEPENDENCIES = framework_api_test.env
+$(eval $(call make_env,framework_api_test,api_levels_dir=$(top_srcdir)/service/api-levels))
+
 global_type_analysis_test_SOURCES = type-analysis/GlobalTypeAnalysisTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 
 graph_util_test_SOURCES = GraphUtilTest.cpp
@@ -512,6 +529,10 @@ init_class_test_SOURCES = InitClassTest.cpp
 init_class_pruner_test_SOURCES = InitClassPrunerTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 
 init_class_lowering_pass_test_SOURCES = InitClassLoweringPassTest.cpp
+
+init_deps_test_SOURCES = InitDepsTest.cpp
+
+inliner_boundary_types_test_SOURCES = InlinerBoundaryTypesTest.cpp
 
 insert_debug_info_pass_test_SOURCES = InsertDebugInfoPassTest.cpp
 
@@ -812,6 +833,8 @@ remove_unused_args_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 removed_reachability_graph_test_SOURCES = RemovedReachabilityGraphTest.cpp
 removed_reachability_graph_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
+
+rename_classes_v2_test_SOURCES = RenameClassesV2Test.cpp
 
 renamer_test_SOURCES = RenamerTest.cpp VirtScopeHelper.cpp ScopeHelper.cpp
 

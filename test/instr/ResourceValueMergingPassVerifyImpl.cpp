@@ -6,8 +6,10 @@
  */
 
 #include "ResourceValueMergingPassVerifyImpl.h"
+#include "DexLoader.h"
 #include "ResourceValueMergingPass.h"
 #include "ResourcesTestDefs.h"
+#include "Walkers.h"
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <string>
@@ -21,8 +23,16 @@ StyleAnalysis create_style_analysis(const boost::filesystem::path& tmp_path,
   dex_stores.emplace_back(store);
   resources::ReachabilityOptions options;
   ResourceConfig global_resource_config;
-  return StyleAnalysis{tmp_path.string(), global_resource_config, options,
-                       dex_stores, UnorderedSet<uint32_t>()};
+  // The verifier loads the classes without their code, which the analysis of
+  // the R classes reads.
+  balloon_for_test(classes);
+  walk::code(classes, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  auto r_class_arrays = resources::RClassReader(global_resource_config)
+                            .analyze_r_class_arrays(classes);
+  always_assert(r_class_arrays);
+  return StyleAnalysis{tmp_path.string(), global_resource_config,
+                       options,           dex_stores,
+                       *r_class_arrays,   UnorderedSet<uint32_t>()};
 }
 
 const UnorderedMap<std::string, UnorderedSet<uint32_t>> INITIAL_OPTIMIZATIONS =

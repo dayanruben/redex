@@ -9,13 +9,12 @@
 
 #include <optional>
 
-#include <sparta/PatriciaTreeSetAbstractDomain.h>
-
 #include "ConstantPropagationState.h"
 #include "ConstantPropagationWholeProgramState.h"
 #include "DeterministicContainers.h"
 #include "DexClass.h"
 #include "InitClassesWithSideEffects.h"
+#include "InitDeps.h"
 #include "MethodUtil.h"
 #include "Pass.h"
 
@@ -72,6 +71,9 @@ class FinalInlinePassV2 : public Pass {
     size_t init_classes{0};
     size_t possible_cycles{0};
     size_t deleted_methods{0};
+    // Classes left out of the initialization order because they are in, or
+    // depend on, an initialization cycle.
+    size_t left_out_classes{0};
   };
   static Stats run(
       const Scope&,
@@ -106,7 +108,8 @@ class FinalInlinePassV2 : public Pass {
 
 namespace final_inline {
 
-// Simplifies the class initializers of the classes in `scope`.
+// Simplifies the class initializers of the classes in `clinit_order.ordered`,
+// which must be `init_deps::reverse_tsort_by_clinit_deps(scope)`.
 // `method_handle_fields` are those of the whole program, also when `scope`
 // holds only some of its classes.
 constant_propagation::WholeProgramState analyze_and_simplify_clinits(
@@ -119,31 +122,7 @@ constant_propagation::WholeProgramState analyze_and_simplify_clinits(
     const constant_propagation::NullCheckMethods& null_check_methods,
     const method_override_graph::Graph& method_override_graph,
     const method::MethodHandleFields& method_handle_fields,
-    size_t* clinit_cycles,
+    const init_deps::ClinitOrder& clinit_order,
     size_t* deleted_methods);
-
-class StaticFieldReadAnalysis {
- public:
-  using Result = sparta::PatriciaTreeSetAbstractDomain<const DexField*>;
-
-  StaticFieldReadAnalysis(
-      const call_graph::Graph& call_graph,
-      const UnorderedSet<std::string>& allowed_opaque_callee_names);
-
-  // The static fields that `method` and the code it runs may read: the
-  // methods it calls and the class initializers it starts.
-  Result analyze(const DexMethod* method);
-
- private:
-  const call_graph::Graph& m_graph;
-  UnorderedMap<const DexMethod*, Result> m_summaries;
-  UnorderedSet<const DexMethod*> m_finalized;
-  UnorderedSet<const DexMethodRef*> m_allowed_opaque_callees;
-
-  Result analyze(const DexMethod* method,
-                 UnorderedSet<const DexMethod*>& pending_methods);
-};
-
-call_graph::Graph build_class_init_graph(const Scope& scope);
 
 } // namespace final_inline

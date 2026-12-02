@@ -7,10 +7,15 @@
 
 #include "RClass.h"
 
+#include <algorithm>
+#include <functional>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <string>
 
 #include "CFGMutation.h"
+#include "ClassHierarchy.h"
 #include "ConstantPropagationAnalysis.h"
 #include "ControlFlow.h"
 #include "Debug.h"
@@ -24,8 +29,10 @@
 #include "LiveRange.h"
 #include "LocalPointersAnalysis.h"
 #include "MethodOverrideGraph.h"
+#include "MethodUtil.h"
 #include "ObjectSensitiveDce.h"
 #include "RedexResources.h"
+#include "Resolver.h"
 #include "Show.h"
 #include "SideEffectSummary.h"
 #include "Timer.h"
@@ -262,22 +269,373 @@ bool RClassReader::is_r_class(const DexFieldRef* field_ref) const {
   return is_r_class(field_cls);
 }
 
+namespace {
+// Every reason an R class array is unknown makes the resource passes change
+// nothing, so it is worth a warning that names it.
+std::nullopt_t report_unknown_array(const DexClass* cls,
+                                    const std::string& reason) {
+  TRACE(OPTRES, 0, "WARNING: the arrays of R class %s are unknown: %s",
+        SHOW(cls), reason.c_str());
+  return std::nullopt;
+}
+
+// The class initializers to search from for an R class whose <clinit> reads a
+// field of another R class: those the read may start, and the other class's
+// own <clinit> and those that run before it. The other class may be part way
+// through its <clinit> when the read runs, as a superclass of `cls` is while
+// initializing `cls`.
+struct ReadInitializers {
+  std::vector<DexMethod*> clinits;
+  // Another R class whose fields the <clinit> of `cls` reads, although
+  // initializing that class runs the <clinit> of `cls` before its own, as it
+  // does when `cls` is one of its superclasses.
+  const DexClass* initialized_after{nullptr};
+};
+
+ReadInitializers get_initializers_of_r_classes_read_by(
+    const DexClass* cls, const UnorderedSet<const DexClass*>& r_classes) {
+  ReadInitializers result;
+  auto& clinits = result.clinits;
+  auto* clinit = cls->get_clinit();
+  if (clinit == nullptr || clinit->get_code() == nullptr) {
+    return result;
+  }
+  // Only reads matter: an R class that starts another without reading it is
+  // caught at that class's own reads. The reader's own <clinit> is never a
+  // seed, since the caller asks whether the seeds reach it.
+  auto add = [&](DexMethod* other) {
+    if (other != nullptr && other != clinit &&
+        std::find(clinits.begin(), clinits.end(), other) == clinits.end()) {
+      clinits.push_back(other);
+    }
+  };
+  cfg_adapter::iterate(clinit->get_code(), [&](const MethodItemEntry& mie) {
+    if (mie.type != MFLOW_OPCODE) {
+      return cfg_adapter::LoopExit::LOOP_CONTINUE;
+    }
+    for_each_field_access(mie.insn, [&](IROpcode op, DexFieldRef* field_ref,
+                                        const DexMethodHandle* handle) {
+      if (!opcode::is_an_sget(op) || result.initialized_after != nullptr) {
+        return;
+      }
+      auto* field = handle == nullptr
+                        ? resolve_field(field_ref, FieldSearch::Static)
+                        : resolve_field_handle(handle);
+      const auto* provider =
+          field == nullptr ? nullptr : type_class(field->get_class());
+      bool reads_other_r_class = provider != nullptr && provider != cls &&
+                                 r_classes.count(provider) != 0;
+      auto started = get_clinits_run_by(clinit, mie.insn);
+      bool starts_other_r_class =
+          std::any_of(started.begin(), started.end(), [&](DexMethod* other) {
+            return other != clinit &&
+                   r_classes.count(type_class(other->get_class())) != 0;
+          });
+      if (!reads_other_r_class && !starts_other_r_class) {
+        return;
+      }
+      for (auto* other : started) {
+        add(other);
+      }
+      if (reads_other_r_class) {
+        auto run_before = get_clinits_run_before(provider);
+        if (std::find(run_before.begin(), run_before.end(), clinit) !=
+            run_before.end()) {
+          result.initialized_after = provider;
+          return;
+        }
+        add(provider->get_clinit());
+        for (auto* other : run_before) {
+          add(other);
+        }
+      }
+    });
+    return result.initialized_after == nullptr
+               ? cfg_adapter::LoopExit::LOOP_CONTINUE
+               : cfg_adapter::LoopExit::LOOP_BREAK;
+  });
+  return result;
+}
+
+// For a method: the R class <clinit>s that running it may run, and whether it
+// may run unknown code, which may run any of them. Calls follow every method a
+// virtual call may run (the overrides of its callee, and its resolution on
+// each app class it may be called on) and every <clinit> an instruction
+// starts. Code outside the app, native code, a call a class created at run
+// time may serve, and dispatch that depends on types missing from the input
+// count as unknown, since they may call back into the app, and so does a
+// method excluded from optimization, whose code at run time may differ from
+// its code here. The call sites of a method are found when it is reached, and
+// summaries are shared per strongly connected group of methods.
+//
+// Deliberately more conservative than StaticFieldReadAnalysis's reach model:
+// every call into code outside the app counts as unknown here.
+// Unifying the two models is T300575684.
+class InitializerReach {
+ public:
+  struct Summary {
+    UnorderedSet<const DexMethod*> clinits;
+    std::optional<std::string> unknown;
+  };
+
+  // `override_graph` builds the method override graph of the whole scope on
+  // its first call; it is called only once a virtual or super call is
+  // reached.
+  InitializerReach(
+      const Scope& scope,
+      const UnorderedSet<const DexClass*>& r_classes,
+      std::function<const method_override_graph::Graph&()> override_graph)
+      : m_r_classes(r_classes),
+        m_scope(scope),
+        m_override_graph(std::move(override_graph)) {}
+
+  const Summary& summarize(const DexMethod* root);
+
+ private:
+  struct Edges {
+    std::vector<const DexMethod*> successors;
+    std::optional<std::string> unknown;
+  };
+
+  const Edges& edges(const DexMethod* method);
+  Edges compute_edges(const DexMethod* method);
+  // Built over the whole scope, so only once a virtual call is reached.
+  const SubtypeMaps& subtype_maps();
+
+  const UnorderedSet<const DexClass*>& m_r_classes;
+  const Scope& m_scope;
+  std::function<const method_override_graph::Graph&()> m_override_graph;
+  std::optional<SubtypeMaps> m_subtype_maps;
+  UnorderedMap<const DexMethod*, std::unique_ptr<const Edges>> m_edges;
+  UnorderedMap<const DexMethod*, std::shared_ptr<const Summary>> m_summaries;
+};
+
+const InitializerReach::Edges& InitializerReach::edges(
+    const DexMethod* method) {
+  auto it = m_edges.find(method);
+  if (it == m_edges.end()) {
+    it = m_edges
+             .emplace(method,
+                      std::make_unique<const Edges>(compute_edges(method)))
+             .first;
+  }
+  return *it->second;
+}
+
+const SubtypeMaps& InitializerReach::subtype_maps() {
+  if (!m_subtype_maps) {
+    m_subtype_maps = build_subtype_maps(m_scope);
+  }
+  return *m_subtype_maps;
+}
+
+InitializerReach::Edges InitializerReach::compute_edges(
+    const DexMethod* method) {
+  Edges edges;
+  if (method->is_external()) {
+    edges.unknown = show(method) + " is outside the app";
+    return edges;
+  }
+  if (method->rstate.no_optimizations()) {
+    edges.unknown = show(method) +
+                    " is excluded from optimization, so the code that runs "
+                    "may differ from its code here";
+    return edges;
+  }
+  auto* code = const_cast<IRCode*>(method->get_code());
+  if (code == nullptr) {
+    if (!is_abstract(method)) {
+      edges.unknown = show(method) + " has no code";
+    }
+    return edges;
+  }
+  UnorderedSet<const DexMethod*> added;
+  auto add = [&](const DexMethod* callee) {
+    if (added.insert(callee).second) {
+      edges.successors.push_back(callee);
+    }
+  };
+  cfg_adapter::iterate(code, [&](const MethodItemEntry& mie) {
+    if (mie.type != MFLOW_OPCODE) {
+      return cfg_adapter::LoopExit::LOOP_CONTINUE;
+    }
+    auto* insn = mie.insn;
+    for (auto* clinit : get_clinits_run_by(method, insn)) {
+      add(clinit);
+    }
+    if (opcode::is_invoke_polymorphic(insn->opcode()) ||
+        opcode::is_invoke_custom(insn->opcode()) ||
+        (opcode::is_a_method_invoke(insn->opcode()) &&
+         method::runs_method_handle_target(insn->get_method()))) {
+      edges.unknown = show(method) + " runs a method handle or call site";
+      return cfg_adapter::LoopExit::LOOP_BREAK;
+    }
+    for_each_invoke(insn, [&](IROpcode op, DexMethodRef* method_ref,
+                              const DexMethodHandle* method_handle) {
+      if (edges.unknown) {
+        return;
+      }
+      bool dispatches =
+          opcode::is_invoke_virtual(op) || opcode::is_invoke_interface(op);
+      // A handle the method holds may be invoked by any code it runs, so its
+      // target counts as called. A virtual or interface handle runs the
+      // method of whatever receiver it gets, which is not known here.
+      if (method_handle != nullptr) {
+        auto callees =
+            dispatches ? std::vector<DexMethod*>()
+                       : resolve_method_handle_callees(method_handle, method);
+        if (callees.empty()) {
+          edges.unknown = show(method) + " has a method handle of " +
+                          show(method_ref) + ", whose target is unknown";
+        }
+        for (auto* callee : callees) {
+          add(callee);
+        }
+        return;
+      }
+      auto* callee =
+          resolve_method_deprecated(method_ref, opcode_to_search(op), method);
+      if (callee == nullptr || callee->is_external()) {
+        edges.unknown = show(method) + " calls " + show(method_ref) +
+                        ", which is not app code";
+        return;
+      }
+      if (!dispatches && !opcode::is_invoke_super(op)) {
+        add(callee);
+        return;
+      }
+      auto targets = method_override_graph::resolve_call_targets(
+          m_override_graph(), op, method_ref, callee,
+          [this]() -> const SubtypeMaps& { return subtype_maps(); });
+      for (const auto* target : targets.methods) {
+        add(target);
+      }
+      if (targets.unknown) {
+        edges.unknown = show(method) + " calls " + *targets.unknown;
+      }
+    });
+    return edges.unknown ? cfg_adapter::LoopExit::LOOP_BREAK
+                         : cfg_adapter::LoopExit::LOOP_CONTINUE;
+  });
+  return edges;
+}
+
+// Tarjan's algorithm, iteratively: the methods of a strongly connected group
+// reach the same initializers, so they share one summary, built from those of
+// the groups they call into, which are complete by then.
+const InitializerReach::Summary& InitializerReach::summarize(
+    const DexMethod* root) {
+  auto done = m_summaries.find(root);
+  if (done != m_summaries.end()) {
+    return *done->second;
+  }
+  struct Frame {
+    const DexMethod* method;
+    size_t next_successor;
+  };
+  UnorderedMap<const DexMethod*, size_t> index;
+  UnorderedMap<const DexMethod*, size_t> lowlink;
+  UnorderedSet<const DexMethod*> on_stack;
+  std::vector<const DexMethod*> stack;
+  std::vector<Frame> frames;
+  auto enter = [&](const DexMethod* method) {
+    size_t number = index.size();
+    index[method] = number;
+    lowlink[method] = number;
+    stack.push_back(method);
+    on_stack.insert(method);
+    frames.push_back({method, 0});
+  };
+  enter(root);
+  while (!frames.empty()) {
+    auto& frame = frames.back();
+    const auto* method = frame.method;
+    const auto& successors = edges(method).successors;
+    if (frame.next_successor < successors.size()) {
+      const auto* successor = successors[frame.next_successor++];
+      if (m_summaries.find(successor) != m_summaries.end()) {
+        continue;
+      }
+      auto it = index.find(successor);
+      if (it == index.end()) {
+        enter(successor);
+      } else if (on_stack.count(successor) != 0) {
+        lowlink[method] = std::min(lowlink[method], it->second);
+      }
+      continue;
+    }
+    frames.pop_back();
+    if (!frames.empty()) {
+      const auto* caller = frames.back().method;
+      lowlink[caller] = std::min(lowlink[caller], lowlink[method]);
+    }
+    if (lowlink[method] != index[method]) {
+      continue;
+    }
+    std::vector<const DexMethod*> group;
+    const DexMethod* member = nullptr;
+    do {
+      member = stack.back();
+      stack.pop_back();
+      on_stack.erase(member);
+      group.push_back(member);
+    } while (member != method);
+    UnorderedSet<const DexMethod*> group_set(group.begin(), group.end());
+    auto summary = std::make_shared<Summary>();
+    for (const auto* group_method : group) {
+      if (method::is_clinit(group_method) &&
+          m_r_classes.count(type_class(group_method->get_class())) != 0) {
+        summary->clinits.insert(group_method);
+      }
+      const auto& group_edges = edges(group_method);
+      if (!summary->unknown && group_edges.unknown) {
+        summary->unknown = group_edges.unknown;
+      }
+      for (const auto* successor : group_edges.successors) {
+        if (group_set.count(successor) != 0) {
+          continue;
+        }
+        const auto& callee_summary = *m_summaries.at(successor);
+        insert_unordered_iterable(summary->clinits, callee_summary.clinits);
+        if (!summary->unknown && callee_summary.unknown) {
+          summary->unknown = callee_summary.unknown;
+        }
+      }
+    }
+    for (const auto* group_method : group) {
+      m_summaries[group_method] = summary;
+    }
+  }
+  return *m_summaries.at(root);
+}
+
+} // namespace
+
 namespace cp = constant_propagation;
 using ArrayAnalyzer = InstructionAnalyzerCombiner<cp::ClinitFieldAnalyzer,
                                                   cp::LocalArrayAnalyzer,
                                                   cp::HeapEscapeAnalyzer,
                                                   cp::PrimitiveAnalyzer>;
 
-FieldArrayValues RClassReader::analyze_clinit(
+std::optional<FieldArrayValues> RClassReader::analyze_clinit(
     DexClass* cls, const FieldArrayValues& known_field_values) const {
   FieldArrayValues values;
   auto* clinit = cls->get_clinit();
-  if (clinit == nullptr || clinit->get_code() == nullptr) {
+  if (clinit == nullptr) {
     return values;
   }
+  always_assert_log(
+      clinit->get_code() != nullptr,
+      "%s has no code: the classes must be loaded with their code",
+      SHOW(clinit));
   always_assert(clinit->get_code()->cfg_built());
   auto& cfg = clinit->get_code()->cfg();
   cfg.calculate_exit_block();
+
+  auto unknown = [&](const IRInstruction* store, const char* reason) {
+    return report_unknown_array(
+        cls, std::string(reason) + ", stored by " + show(store));
+  };
 
   cp::intraprocedural::FixpointIterator intra_cp(
       cfg, ArrayAnalyzer(cp::ClinitFieldAnalyzerState(cls->get_type()), nullptr,
@@ -287,7 +645,9 @@ FieldArrayValues RClassReader::analyze_clinit(
   Lazy<live_range::UseDefChains> udchain(
       [&]() { return live_range::Chains(cfg).get_use_def_chains(); });
 
-  UnorderedSet<DexField*> locally_built_fields;
+  // Each field whose array the clinit builds, and an instruction storing it.
+  std::map<DexField*, const IRInstruction*, dexfields_comparator>
+      locally_built_fields;
   for (auto* block : cfg.blocks()) {
     auto env = intra_cp.get_entry_state_at(block);
     auto last_insn = block->get_last_insn();
@@ -299,44 +659,46 @@ FieldArrayValues RClassReader::analyze_clinit(
         // Some day.
         auto* field_type = insn->get_field()->get_type();
         auto* field_def = insn->get_field()->as_def();
-        always_assert(type::is_array(field_type));
-        const DexType* element_type =
-            type::make_array_component_type(field_type);
-        always_assert_log(type::is_int(element_type),
-                          "R clinit array are expected to be [I. Got %s",
-                          SHOW(field_type));
+        if (!type::is_array(field_type) ||
+            !type::is_int(type::make_array_component_type(field_type))) {
+          return unknown(insn, "the field is not an int[]");
+        }
+        if (field_def == nullptr) {
+          return unknown(insn, "the field is not defined");
+        }
 
-        auto array_domain =
-            env.get_pointee<ConstantValueArrayDomain>(insn->src(0));
-        if (!array_domain.is_value()) {
-          // assert that this is coming from a different array that is already
-          // known; if so then this "reuse" does not need to be tracked
+        // Arrays joined at a merge point are no longer one heap pointer.
+        auto heap_ptr = env.get(insn->src(0)).maybe_get<AbstractHeapPointer>();
+        if (!heap_ptr ||
+            !env.get_pointee<ConstantValueArrayDomain>(*heap_ptr).is_value()) {
+          // The array may come unchanged from a different array that is
+          // already known; if so then this "reuse" does not need to be tracked
           // specially.
           const auto& defs = udchain->at((live_range::Use){insn, 0});
-          always_assert_log(defs.size() == 1,
-                            "Expecting single def flowing into field %s in %s ",
-                            SHOW(insn->get_field()), SHOW(cfg));
+          if (defs.size() != 1) {
+            return unknown(insn, "the array has more than one definition");
+          }
           IRInstruction* def = *defs.begin();
           if (opcode::is_move_result_pseudo_object(def->opcode())) {
             auto it =
                 cfg.primary_instruction_of_move_result(cfg.find_insn(def));
             def = it->insn;
           }
-          always_assert_log(def->opcode() == OPCODE_SGET_OBJECT,
-                            "Unsupported array definition at %s in %s",
-                            SHOW(def), SHOW(cfg));
+          if (def->opcode() != OPCODE_SGET_OBJECT) {
+            return unknown(insn, "the array is neither built nor read here");
+          }
           auto* source_field = def->get_field();
           if (!is_external_ref(source_field)) {
-            always_assert_log(known_field_values.count(source_field) > 0,
-                              "Field %s was not analyzed",
-                              SHOW(source_field));
+            auto known = known_field_values.find(source_field);
+            if (known == known_field_values.end()) {
+              return unknown(insn, "the array is read from an unknown field");
+            }
             // Give callers a consistent view of the used IDs for fields that
             // reference other fields.
-            auto known_values = known_field_values.at(source_field);
-            values.emplace(field_def, known_values);
+            values.emplace(field_def, known->second);
           }
         } else {
-          locally_built_fields.emplace(field_def);
+          locally_built_fields.emplace(field_def, insn);
         }
       }
       intra_cp.analyze_instruction(insn, &env, insn == last_insn->insn);
@@ -344,24 +706,25 @@ FieldArrayValues RClassReader::analyze_clinit(
   }
 
   auto env = intra_cp.get_exit_state_at(cfg.exit_block());
-  for (auto* f : UnorderedIterable(locally_built_fields)) {
+  for (auto&& [f, store] : locally_built_fields) {
     auto field_value = env.get(f);
     auto heap_ptr = field_value.maybe_get<AbstractHeapPointer>();
-    always_assert_log(heap_ptr && heap_ptr->is_value(),
-                      "Could not determine field value %s", SHOW(f));
+    if (!heap_ptr || !heap_ptr->is_value()) {
+      return unknown(store, "the field's array is unknown at the exit");
+    }
     auto array_domain = env.get_pointee<ConstantValueArrayDomain>(*heap_ptr);
-    always_assert(array_domain.is_value());
+    if (!array_domain.is_value()) {
+      return unknown(store, "the array's content is unknown at the exit");
+    }
     std::vector<uint32_t> array_content;
     auto len = array_domain.length();
     for (size_t i = 0; i < len; ++i) {
       auto value = array_domain.get(static_cast<uint32_t>(i))
                        .maybe_get<SignedConstantDomain>();
-      always_assert_log(value,
-                        "%s is not in the SignedConstantDomain, "
-                        "stored at %zu in %s:\n%s",
-                        SHOW(array_domain.get(i)), i, SHOW(clinit), SHOW(cfg));
-      auto cst = value->get_constant();
-      always_assert_log(cst, "%s is not a constant", SHOW(*value));
+      auto cst = value ? value->get_constant() : std::nullopt;
+      if (!cst) {
+        return unknown(store, "an array element is not a constant");
+      }
       array_content.emplace_back(static_cast<uint32_t>(*cst));
     }
     values.emplace(f, std::move(array_content));
@@ -369,39 +732,122 @@ FieldArrayValues RClassReader::analyze_clinit(
   return values;
 }
 
-void RClassReader::ordered_r_class_iteration(
-    const Scope& scope, const std::function<void(DexClass*)>& callback) const {
-  Scope apply_scope;
+std::optional<RClassArrayValues> RClassReader::analyze_r_class_arrays(
+    const Scope& scope) const {
+  Timer t("analyze_r_class_arrays");
+  Scope r_classes;
   for (auto* cls : scope) {
     if (is_r_class(cls)) {
-      apply_scope.emplace_back(cls);
+      r_classes.emplace_back(cls);
     }
   }
-  size_t clinit_cycles = 0;
-  Scope ordered_scope =
-      init_deps::reverse_tsort_by_clinit_deps(apply_scope, clinit_cycles);
-  always_assert_log(clinit_cycles == 0, "Found %zu clinit cycles",
-                    clinit_cycles);
-
-  for (auto* cls : ordered_scope) {
-    callback(cls);
+  // R classes that read, store into, call or allocate each other in a cycle,
+  // and those that depend on one, are left out of the order.
+  auto clinit_order = init_deps::reverse_tsort_by_clinit_deps(r_classes);
+  if (!clinit_order.left_out.empty()) {
+    return report_unknown_array(
+        clinit_order.left_out.front(),
+        "its <clinit> is in, or depends on, an initialization cycle among R "
+        "classes");
   }
+
+  // An R class that reads another R class sees either its values or their
+  // defaults, depending on which starts initializing first, if initializing
+  // the other may start the reader again, directly or through other classes.
+  UnorderedSet<const DexClass*> r_class_set(r_classes.begin(), r_classes.end());
+  std::unique_ptr<const method_override_graph::Graph> override_graph;
+  auto get_override_graph = [&]() -> const method_override_graph::Graph& {
+    if (override_graph == nullptr) {
+      override_graph = method_override_graph::build_graph(scope);
+    }
+    return *override_graph;
+  };
+  std::optional<InitializerReach> reach;
+  for (auto* cls : r_classes) {
+    auto [seeds, initialized_after] =
+        get_initializers_of_r_classes_read_by(cls, r_class_set);
+    if (initialized_after != nullptr) {
+      return report_unknown_array(
+          cls, "its <clinit> reads a field of " + show(initialized_after) +
+                   ", whose initialization runs it first");
+    }
+    if (seeds.empty()) {
+      continue;
+    }
+    if (!reach) {
+      reach.emplace(scope, r_class_set, get_override_graph);
+    }
+    for (auto* seed : seeds) {
+      const auto& summary = reach->summarize(seed);
+      if (summary.unknown) {
+        return report_unknown_array(
+            cls,
+            "its <clinit> reads a field of another R class, whose "
+            "initialization may run unknown code: " +
+                *summary.unknown);
+      }
+      if (summary.clinits.count(cls->get_clinit()) != 0) {
+        return report_unknown_array(
+            cls,
+            "its <clinit> reads a field of another R class, whose "
+            "initialization may start it again, through " +
+                show(seed));
+      }
+    }
+  }
+
+  // An array that code outside the <clinit> of its R class stores, directly or
+  // through a method handle, is not seen by the analysis of that <clinit>.
+  // `get_static_fields_written_outside_clinit` counts only static put
+  // instructions, so a field that any method handle names, even a static-get
+  // handle, counts too: code outside the app may use the handle, as through
+  // reflection.
+  const auto written_outside_clinit =
+      cp::get_static_fields_written_outside_clinit(scope);
+  const auto method_handle_fields = method::gather_method_handle_fields(scope);
+  for (auto* cls : r_classes) {
+    for (auto* field : cls->get_sfields()) {
+      if (!type::is_array(field->get_type())) {
+        continue;
+      }
+      if (written_outside_clinit.count(field) != 0) {
+        return report_unknown_array(
+            cls, show(field) + " is stored outside the <clinit> of its class");
+      }
+      if (method_handle_fields.contains(field)) {
+        return report_unknown_array(
+            cls, show(field) +
+                     " is named by a method handle, which code outside "
+                     "the app may use");
+      }
+    }
+  }
+
+  RClassArrayValues class_states;
+  // State of all R class fields before remapping
+  FieldArrayValues all_field_values;
+  for (auto* cls : clinit_order.ordered) {
+    TRACE(OPTRES, 3, "analyze_r_class_arrays, considering class %s", SHOW(cls));
+    auto values = analyze_clinit(cls, all_field_values);
+    if (!values) {
+      return std::nullopt;
+    }
+    all_field_values.insert(values->begin(), values->end());
+    class_states.emplace_back(cls, std::move(*values));
+  }
+  return class_states;
 }
 
 void RClassReader::extract_resource_ids_from_static_arrays(
-    const Scope& scope,
+    const RClassArrayValues& r_class_arrays,
     const UnorderedSet<DexField*>& array_fields,
-    UnorderedSet<uint32_t>* out_values) const {
-  Timer t("extract_resource_ids_from_static_arrays");
-  FieldArrayValues field_values;
-  ordered_r_class_iteration(scope, [&](DexClass* cls) {
-    auto class_state = analyze_clinit(cls, field_values);
-    field_values.insert(class_state.begin(), class_state.end());
-  });
-  for (auto&& [f, vec] : field_values) {
-    auto* field_def = f->as_def();
-    if (field_def != nullptr && array_fields.count(field_def) > 0) {
-      out_values->insert(vec.begin(), vec.end());
+    UnorderedSet<uint32_t>* out_values) {
+  for (const auto& [cls, field_values] : r_class_arrays) {
+    for (auto&& [f, vec] : field_values) {
+      auto* field_def = f->as_def();
+      if (field_def != nullptr && array_fields.count(field_def) > 0) {
+        out_values->insert(vec.begin(), vec.end());
+      }
     }
   }
 }
@@ -592,27 +1038,12 @@ size_t RClassWriter::remap_resource_class_clinit(
 }
 
 void RClassWriter::remap_resource_class_arrays(
-    DexStoresVector& stores,
+    const RClassArrayValues& r_class_arrays,
     const std::map<uint32_t, uint32_t>& old_to_remapped_ids) const {
   Timer t("remap_resource_class_arrays");
-  // State of all R class fields before remapping
-  FieldArrayValues all_field_values;
-  RClassReader r_class_reader(m_global_resources_config);
-
-  std::vector<std::pair<DexClass*, FieldArrayValues>> class_states;
-  auto scope = build_class_scope(stores);
-
-  r_class_reader.ordered_r_class_iteration(scope, [&](DexClass* cls) {
-    TRACE(OPTRES, 3, "remap_resource_class_arrays, considering class %s",
-          SHOW(cls));
-    auto values = r_class_reader.analyze_clinit(cls, all_field_values);
-    class_states.emplace_back(cls, values);
-    all_field_values.insert(values.begin(), values.end());
-  });
-
   // Actually remap the values in arrays.
   Scope cleanup_scope;
-  for (auto& [cls, field_values] : class_states) {
+  for (const auto& [cls, field_values] : r_class_arrays) {
     cleanup_scope.emplace_back(cls);
     if (!field_values.empty()) {
       auto changes =

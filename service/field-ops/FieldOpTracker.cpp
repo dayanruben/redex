@@ -157,7 +157,7 @@ class WritesAnalyzer {
         // A method handle that puts a field can put any value; the
         // instruction that holds it stands for that value.
         for_each_field_access(insn, [&](IROpcode access_op,
-                                        DexFieldRef* field_ref,
+                                        DexFieldRef* /*field_ref*/,
                                         const DexMethodHandle* method_handle) {
           if (method_handle == nullptr || !(opcode::is_an_iput(access_op) ||
                                             opcode::is_an_sput(access_op))) {
@@ -226,7 +226,7 @@ class WritesAnalyzer {
             bool other =
                 src_idx != 0 || op != OPCODE_INVOKE_DIRECT ||
                 !method::is_init(insn->get_method()) ||
-                ((invoked_ctor = resolve_method_deprecated(
+                ((invoked_ctor = resolve_method(
                       insn->get_method(), MethodSearch::Direct)) == nullptr);
             escape(non_zero_value_defs, nullptr, invoked_ctor, other);
           }

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "Creators.h"
+#include "FrameworkApi.h"
 #include "RedexTest.h"
 
 class TypeUtilTest : public RedexTest {
@@ -154,6 +155,59 @@ TEST_F(TypeUtilTest, check_cast_array) {
                           DexType::make_type("[[Ljava/lang/Object;")));
   EXPECT_TRUE(check_cast(DexType::make_type("[[Ljava/lang/Object;"),
                          DexType::make_type("[Ljava/lang/Object;")));
+
+  // Every array is Cloneable and Serializable, and so is every element of an
+  // array of arrays.
+  EXPECT_TRUE(check_cast(DexType::make_type("[I"),
+                         DexType::make_type("Ljava/lang/Cloneable;")));
+  EXPECT_TRUE(check_cast(DexType::make_type("[Ljava/lang/String;"),
+                         DexType::make_type("Ljava/io/Serializable;")));
+  EXPECT_TRUE(check_cast(DexType::make_type("[[I"),
+                         DexType::make_type("[Ljava/lang/Cloneable;")));
+  EXPECT_FALSE(check_cast(DexType::make_type("[I"),
+                          DexType::make_type("Ljava/lang/Comparable;")));
+  EXPECT_FALSE(check_cast(DexType::make_type("[I"),
+                          DexType::make_type("[Ljava/lang/Cloneable;")));
+  EXPECT_TRUE(check_cast(DexType::make_type("[[[I"),
+                         DexType::make_type("[[Ljava/io/Serializable;")));
+  EXPECT_FALSE(check_cast(DexType::make_type("[[[I"),
+                          DexType::make_type("[[Ljava/lang/String;")));
+}
+
+// An array of an app class cast to its own type is acceptable at any API
+// level; an array whose element type the input never names is not, except
+// cast to an array of Object of the same rank, and the element type is not
+// created.
+TEST_F(TypeUtilTest, is_min_sdk_acceptable_for_an_array_of_arrays) {
+  ClassCreator creator(DexType::make_type("LSeenComponent;"));
+  creator.set_super(type::java_lang_Object());
+  creator.create();
+  const auto* nested = DexType::make_type("[[[LSeenComponent;");
+  const auto api = api::AndroidSDK::from_string(
+      "Ljava/lang/Object; 1 Ljava/lang/Object; 0 0");
+  EXPECT_TRUE(type::is_min_sdk_acceptable(nested, nested, api));
+  const auto* missing = DexType::make_type("[[Lmissing/Elem;");
+  ASSERT_EQ(DexType::get_type("Lmissing/Elem;"), nullptr);
+  EXPECT_FALSE(type::is_min_sdk_acceptable(missing, missing, api));
+  EXPECT_TRUE(type::is_min_sdk_acceptable(
+      missing, DexType::make_type("[[Ljava/lang/Object;"), api));
+  EXPECT_EQ(DexType::get_type("Lmissing/Elem;"), nullptr);
+  // Each `int[]` is a Cloneable and a Serializable at every API level, even
+  // one whose SDK lists neither.
+  EXPECT_TRUE(type::is_min_sdk_acceptable(
+      DexType::make_type("[[I"), DexType::make_type("[Ljava/lang/Cloneable;"),
+      api));
+  EXPECT_TRUE(type::is_min_sdk_acceptable(
+      DexType::make_type("[[[I"),
+      DexType::make_type("[[Ljava/io/Serializable;"), api));
+}
+
+// A dex file can name an array type without its element type.
+TEST_F(TypeUtilTest, check_cast_to_array_of_missing_type) {
+  auto* missing_array = DexType::make_type("[Lmissing/T;");
+  ASSERT_EQ(DexType::get_type("Lmissing/T;"), nullptr);
+  EXPECT_FALSE(type::check_cast(DexType::make_type("[[I"), missing_array));
+  EXPECT_EQ(DexType::get_type("Lmissing/T;"), nullptr);
 }
 
 // Like a dex whose code uses `Cell[][]` but never `Cell[]`.
@@ -367,6 +421,59 @@ TEST_F(TypeUtilTest, is_instance_of_if_known_shared_interface_ancestors) {
   EXPECT_TRUE(check_cast(c, DexType::make_type("LB40;")));
 }
 
+// An array can lose its bound at a merge unless its innermost element type is
+// a primitive or a class with no interface among its supertypes, all known.
+TEST_F(TypeUtilTest, merge_can_lose_array_bound) {
+  using namespace type;
+  ClassCreator(java_lang_Object()).create();
+  auto make_class = [](const char* name, DexType* super,
+                       DexType* interface = nullptr) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(super);
+    if (interface != nullptr) {
+      creator.add_interface(interface);
+    }
+    return creator.create()->get_type();
+  };
+  ClassCreator ic(DexType::make_type("LI;"));
+  ic.set_super(java_lang_Object());
+  ic.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* i = ic.create()->get_type();
+  make_class("LC;", java_lang_Object(), i);
+  auto* p = make_class("LP;", java_lang_Object());
+  make_class("LQ;", p);
+  auto* k = make_class("LK;", java_lang_Object(), i);
+  make_class("LL;", k);
+  make_class("LV;", DexType::make_type("LMissingSuper;"));
+  auto lose = [](const char* name) {
+    return merge_can_lose_array_bound(DexType::make_type(name));
+  };
+  struct Row {
+    const char* type;
+    bool can_lose;
+  };
+  for (const auto& row : std::vector<Row>{
+           {"LC;", false},
+           {"[I", false},
+           {"[[I", false},
+           {"[Ljava/lang/Object;", false},
+           {"[LI;", true},
+           {"[[LI;", true},
+           {"[LC;", true},
+           {"[LP;", false},
+           {"[LQ;", false},
+           {"[LL;", true},
+           {"[LV;", true},
+           {"[LUnknown;", true},
+       }) {
+    EXPECT_EQ(lose(row.type), row.can_lose) << row.type;
+  }
+  // An array type whose element type the input never names.
+  auto* no_element = DexType::make_type("[LNeverNamed;");
+  EXPECT_EQ(DexType::get_type("LNeverNamed;"), nullptr);
+  EXPECT_TRUE(merge_can_lose_array_bound(no_element));
+}
+
 // A method may name a class that is public or in its own package, as on the
 // device; the private flag of a class does not matter.
 TEST_F(TypeUtilTest, can_access_a_class) {
@@ -468,4 +575,75 @@ TEST_F(TypeUtilTest, can_name_external_class_only_if_public) {
       type::can_name_type(in_p, DexType::make_type("Lp/LibPublic;"), false));
   EXPECT_TRUE(
       type::can_name_type(in_p, DexType::make_type("Lp/AppHidden;"), false));
+}
+
+TEST_F(TypeUtilTest, is_instance_of_if_known_arrays) {
+  using namespace type;
+  auto* object = java_lang_Object();
+  auto* number = DexType::make_type("Ljava/lang/Number;");
+  auto* integer = java_lang_Integer();
+  auto* integer_array = make_array_type(integer);
+  auto* number_array = make_array_type(number);
+  // Every array is an Object, a Cloneable and a Serializable.
+  EXPECT_EQ(is_instance_of_if_known(DexType::make_type("[I"), object), true);
+  EXPECT_EQ(is_instance_of_if_known(
+                integer_array, DexType::make_type("Ljava/lang/Cloneable;")),
+            true);
+  EXPECT_EQ(is_instance_of_if_known(
+                make_array_type(integer_array),
+                make_array_type(DexType::make_type("Ljava/io/Serializable;"))),
+            true);
+  // Arrays of primitives are only themselves.
+  EXPECT_EQ(is_instance_of_if_known(DexType::make_type("[I"),
+                                    DexType::make_type("[J")),
+            false);
+  // Component types decide, unknown while Integer's hierarchy is.
+  EXPECT_EQ(is_instance_of_if_known(integer_array, number_array), std::nullopt);
+  // An array is no other class, and only an array is an array, whatever lies
+  // above Integer.
+  EXPECT_EQ(is_instance_of_if_known(integer_array, number), false);
+  EXPECT_EQ(is_instance_of_if_known(integer, number_array), false);
+  EXPECT_EQ(
+      is_instance_of_if_known(integer_array, make_array_type(number_array)),
+      false);
+
+  ClassCreator(object).create();
+  ClassCreator nc(number);
+  nc.set_super(object);
+  nc.create();
+  ClassCreator ic(integer);
+  ic.set_super(number);
+  ic.create();
+
+  EXPECT_EQ(is_instance_of_if_known(integer_array, number_array), true);
+  EXPECT_EQ(is_instance_of_if_known(number_array, integer_array), false);
+
+  // Arrays of arrays compare by their element types, also where a dex file
+  // names no array of lower rank.
+  auto* integers4 = DexType::make_type("[[[[Ljava/lang/Integer;");
+  auto* numbers4 = DexType::make_type("[[[[Ljava/lang/Number;");
+  ASSERT_EQ(DexType::get_type("[[[Ljava/lang/Integer;"), nullptr);
+  ASSERT_EQ(DexType::get_type("[[[Ljava/lang/Number;"), nullptr);
+  EXPECT_EQ(is_instance_of_if_known(integers4, integers4), true);
+  EXPECT_EQ(is_instance_of_if_known(integers4, numbers4), true);
+  EXPECT_EQ(is_instance_of_if_known(numbers4, integers4), false);
+  EXPECT_EQ(DexType::get_type("[[[Ljava/lang/Integer;"), nullptr);
+}
+
+// Whether an array of a known class is an array of a type that the input does
+// not define, does not depend on whether some code named that type.
+TEST_F(TypeUtilTest, is_instance_of_if_known_array_of_unnamed_type) {
+  if (type_class(type::java_lang_Object()) == nullptr) {
+    ClassCreator(type::java_lang_Object()).create();
+  }
+  ClassCreator creator(DexType::make_type("LKnownX;"));
+  creator.set_super(type::java_lang_Object());
+  auto* known = creator.create()->get_type();
+  auto* known_array = type::make_array_type(known);
+  auto* missing_array = DexType::make_type("[Lmissing/Leaf;");
+  ASSERT_EQ(DexType::get_type("Lmissing/Leaf;"), nullptr);
+  auto unnamed = type::is_instance_of_if_known(known_array, missing_array);
+  DexType::make_type("Lmissing/Leaf;");
+  EXPECT_EQ(unnamed, type::is_instance_of_if_known(known_array, missing_array));
+  EXPECT_EQ(unnamed, false);
 }

@@ -14,6 +14,7 @@
 
 #include "ConstructorAnalysis.h"
 #include "Debug.h"
+#include "DexStore.h"
 #include "EnumClinitAnalysis.h"
 #include "Lazy.h"
 #include "LiveRange.h"
@@ -643,7 +644,7 @@ class EnumUpcastDetector {
         return;
       }
     }
-    auto* method = resolve_method_deprecated(method_ref, MethodSearch::Static);
+    auto* method = resolve_method(method_ref, MethodSearch::Static);
     if ((method == nullptr) ||
         !params_contain_object_type(method, OBJECT_TYPE)) {
       process_general_invocation(insn, env);
@@ -733,6 +734,11 @@ class EnumUpcastDetector {
         if (this_types.size() > 1) {
           reject(insn, this_types, UnsafeType::kUsageMultiEnumTypes);
         }
+        if (method::signatures_match(method, ENUM_TOSTRING_METHOD) ||
+            method::signatures_match(method, ENUM_HASHCODE_METHOD) ||
+            method::signatures_match(method, ENUM_NAME_METHOD)) {
+          reject_unless_referenceable(insn, this_types);
+        }
         return;
       }
     } else if (method == STRINGBUILDER_APPEND_METHOD) {
@@ -790,6 +796,28 @@ class EnumUpcastDetector {
                type::is_array(*unordered_any(that_types))) {
       reject(insn, that_types, UnsafeType::kUsageCastEnumArrayToObject);
     }
+    reject_unless_referenceable(insn, that_types);
+  }
+
+  /**
+   * The transformation replaces `toString()`, `name()` and `hashCode()` of a
+   * candidate, and `String.valueOf` and `StringBuilder.append` of one, by calls
+   * of helper methods on the candidate's class. Rejects each candidate in
+   * `types` whose class the method being analyzed may not reference (see
+   * `XStoreRefs`), like root-store code and an enum of a feature module.
+   */
+  void reject_unless_referenceable(
+      const IRInstruction* insn,
+      const UnorderedSet<const DexType*>& types) const {
+    if (m_config->xstores == nullptr) {
+      return;
+    }
+    for (const auto* type : UnorderedIterable(types)) {
+      if (is_candidate(type) &&
+          m_config->xstores->illegal_ref(m_method->get_class(), type)) {
+        reject(insn, type, UnsafeType::kUsageReferencedFromAnotherStore);
+      }
+    }
   }
 
   /**
@@ -835,11 +863,12 @@ class EnumUpcastDetector {
    * as the element type of an array, unless the candidate defines that member,
    * or `process_virtual_invocation` rewrites the call: `equals`, `compareTo`,
    * `toString`, `hashCode`, `name` and `ordinal`. The transformation turns a
-   * candidate into a subclass of `Object` whose methods are static, so a member
-   * it inherits, such as `Enum.valueOf(Class, String)` or
-   * `Enum.getDeclaringClass()`, does not exist on it, and it rewrites a call
-   * through an array of the candidate, like `clone()`, as a call of the
-   * candidate's own method.
+   * candidate into a subclass of `Object` that implements no interface and
+   * whose methods are static, so a member it inherits, such as
+   * `Enum.valueOf(Class, String)`, `Enum.getDeclaringClass()` or an interface
+   * field that javac references through the enum class, does not exist on it,
+   * and it rewrites a call through an array of the candidate, like `clone()`,
+   * as a call of the candidate's own method.
    */
   void reject_unless_candidate_defines(const IRInstruction* insn) const {
     if (insn->has_method()) {
@@ -956,8 +985,7 @@ void EnumFixpointIterator::analyze_instruction(const IRInstruction* insn,
       env->set(dest, env->get(insn->src(0)));
       break;
     case OPCODE_INVOKE_STATIC: {
-      auto* method =
-          resolve_method_deprecated(insn->get_method(), MethodSearch::Static);
+      auto* method = resolve_method(insn->get_method(), MethodSearch::Static);
       if (method != nullptr) {
         auto it = m_config.param_summary_map.find(method);
         if (it != m_config.param_summary_map.end()) {

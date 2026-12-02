@@ -11,7 +11,10 @@
 #include <gtest/gtest.h>
 
 #include "CallGraph.h"
+#include "Creators.h"
 #include "DexClass.h"
+#include "DexUtil.h"
+#include "IRAssembler.h"
 #include "MethodOverrideGraph.h"
 #include "MethodUtil.h"
 #include "RedexTest.h"
@@ -55,6 +58,9 @@ struct CallGraphTest : public RedexIntegrationTest {
  public:
   CallGraphTest() {}
   void SetUp() override {
+    // Apps always define java.lang.Object. Without it, every class has an
+    // undefined superclass.
+    create_object_class();
     scope = build_class_scope(stores);
     method_override_graph = method_override_graph::build_graph(scope);
     complete_graph = std::make_unique<call_graph::Graph>(
@@ -304,4 +310,153 @@ TEST_F(CallGraphTest, test_complete_callers_match_complete_call_graph) {
     }
   });
   EXPECT_GT(methods_with_callers, 0);
+}
+
+// A virtual call whose callee does not resolve may run any method with its
+// signature that a possible receiver declares or inherits, so CompleteCallers
+// reaches those methods, as the call graph does, and lists the call's method
+// among their callers:
+//
+// class UnresolvedBase extends MissingLibraryClass {} // missing from the input
+// class UnresolvedSub extends UnresolvedBase {
+//   int m() { return helper(); }
+//   static int helper() { return 0; }
+// }
+// class UnresolvedUser { static int run(UnresolvedBase b) { return b.m(); } }
+TEST_F(CallGraphTest, test_complete_callers_reach_unresolved_call_targets) {
+  auto* base = assembler::class_from_string(R"(
+    (class (public) "Lcom/facebook/redextest/UnresolvedBase;"
+      extends "Lcom/facebook/redextest/MissingLibraryClass;")
+  )");
+  auto* sub = assembler::class_from_string(R"(
+    (class (public) "Lcom/facebook/redextest/UnresolvedSub;"
+      extends "Lcom/facebook/redextest/UnresolvedBase;"
+      (method (public) "Lcom/facebook/redextest/UnresolvedSub;.m:()I"
+        ((load-param-object v0)
+         (invoke-static () "Lcom/facebook/redextest/UnresolvedSub;.helper:()I")
+         (move-result v1)
+         (return v1)))
+      (method (public static) "Lcom/facebook/redextest/UnresolvedSub;.helper:()I"
+        ((const v0 0)
+         (return v0)))
+    )
+  )");
+  auto* user = assembler::class_from_string(R"(
+    (class (public) "Lcom/facebook/redextest/UnresolvedUser;"
+      (method (public static) "Lcom/facebook/redextest/UnresolvedUser;.run:(Lcom/facebook/redextest/UnresolvedBase;)I"
+        ((load-param-object v0)
+         (invoke-virtual (v0) "Lcom/facebook/redextest/UnresolvedBase;.m:()I")
+         (move-result v1)
+         (return v1)))
+    )
+  )");
+  auto* run = DexMethod::get_method(
+                  "Lcom/facebook/redextest/UnresolvedUser;.run:(Lcom/facebook/"
+                  "redextest/UnresolvedBase;)I")
+                  ->as_def();
+  run->rstate.set_root();
+  auto* sub_m =
+      DexMethod::get_method("Lcom/facebook/redextest/UnresolvedSub;.m:()I")
+          ->as_def();
+  auto* helper =
+      DexMethod::get_method("Lcom/facebook/redextest/UnresolvedSub;.helper:()I")
+          ->as_def();
+  Scope extended_scope = scope;
+  extended_scope.push_back(base);
+  extended_scope.push_back(sub);
+  extended_scope.push_back(user);
+  auto mog = method_override_graph::build_graph(extended_scope);
+  auto graph = call_graph::complete_call_graph(*mog, extended_scope);
+  call_graph::CompleteCallers complete_callers(*mog, extended_scope);
+
+  auto callers = complete_callers.get_callers(helper);
+  EXPECT_THAT(unordered_to_ordered(callers, compare_dexmethods),
+              ::testing::ElementsAre(sub_m));
+  auto sub_m_callers = complete_callers.get_callers(sub_m);
+  EXPECT_THAT(unordered_to_ordered(sub_m_callers, compare_dexmethods),
+              ::testing::ElementsAre(run));
+  for (const auto* cls : {base, sub, user}) {
+    for (const auto* method : cls->get_all_methods()) {
+      const auto& graph_callers = graph.get_callers(method);
+      auto expected = unordered_to_ordered(graph_callers, compare_dexmethods);
+      if (method == sub_m) {
+        // The graph makes `Sub.m()` a root rather than a callee of `run`.
+        EXPECT_TRUE(expected.empty());
+        continue;
+      }
+      auto method_callers = complete_callers.get_callers(method);
+      auto actual = unordered_to_ordered(method_callers, compare_dexmethods);
+      EXPECT_EQ(expected, actual) << show(method);
+    }
+  }
+}
+
+// As above, with the method that the call may run in an interface of the
+// class the call names:
+//
+// interface UnresolvedIntf {
+//   default int m() { return helper(); }
+//   static int helper() { return 0; }
+// }
+// class UnresolvedImpl extends MissingLibraryClass implements UnresolvedIntf {}
+// class UnresolvedImplUser {
+//   static int run(UnresolvedImpl b) { return b.m(); }
+// }
+TEST_F(CallGraphTest,
+       test_complete_callers_reach_unresolved_call_targets_in_interfaces) {
+  ClassCreator intf_creator(
+      DexType::make_type("Lcom/facebook/redextest/UnresolvedIntf;"));
+  intf_creator.set_super(type::java_lang_Object());
+  intf_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  intf_creator.add_method(assembler::method_from_string(R"(
+    (method (public) "Lcom/facebook/redextest/UnresolvedIntf;.m:()I"
+      ((load-param-object v0)
+       (invoke-static () "Lcom/facebook/redextest/UnresolvedIntf;.helper:()I")
+       (move-result v1)
+       (return v1)))
+  )"));
+  intf_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "Lcom/facebook/redextest/UnresolvedIntf;.helper:()I"
+      ((const v0 0)
+       (return v0)))
+  )"));
+  auto* intf = intf_creator.create();
+  auto* impl = assembler::class_from_string(R"(
+    (class (public) "Lcom/facebook/redextest/UnresolvedImpl;"
+      extends "Lcom/facebook/redextest/MissingLibraryClass;"
+      implements "Lcom/facebook/redextest/UnresolvedIntf;")
+  )");
+  auto* user = assembler::class_from_string(R"(
+    (class (public) "Lcom/facebook/redextest/UnresolvedImplUser;"
+      (method (public static) "Lcom/facebook/redextest/UnresolvedImplUser;.run:(Lcom/facebook/redextest/UnresolvedImpl;)I"
+        ((load-param-object v0)
+         (invoke-virtual (v0) "Lcom/facebook/redextest/UnresolvedImpl;.m:()I")
+         (move-result v1)
+         (return v1)))
+    )
+  )");
+  auto* run = DexMethod::get_method(
+                  "Lcom/facebook/redextest/UnresolvedImplUser;.run:(Lcom/"
+                  "facebook/redextest/UnresolvedImpl;)I")
+                  ->as_def();
+  run->rstate.set_root();
+  auto* intf_m =
+      DexMethod::get_method("Lcom/facebook/redextest/UnresolvedIntf;.m:()I")
+          ->as_def();
+  auto* helper = DexMethod::get_method(
+                     "Lcom/facebook/redextest/UnresolvedIntf;.helper:()I")
+                     ->as_def();
+  Scope extended_scope = scope;
+  extended_scope.push_back(intf);
+  extended_scope.push_back(impl);
+  extended_scope.push_back(user);
+  auto mog = method_override_graph::build_graph(extended_scope);
+  call_graph::CompleteCallers complete_callers(*mog, extended_scope);
+
+  auto callers = complete_callers.get_callers(helper);
+  EXPECT_THAT(unordered_to_ordered(callers, compare_dexmethods),
+              ::testing::ElementsAre(intf_m));
+  auto intf_m_callers = complete_callers.get_callers(intf_m);
+  EXPECT_THAT(unordered_to_ordered(intf_m_callers, compare_dexmethods),
+              ::testing::ElementsAre(run));
 }

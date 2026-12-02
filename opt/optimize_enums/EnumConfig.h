@@ -12,6 +12,8 @@
 #include "ConcurrentContainers.h"
 #include "MethodOverrideGraph.h"
 
+class XStoreRefs;
+
 namespace optimize_enums {
 /**
  * A summary of how the parameters are used in a method.
@@ -50,6 +52,16 @@ struct Config {
   uint32_t enum_utils_split_size{0};
   bool skip_sanity_check{false};
   bool support_kt_19_enum_entries{false};
+  /**
+   * Whether an enum that implements interfaces may be boxed. The usage
+   * analysis keeps an enum that code uses as one of its interfaces.
+   */
+  bool box_enums_with_interfaces{false};
+  /**
+   * The stores, which decide whether a class may reference a type of another
+   * store (see XStoreRefs), or null to allow references between any of them.
+   */
+  const XStoreRefs* xstores{nullptr};
   /**
    * Will try to optimize the enums in the allowlist without considering
    * reference equality of the enum objects.

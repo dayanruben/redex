@@ -193,6 +193,12 @@ bool is_reference_array(const DexType* type) {
   return (component_sig == 'L') || (component_sig == '[');
 }
 
+bool is_array_supertype(std::string_view descriptor) {
+  return descriptor == "Ljava/lang/Object;" ||
+         descriptor == "Ljava/lang/Cloneable;" ||
+         descriptor == "Ljava/io/Serializable;";
+}
+
 bool is_integral(const DexType* type) {
   char sig = type->get_name()->c_str()[0];
   switch (sig) {
@@ -276,10 +282,9 @@ bool check_cast(const DexType* type, const DexType* base_type) {
     auto base_level = get_array_level(base_type);
     if (level > base_level) {
       // `type` has more array levels, so the base, or the base's element type
-      // if it is an array, must be a supertype of an array. Of those
-      // (java.lang.Object, Cloneable, Serializable), `check_cast` proves only
-      // java.lang.Object.
-      return get_element_type_if_array(base_type) == java_lang_Object();
+      // if it is an array, must be a supertype of an array: java.lang.Object,
+      // Cloneable or Serializable.
+      return is_array_supertype(base_type->str().substr(base_level));
     }
     if (level < base_level) {
       // The base has more array levels, so the element type of `type` would
@@ -574,13 +579,40 @@ std::optional<int32_t> evaluate_type_check(const DexType* src_type,
   return std::nullopt;
 }
 
-std::optional<bool> is_instance_of_if_known(const DexType* type,
-                                            const DexType* base_type) {
-  // An interface extends only interfaces and Object, so the superclass chain
-  // alone decides whether a class is an instance of a class other than Object.
-  const auto* base_cls = type_class(base_type);
-  bool superclasses_only = base_cls != nullptr && !is_interface(base_cls) &&
-                           base_type != type::java_lang_Object();
+bool merge_can_lose_array_bound(const DexType* type) {
+  if (!is_array(type)) {
+    return false;
+  }
+  const auto* element_type = get_array_element_type(type);
+  if (element_type == nullptr) {
+    return true;
+  }
+  if (is_primitive(element_type)) {
+    return false;
+  }
+  for (const auto* t = element_type; t != java_lang_Object();) {
+    const auto* cls = type_class(t);
+    if (cls == nullptr || is_interface(cls) ||
+        !cls->get_interfaces()->empty() || cls->get_super_class() == nullptr) {
+      return true;
+    }
+    t = cls->get_super_class();
+  }
+  return false;
+}
+
+namespace {
+
+/*
+ * Walks `type` and the supertypes of it that Redex knows, over interfaces too
+ * unless `superclasses_only`, and the null superclass of java.lang.Object.
+ * Answers true if one satisfies `is_base`, false if none does and Redex knows
+ * them all, and nullopt otherwise.
+ */
+template <typename IsBase>
+std::optional<bool> is_instance_by_supertypes(const DexType* type,
+                                              bool superclasses_only,
+                                              const IsBase& is_base) {
   // Each type is visited once: interface hierarchies can share ancestors.
   UnorderedSet<const DexType*> visited{type};
   std::vector<const DexType*> work{type};
@@ -588,7 +620,7 @@ std::optional<bool> is_instance_of_if_known(const DexType* type,
   while (!work.empty()) {
     const auto* t = work.back();
     work.pop_back();
-    if (t == base_type) {
+    if (is_base(t)) {
       return true;
     }
     if (t == nullptr) {
@@ -613,6 +645,61 @@ std::optional<bool> is_instance_of_if_known(const DexType* type,
     }
   }
   return known ? std::optional<bool>(false) : std::nullopt;
+}
+
+} // namespace
+
+std::optional<bool> is_instance_of_if_known(const DexType* type,
+                                            const DexType* base_type) {
+  if (type == base_type) {
+    return true;
+  }
+  if (type != nullptr && is_array(type)) {
+    if (base_type == nullptr) {
+      return false;
+    }
+    // Arrays compare by rank and innermost element type, which are looked up,
+    // not created: creating types would make the set of existing types depend
+    // on the order in which parallel passes query.
+    auto level = get_array_level(type);
+    auto base_level = get_array_level(base_type);
+    if (level > base_level) {
+      return is_array_supertype(base_type->str().substr(base_level));
+    }
+    if (level < base_level) {
+      return false;
+    }
+    const auto* element = get_array_element_type(type);
+    const auto* base_element = get_array_element_type(base_type);
+    if (element == nullptr) {
+      return std::nullopt;
+    }
+    if (base_element == nullptr) {
+      // A dex file can name an array type without its element type. No class
+      // names that type as a supertype, so the answer is the same as for a
+      // named type without a class, whether or not some other code names it.
+      return is_primitive(element) ? std::optional<bool>(false)
+                                   : is_instance_by_supertypes(
+                                         element, /* superclasses_only */ false,
+                                         [](const DexType*) { return false; });
+    }
+    if (is_primitive(element) || is_primitive(base_element)) {
+      return element == base_element;
+    }
+    return is_instance_of_if_known(element, base_element);
+  }
+  if (base_type != nullptr && is_array(base_type)) {
+    // Only an array is an array.
+    return false;
+  }
+  // An interface extends only interfaces and Object, so the superclass chain
+  // alone decides whether a class is an instance of a class other than Object.
+  const auto* base_cls = type_class(base_type);
+  bool superclasses_only = base_cls != nullptr && !is_interface(base_cls) &&
+                           base_type != type::java_lang_Object();
+  return is_instance_by_supertypes(
+      type, superclasses_only,
+      [base_type](const DexType* t) { return t == base_type; });
 }
 
 /*
@@ -736,13 +823,33 @@ bool is_min_sdk_acceptable_sdk_chain(const DexType* cur_type,
 bool is_min_sdk_acceptable(const DexType* source_type,
                            const DexType* target_type,
                            const api::AndroidSDK& api) {
-  // For arrays, this is really about the element types.
-  source_type = type::make_element_type_if_array(source_type);
-  target_type = type::make_element_type_if_array(target_type);
+  // At the target's rank, the components of a source of higher rank are
+  // arrays, and every array is an Object, a Cloneable and a Serializable at
+  // every API level: these three are in every SDK, so the refusal below of
+  // external types that the minimum SDK lacks does not apply to them. Between
+  // arrays of the same rank, this is about their element types. Types are only
+  // looked up: creating them would make the set of existing types depend on the
+  // order of queries.
+  auto source_level = type::get_array_level(source_type);
+  auto target_level = type::get_array_level(target_type);
+  if (source_level > target_level) {
+    return type::is_array_supertype(target_type->str().substr(target_level));
+  }
+  if (source_level > 0) {
+    if (source_level < target_level) {
+      return false;
+    }
+    source_type = type::get_array_element_type(source_type);
+    target_type = type::get_array_element_type(target_type);
+  }
 
-  // Early cutout: always accept target-type = Object.
+  // Early cutout: always accept target-type = Object, also for an element
+  // type the input never names.
   if (target_type == type::java_lang_Object()) {
     return true;
+  }
+  if (source_type == nullptr || target_type == nullptr) {
+    return false;
   }
 
   auto* cls = type_class(target_type);

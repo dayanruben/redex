@@ -41,6 +41,15 @@ std::ostream& operator<<(std::ostream& o,
   return o;
 }
 
+// The class that declares the field `ref` accesses. Accessing a static field
+// initializes only that class (JLS 12.4.1), and constant propagation reads the
+// value of either kind of field from it. A field that does not resolve is
+// declared in no class in scope.
+DexClass* declaring_class(const DexFieldRef* ref) {
+  auto* field = resolve_field(ref);
+  return field == nullptr ? nullptr : type_class(field->get_class());
+}
+
 auto compute_deps(const Scope& scope,
                   const UnorderedSet<const DexClass*>& scope_set) {
   InsertOnlyConcurrentMap<DexClass*, std::vector<DexClass*>> deps_parallel;
@@ -81,7 +90,7 @@ auto compute_deps(const Scope& scope,
                                   [&](IROpcode op, DexFieldRef* field,
                                       const DexMethodHandle* /* handle */) {
                                     if (opcode::is_an_sfield_op(op)) {
-                                      add_dep(type_class(field->get_class()));
+                                      add_dep(declaring_class(field));
                                     }
                                   });
             for_each_invoke(insn,
@@ -136,7 +145,7 @@ auto compute_deps(const Scope& scope,
 
 namespace init_deps {
 
-Scope reverse_tsort_by_clinit_deps(const Scope& scope, size_t& init_cycles) {
+ClinitOrder reverse_tsort_by_clinit_deps(const Scope& scope) {
   Timer timer{"reverse_tsort_by_clinit_deps"};
 
   UnorderedSet<const DexClass*> scope_set(scope.begin(), scope.end());
@@ -145,12 +154,23 @@ Scope reverse_tsort_by_clinit_deps(const Scope& scope, size_t& init_cycles) {
   // NOTE: Doing this already also as reverse so we don't have to do that later.
   auto [deps, reverse_deps, roots, all_cnt] = compute_deps(scope, scope_set);
 
+  // The pseudo-root (nullptr) lists the classes without dependencies, then
+  // every other class, so a cycle that none of the former reaches is found
+  // too. Listing the classes without dependencies first keeps the order of
+  // the classes they reach.
+  std::vector<DexClass*> root_successors = roots;
+  for (auto* cls : scope) {
+    if (deps.count(cls) != 0) {
+      root_successors.push_back(cls);
+    }
+  }
+
   // NOTE: Using nullptr for root node.
   auto wto = sparta::WeakTopologicalOrdering<DexClass*>(
       nullptr,
-      [&_roots = roots, &_reverse_deps = reverse_deps](DexClass* const& cls) {
+      [&root_successors, &_reverse_deps = reverse_deps](DexClass* const& cls) {
         if (cls == nullptr) {
-          return _roots;
+          return root_successors;
         }
 
         auto it = _reverse_deps.find(cls);
@@ -169,13 +189,13 @@ Scope reverse_tsort_by_clinit_deps(const Scope& scope, size_t& init_cycles) {
   redex_assert(it->head_node() == nullptr);
   ++it;
 
-  Scope result;
+  ClinitOrder result;
   UnorderedSet<DexClass*> taken;
 
   for (; it != it_end; ++it) {
     if (it->is_scc()) {
       // Cycle...
-      ++init_cycles;
+      ++result.init_cycles;
 
       TRACE(FINALINLINE, 1, "Init cycle detected in %s",
             [&]() {
@@ -197,20 +217,28 @@ Scope reverse_tsort_by_clinit_deps(const Scope& scope, size_t& init_cycles) {
       continue;
     }
 
-    result.emplace_back(cls);
+    result.ordered.emplace_back(cls);
     taken.insert(cls);
   }
 
+  // A class that the scope lists twice is left out once.
+  for (auto* cls : scope) {
+    if (taken.insert(cls).second) {
+      result.left_out.push_back(cls);
+    }
+  }
   return result;
 }
 
-Scope reverse_tsort_by_init_deps(const Scope& scope, size_t& possible_cycles) {
+std::vector<Scope> group_by_init_deps(const Scope& scope,
+                                      size_t& possible_cycles) {
   UnorderedSet<const DexClass*> scope_set(scope.begin(), scope.end());
-  Scope result;
   UnorderedSet<const DexClass*> visiting;
-  UnorderedSet<const DexClass*> visited;
+  // The level of each class grouped so far.
+  UnorderedMap<const DexClass*, size_t> levels;
+  std::vector<Scope> result;
   std::function<void(DexClass*)> visit = [&](DexClass* cls) {
-    if (visited.count(cls) != 0 || scope_set.count(cls) == 0) {
+    if (levels.count(cls) != 0 || scope_set.count(cls) == 0) {
       return;
     }
     if (visiting.count(cls) != 0) {
@@ -228,6 +256,7 @@ Scope reverse_tsort_by_init_deps(const Scope& scope, size_t& possible_cycles) {
       return;
     }
     visiting.emplace(cls);
+    size_t level = 0;
     const auto& ctors = cls->get_ctors();
     if (ctors.size() == 1) {
       auto* ctor = ctors[0];
@@ -236,19 +265,29 @@ Scope reverse_tsort_by_init_deps(const Scope& scope, size_t& possible_cycles) {
             ctor->get_code(), [&](const IRList::iterator& it) {
               auto* insn = it->insn;
               if (opcode::is_an_iget(insn->opcode())) {
-                auto* dependee_cls = type_class(insn->get_field()->get_class());
+                auto* dependee_cls = declaring_class(insn->get_field());
                 if (dependee_cls == nullptr || dependee_cls == cls) {
                   return cfg_adapter::LOOP_CONTINUE;
                 }
                 visit(dependee_cls);
+                // A dependee outside the scope has no level, and neither has
+                // one that is still being visited: it closes a cycle and comes
+                // later.
+                auto dependee_level = levels.find(dependee_cls);
+                if (dependee_level != levels.end()) {
+                  level = std::max(level, dependee_level->second + 1);
+                }
               }
               return cfg_adapter::LOOP_CONTINUE;
             });
       }
     }
     visiting.erase(cls);
-    result.emplace_back(cls);
-    visited.emplace(cls);
+    levels.emplace(cls, level);
+    if (result.size() <= level) {
+      result.resize(level + 1);
+    }
+    result[level].emplace_back(cls);
   };
   for (DexClass* cls : scope) {
     visit(cls);

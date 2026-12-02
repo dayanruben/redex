@@ -8,7 +8,9 @@
 #pragma once
 
 #include <boost/functional/hash.hpp>
+#include <mutex>
 #include <type_traits>
+#include <vector>
 
 #include "ConcurrentContainers.h"
 #include "DeterministicContainers.h"
@@ -18,6 +20,7 @@
 #include "Gatherable.h"
 #include "IRInstruction.h"
 #include "Show.h"
+#include "TypeUtil.h"
 
 struct SubtypeMaps;
 
@@ -28,9 +31,16 @@ struct SubtypeMaps;
  * move):
  *
  * - The method definition, internal or external, that the method reference
- *   resolves to; among interface methods, the one runtime selection picks
- *   (JVMS 5.4.6). It can be abstract. For a virtual call, overrides may run
- *   instead.
+ *   resolves to. For a Virtual or Super search that reaches interface methods,
+ *   the one runtime selection picks (JVMS 5.4.6). It can be abstract. For a
+ *   virtual call, overrides may run instead.
+ * - For an Any search, the first vmethod or dmethod of the class chain; no
+ *   interfaces are searched, and no invoke resolves this way.
+ * - For an Interface search, the first match of a depth-first walk of the
+ *   interface and its superinterfaces, skipping undefined ones, and never a
+ *   method of java.lang.Object: looked up through `Comparable`, `hashCode()`
+ *   resolves to nullptr. Which method an invoke-interface runs is decided by
+ *   the receiver's class.
  * - nullptr when the resolver cannot determine that method from the input:
  *   there is none, several default methods are equally specific (the call
  *   throws an IncompatibleClassChangeError), or an undefined type could change
@@ -40,11 +50,51 @@ struct SubtypeMaps;
  *
  * Because nullptr also covers targets the input leaves open, callers must not
  * read it as "no such method". Nor is such a call external unless the class the
- * method reference names is not internal (see `is_external_call`).
+ * method reference names is not internal (see `is_external_call`). Code that
+ * needs every method a call may run visits what `PossibleCallTargets` lists for
+ * a call that does not resolve, or treats the call as calling unknown code. A
+ * pass that changes a method's name, prototype or staticness leaves alone the
+ * methods such calls may run
+ * (`method::gather_possible_targets_of_unknown_calls`).
+ *
+ * An invoke-direct (a Direct search) has no dispatch: its reference resolves
+ * to the instance method it names in the class it names, a constructor, a
+ * private method or, by IR convention, any instance method that Redex invokes
+ * without dispatch (the inliner turns some invoke-supers into such calls). A
+ * reference to a method that class does not declare resolves to nullptr.
+ *
+ * An invoke-super (a Super search with its caller) resolves a reference to an
+ * interface method in that interface, and a reference to a class method
+ * virtually from the caller's superclass, whatever class the reference names:
+ * the resolver checks neither that the caller extends that class nor that the
+ * class declares or inherits the method, where the runtime throws. A
+ * transformation must keep an invoke-super of an interface method naming a
+ * direct superinterface of the caller (JVMS 4.9.2, `I.super.m()`).
  *
  * A class chain without java.lang.Object is incomplete: a search that reaches
  * its end returns nullptr. App inputs have it; tests that build hierarchies by
- * hand need `create_object_class()`.
+ * hand need `create_object_class()`. Inputs are linkable: redex-all and the
+ * tools reject the hierarchies that `ClassChecker.h` lists.
+ *
+ * Of the calls that throw an IncompatibleClassChangeError because separately
+ * compiled classes no longer fit together, an invoke-interface whose reference
+ * names a class resolves to nullptr, unless the reference is already the
+ * definition of the class method, and an invoke-virtual whose reference names
+ * an interface resolves as if the interface were a class. The resolver does
+ * not model the others, such as a static or private method hiding an
+ * inherited one: through a subclass it resolves them as if the hiding method
+ * were absent, and through the hiding method's own class to the hiding method.
+ *
+ * After `ResolveRefsPass` (property `NoResolvablePureRefs`), a non-super method
+ * reference that resolves is its own definition, and an invoke-virtual that
+ * resolves only to an interface method has become an invoke-interface.
+ * Resolution then still matters for invoke-super, for references that
+ * `ResolveRefsPass` leaves alone (e.g. external methods missing from the
+ * minimum SDK, or undefined types), and for lookups through another class,
+ * such as an inferred receiver type.
+ *
+ * `find_top_impl` and `find_top_intf_impl` answer structural questions about
+ * the known hierarchy instead; their nullptr means "not in the known chain".
  */
 
 /**
@@ -58,13 +108,14 @@ struct SubtypeMaps;
  * semantic rather than the type of methods.
  */
 enum class MethodSearch {
-  Direct, // invoke-direct: private and init methods in class only
+  Direct, // invoke-direct: the named class only, no dispatch (see above)
   Static, // invoke-static: dmethods in class and up the hierarchy
   Virtual, // invoke-virtual: vmethods in class and up the hierarchy
   Super, // invoke-super: vmethods up the hierarchy
   Any, // any method (vmethods or dmethods) in class and up the hierarchy
        // but not interfaces
-  Interface, // invoke-interface: vmethods in interface class graph
+  Interface, // invoke-interface: first match in the interface graph (see
+             // above)
   InterfaceVirtual // invoke-virtual but the final resolved method is interface
                    // method. Fallback to interface search when virtual search
                    // failed.
@@ -364,7 +415,14 @@ DexMethod* resolve_method_deprecated(const DexClass*,
                                      MethodSearch search = MethodSearch::Any,
                                      const DexMethod* caller = nullptr);
 
-DexMethod* resolve_method(const DexClass*,
+/**
+ * The method a `search` from class `cls` finds, as for a reference to `cls`
+ * (see the top of this file), but without the shortcut for a reference that is
+ * already a definition. For a lookup through another class, such as an
+ * inferred receiver type, pass Interface for an interface and Virtual for a
+ * class: an Interface search of a class returns nullptr.
+ */
+DexMethod* resolve_method(const DexClass* cls,
                           const DexString*,
                           const DexProto*,
                           MethodSearch search = MethodSearch::Any,
@@ -456,7 +514,10 @@ inline DexMethod* resolve_interface_method(const DexClass* cls,
 /**
  * Resolve a method to its definition, as described at the top of this file.
  *
- * - Handling searching of super class requires `caller` argument to be passed.
+ * - A Super search needs the `caller` argument. Without it, it is a Virtual
+ * search from the class the reference names, and a reference that is already a
+ * definition resolves to itself, so its answer can differ from the method that
+ * the invoke-super runs (T132919742).
  *
  * - When this is used to search for any invoke other than invoke-super, if the
  * method is already a definition return itself.
@@ -471,9 +532,8 @@ DexMethod* resolve_method(DexMethodRef* method,
                           const DexMethod* caller = nullptr);
 
 /**
- * Resolve a method and cache the mapping.
- * If the method is already a definition return itself.
- * If the type the method belongs to is unknown return nullptr.
+ * Resolve a method as the overload without a cache does, and cache the mapping.
+ * A Super search is not cached, as its answer depends on `caller`.
  * This method takes a cache from refs to defs and populate it
  * to help speed up resolution.
  * When walking all the opcodes this method performs better avoiding lookup
@@ -616,6 +676,97 @@ DexMethod* resolve_invoke_method(const IRInstruction* insn,
  * override.
  */
 bool is_external_call(const DexMethodRef* ref, const DexMethod* resolved);
+
+/**
+ * For analyses that collect the methods calls may run, e.g. to find methods
+ * that nothing calls. `for_each` visits the method a call resolves to with
+ * `search`, or, when the target of a Virtual, Interface or Super search is
+ * unknown (`resolved` is nullptr), every virtual method in the scope with the
+ * call's name and proto that the call may run: a type without a definition may
+ * make any of them the target, or let the call dispatch to one in a subclass. A
+ * type missing from the input is not a subtype of a program type, so the call
+ * runs on an instance of a known subtype of the class the reference names, or,
+ * when that class is outside the program, possibly of a class with a supertype
+ * without a definition, which may itself be a subtype of that class. Only
+ * methods that such a class declares or inherits are visited. For a Super
+ * search they are a superset: they include overrides below the named class,
+ * which an invoke-super never runs. MethodOverrideGraph does not list these
+ * methods: it knows overrides only through defined supertypes. A Direct
+ * or Static call does not dispatch, so one with an unknown target runs no
+ * method of the program: the method is missing, or declared in a class outside
+ * the program. Nor does a call through an array type, which runs a method of
+ * java.lang.Object. Thread-safe.
+ */
+class PossibleCallTargets {
+ public:
+  // It reads `scope` lazily, on the first `for_each` whose call has an unknown
+  // virtual, interface or super target, so `scope` must outlive it; a
+  // temporary scope is rejected.
+  explicit PossibleCallTargets(const std::vector<DexClass*>& scope)
+      : m_scope(scope) {}
+  explicit PossibleCallTargets(std::vector<DexClass*>&& scope) = delete;
+
+  template <typename F>
+  void for_each(const DexMethodRef* ref,
+                MethodSearch search,
+                DexMethod* resolved,
+                F&& f) const {
+    if (resolved != nullptr) {
+      f(resolved);
+      return;
+    }
+    if (search == MethodSearch::Direct || search == MethodSearch::Static ||
+        type::is_array(ref->get_class())) {
+      return;
+    }
+    for (auto* method : targets_of_unknown_call(ref)) {
+      f(method);
+    }
+  }
+
+ private:
+  // The virtual methods of the scope with the name and proto of `ref` that a
+  // receiver of the class `ref` names may run, sorted.
+  const std::vector<DexMethod*>& targets_of_unknown_call(
+      const DexMethodRef* ref) const;
+
+  // The types of which a value of `type` may be an instance: the known
+  // supertypes of its known subtypes, `type` included, and, unless `type` is
+  // a program type, of which no type without a definition is a subtype, the
+  // known supertypes of the subtypes of types without a definition.
+  const std::vector<const DexType*>& possible_receivers(
+      const DexType* type) const;
+
+  // The known supertypes of the known subtypes of :types, :types included.
+  UnorderedSet<const DexType*> supertypes_of_subtypes(
+      std::vector<const DexType*> types) const;
+
+  const std::vector<DexClass*>& m_scope;
+  mutable std::once_flag m_subtypes_built;
+  // The direct subtypes of each type among the scope's classes and their known
+  // supertypes, external classes included. Not `build_subtype_maps`: that
+  // walks every external class of the `RedexContext` up front, while this
+  // reads only the supertypes the scope reaches.
+  mutable UnorderedMap<const DexType*, std::vector<const DexType*>>
+      m_direct_subtypes;
+  mutable UnorderedSet<const DexType*> m_scope_types;
+  mutable UnorderedSet<const DexType*> m_supertypes_of_undefined_subtypes;
+  mutable InsertOnlyConcurrentMap<const DexType*, std::vector<const DexType*>>
+      m_possible_receivers;
+  mutable InsertOnlyConcurrentMap<const DexMethodRef*, std::vector<DexMethod*>>
+      m_targets_of_unknown_calls;
+};
+
+/**
+ * The vmethod with `name` and `proto` that `cls` declares or inherits from a
+ * superclass, or nullptr. Unlike the virtual searches above, it ignores
+ * interfaces: it answers which class of the chain defines the method, which is
+ * not always the method a call runs. Like `find_top_impl`, it stops at the
+ * first superclass without a definition, so nullptr can also mean unknown.
+ */
+DexMethod* find_class_chain_vmethod(const DexClass* cls,
+                                    const DexString* name,
+                                    const DexProto* proto);
 
 /**
  * Given a scope defined by DexClass, a name and a proto look for the vmethod

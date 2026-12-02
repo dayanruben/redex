@@ -47,7 +47,7 @@ Graph multiple_callee_graph(const mog::Graph& method_override_graph,
 
 SingleCalleeStrategy::SingleCalleeStrategy(
     const mog::Graph& method_override_graph, const Scope& scope)
-    : m_scope(scope),
+    : BuildStrategy(scope),
       m_non_virtual(mog::get_non_true_virtuals(method_override_graph, scope)) {}
 
 CallSites SingleCalleeStrategy::get_callsites(const DexMethod* method) const {
@@ -60,7 +60,7 @@ CallSites SingleCalleeStrategy::get_callsites(const DexMethod* method) const {
       code, [&](const IRList::const_iterator& it) {
         auto* insn = it->insn;
         if (opcode::is_a_method_invoke(insn->opcode())) {
-          auto* callee = resolve_invoke_method_deprecated(insn, method);
+          auto* callee = resolve_callee(insn, method);
           if (callee == nullptr || is_definitely_virtual(callee)) {
             return cfg_adapter::LOOP_CONTINUE;
           }
@@ -90,6 +90,72 @@ RootAndDynamic SingleCalleeStrategy::get_roots() const {
     }
   });
   return root_and_dynamic;
+}
+
+std::vector<const DexMethodRef*> find_unresolved_calls(
+    const DexMethod* method,
+    const std::function<const DexMethod*(const IRInstruction*)>& resolve) {
+  std::vector<const DexMethodRef*> refs;
+  const auto* code = method->get_code();
+  if (code == nullptr) {
+    return refs;
+  }
+  cfg_adapter::iterate_with_iterator(
+      code, [&](const IRList::const_iterator& it) {
+        auto* insn = it->insn;
+        const auto op = insn->opcode();
+        if ((opcode::is_invoke_virtual(op) || opcode::is_invoke_interface(op) ||
+             opcode::is_invoke_super(op)) &&
+            resolve(insn) == nullptr) {
+          refs.push_back(insn->get_method());
+        }
+        return cfg_adapter::LOOP_CONTINUE;
+      });
+  return refs;
+}
+
+DexMethod* SingleCalleeStrategy::resolve_callee(const IRInstruction* insn,
+                                                const DexMethod* caller) {
+  return resolve_invoke_method(insn, caller);
+}
+
+std::vector<const DexMethodRef*> SingleCalleeStrategy::get_unresolved_calls(
+    const DexMethod* method) const {
+  return find_unresolved_calls(method, [&](const IRInstruction* insn) {
+    return resolve_callee(insn, method);
+  });
+}
+
+MethodSet BuildStrategy::get_unresolved_call_targets() const {
+  InsertOnlyConcurrentSet<const DexMethodRef*> refs;
+  walk::parallel::code(m_scope, [&](const DexMethod* method, const IRCode&) {
+    for (const auto* ref : get_unresolved_calls(method)) {
+      refs.insert(ref);
+    }
+  });
+  PossibleCallTargets possible_targets(m_scope);
+  MethodSet targets;
+  for (const auto* ref : UnorderedIterable(refs)) {
+    for_each_unresolved_call_target(
+        possible_targets, ref,
+        [&](DexMethod* method) { targets.insert(method); });
+  }
+  return targets;
+}
+
+void BuildStrategy::for_each_unresolved_call_target(
+    const PossibleCallTargets& possible_targets,
+    const DexMethodRef* ref,
+    const std::function<void(DexMethod*)>& f) {
+  // PossibleCallTargets treats virtual, interface and super calls alike when
+  // their target is unknown; for a super call that is a superset.
+  possible_targets.for_each(ref, MethodSearch::Virtual, /* resolved */ nullptr,
+                            [&](DexMethod* method) {
+                              if (method->is_virtual() &&
+                                  method->get_code() != nullptr) {
+                                f(method);
+                              }
+                            });
 }
 
 bool SingleCalleeStrategy::is_definitely_virtual(DexMethod* method) const {
@@ -220,7 +286,7 @@ CompleteCallGraphStrategy::get_invoke_targets(const DexMethod* method) const {
       code, [&](const IRList::const_iterator& it) {
         auto* insn = it->insn;
         if (opcode::is_a_method_invoke(insn->opcode())) {
-          auto* callee = resolve_invoke_method_deprecated(insn, method);
+          auto* callee = resolve_callee(insn, method);
           if (callee == nullptr) {
             return cfg_adapter::LOOP_CONTINUE;
           }
@@ -314,7 +380,7 @@ MultipleCalleeStrategy::MultipleCalleeStrategy(
   walk::parallel::opcodes(scope, [&](const DexMethod* method,
                                      IRInstruction* insn) {
     if (opcode::is_a_method_invoke(insn->opcode())) {
-      auto* callee = resolve_invoke_method_deprecated(insn, method);
+      auto* callee = resolve_callee(insn, method);
       if (callee == nullptr) {
         return;
       }
@@ -354,7 +420,7 @@ CallSites MultipleCalleeStrategy::get_callsites(const DexMethod* method) const {
       code, [&](const IRList::const_iterator& it) {
         auto* insn = it->insn;
         if (opcode::is_a_method_invoke(insn->opcode())) {
-          auto* callee = resolve_invoke_method_deprecated(insn, method);
+          auto* callee = resolve_callee(insn, method);
           if (callee == nullptr) {
             return cfg_adapter::LOOP_CONTINUE;
           }
@@ -406,6 +472,10 @@ Graph::Graph(const BuildStrategy& strat)
   Timer t("Graph::Graph");
 
   auto root_and_dynamic = strat.get_roots();
+  // No edge carries the arguments of the calls that may run these methods, so
+  // they are roots, like methods that override an external method.
+  insert_unordered_iterable(root_and_dynamic.roots,
+                            strat.get_unresolved_call_targets());
   m_dynamic_methods = std::move(root_and_dynamic.dynamic_methods);
   UnorderedBag<Node*> root_nodes;
 
@@ -570,7 +640,7 @@ const MethodSet& resolve_callees_in_graph(const Graph& graph,
 }
 
 bool invoke_is_dynamic(const Graph& graph, const IRInstruction* insn) {
-  auto* callee = resolve_invoke_method_deprecated(insn);
+  auto* callee = resolve_invoke_method(insn);
   if (callee == nullptr) {
     return true;
   }
@@ -624,6 +694,7 @@ CompleteCallers::CompleteCallers(const mog::Graph& method_override_graph,
   // The methods complete_call_graph() makes nodes of: its roots and, from each
   // node, every callee of get_callsites(). A node records each callee once as
   // a caller, however many of its invokes reach that callee.
+  PossibleCallTargets possible_targets(scope);
   InsertOnlyConcurrentSet<const DexMethod*> reached;
   auto wq = workqueue_foreach<const DexMethod*>(
       [&](sparta::WorkerState<const DexMethod*>* worker_state,
@@ -637,6 +708,14 @@ CompleteCallers::CompleteCallers(const mog::Graph& method_override_graph,
         UnorderedSet<const DexMethod*> overridden;
         for (const auto& target : strat.get_invoke_targets(caller)) {
           (target.overriding ? overridden : callees).insert(target.callee);
+        }
+        // complete_call_graph() makes the methods that a call with an unknown
+        // target may run roots, without an edge from the call; list them with
+        // this caller.
+        for (const auto* ref : strat.get_unresolved_calls(caller)) {
+          BuildStrategy::for_each_unresolved_call_target(
+              possible_targets, ref,
+              [&](DexMethod* method) { callees.insert(method); });
         }
         for (const auto* callee : UnorderedIterable(callees)) {
           reach(callee);
@@ -661,7 +740,9 @@ CompleteCallers::CompleteCallers(const mog::Graph& method_override_graph,
       },
       redex_parallel::default_num_threads(),
       /*push_tasks_while_running=*/true);
-  const auto roots = strat.get_roots().roots;
+  // The same roots as the Graph's (see its constructor).
+  auto roots = strat.get_roots().roots;
+  insert_unordered_iterable(roots, strat.get_unresolved_call_targets());
   for (const auto* root : UnorderedIterable(roots)) {
     if (reached.insert(root).second) {
       wq.add_item(root);
