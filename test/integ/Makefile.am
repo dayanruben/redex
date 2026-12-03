@@ -242,9 +242,11 @@ EXTRA_verifier_artifacts_test_DEPENDENCIES = verifier_artifacts_test-class.dex
 # byte-identical either way.
 javac_source_target = -source 8 -target 8 -parameters
 
+# Test sources may use Android APIs, so compile them against the android.jar
+# that D8 links them against below.
 define create_jar
 	mkdir -p $@.tmp
-	$(JAVAC) $(javac_source_target) -cp "$(srcdir)" -d $@.tmp $^
+	$(JAVAC) $(javac_source_target) -cp "$(srcdir):$(ANDROID_JAR)" -d $@.tmp $^
 	jar cf $@ -C $@.tmp .
 endef
 
@@ -352,7 +354,7 @@ reflection_analysis_test-class.jar: ReflectionAnalysis.java
 resolve_refs_test-class.jar: ResolveRefsTest.java
 	$(create_jar)
 
-remove_unreachable_test-class.jar: RemoveUnreachableTest.java
+remove_unreachable_test-class.jar: RemoveUnreachableForNameTest.java RemoveUnreachableTest.java
 	$(create_jar)
 
 result_propagation_test-class.jar: ResultPropagation.java

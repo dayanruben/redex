@@ -175,6 +175,36 @@ TEST_F(DexUtilTest, create_abstract_method_error_block_emits_throw_sequence) {
   }
 }
 
+// A call of a method marked `assumenosideeffects` still runs the static
+// initializer of the method's class, but initialization need not be kept for
+// it: a later pass may remove the call.
+TEST_F(DexUtilTest, init_class_type_trigger_and_demand) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.f:()V"
+     (
+      (return-void)
+     )
+    )
+  )");
+  ClassCreator cc(DexType::make_type("LFoo;"));
+  cc.set_super(type::java_lang_Object());
+  cc.add_method(method);
+  auto* foo = cc.create()->get_type();
+
+  IRInstruction call(OPCODE_INVOKE_STATIC);
+  call.set_method(method);
+  EXPECT_EQ(get_init_class_type_trigger(&call), foo);
+  EXPECT_EQ(get_init_class_type_demand(&call), foo);
+  method->rstate.set_assumenosideeffects();
+  EXPECT_EQ(get_init_class_type_trigger(&call), foo);
+  EXPECT_EQ(get_init_class_type_demand(&call), nullptr);
+
+  IRInstruction init_class(IOPCODE_INIT_CLASS);
+  init_class.set_type(foo);
+  EXPECT_EQ(get_init_class_type_trigger(&init_class), foo);
+  EXPECT_EQ(get_init_class_type_demand(&init_class), foo);
+}
+
 // Moving a method body that calls a method handle to another class needs no
 // visibility change for `MethodHandle.invokeExact`, which is public.
 TEST_F(DexUtilTest, visibility_changes_of_invoke_polymorphic) {
@@ -622,4 +652,55 @@ TEST_F(ClassInitializationTest, callAssumedToHaveNoSideEffectsInitializes) {
   auto insn = invoke_static("LB;.s:()V");
   EXPECT_THAT(get_clinits_run_by(method_of("LX;.s:()V"), insn.get()),
               UnorderedElementsAre(clinit_of("LB;"), clinit_of("LA;")));
+}
+
+// javac compiles `I.super.m()` in
+//   package p; public class B { void m() {} }
+//   package q; public interface I { default void m() {} }
+//   package q; public class C extends p.B implements I {
+//     public void m() { I.super.m(); }
+//   }
+// to an invoke-super that runs `I.m`. Moving or copying that code makes
+// nothing public: making `B.m` public would let `C.m` override it.
+TEST_F(DexUtilTest, interface_super_call_publicizes_no_superclass_method) {
+  create_object_class();
+  auto* b_m =
+      DexMethod::make_method("Lp/B;.m:()V")
+          ->make_concrete(DexAccessFlags(0),
+                          assembler::ircode_from_string("((return-void))"),
+                          /* is_virtual */ true);
+  ClassCreator b_creator(DexType::make_type("Lp/B;"));
+  b_creator.set_super(type::java_lang_Object());
+  b_creator.set_access(ACC_PUBLIC);
+  b_creator.add_method(b_m);
+  b_creator.create();
+  ClassCreator i_creator(DexType::make_type("Lq/I;"));
+  i_creator.set_super(type::java_lang_Object());
+  i_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  i_creator.add_method(DexMethod::make_method("Lq/I;.m:()V")
+                           ->make_concrete(ACC_PUBLIC,
+                                           assembler::ircode_from_string(R"(
+                             ((load-param-object v0) (return-void))
+                           )"),
+                                           /* is_virtual */ true));
+  i_creator.create();
+  auto* c_m = assembler::method_from_string(R"(
+    (method (public) "Lq/C;.m:()V"
+     (
+      (load-param-object v0)
+      (invoke-super (v0) "Lq/I;.m:()V")
+      (return-void)
+     )
+    )
+  )");
+  ClassCreator c_creator(DexType::make_type("Lq/C;"));
+  c_creator.set_super(DexType::make_type("Lp/B;"));
+  c_creator.set_access(ACC_PUBLIC);
+  c_creator.add_interface(DexType::make_type("Lq/I;"));
+  c_creator.add_method(c_m);
+  c_creator.create();
+
+  auto changes = get_visibility_changes(c_m);
+  EXPECT_EQ(changes.methods.count(b_m), 0u);
+  EXPECT_TRUE(changes.empty());
 }

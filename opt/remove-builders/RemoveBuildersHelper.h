@@ -118,7 +118,7 @@ class BuilderTransform {
   bool inline_methods(
       DexMethod* method,
       const DexType* type,
-      const std::function<UnorderedSet<DexMethod*>(IRCode*, const DexType*)>&
+      const std::function<UnorderedSet<DexMethod*>(DexMethod*, const DexType*)>&
           get_methods_to_inline);
 
   void flush() { m_inliner->flush(); }
@@ -126,12 +126,13 @@ class BuilderTransform {
  private:
   std::unique_ptr<MultiMethodInliner> m_inliner;
   inliner::InlinerConfig m_inliner_config;
-  ConcurrentMethodResolverDeprecated m_concurrent_method_resolver;
+  ConcurrentMethodResolver m_concurrent_method_resolver;
 };
 
-UnorderedSet<DexMethod*> get_all_methods(IRCode* code, const DexType* type);
+UnorderedSet<DexMethod*> get_all_methods(DexMethod* method,
+                                         const DexType* type);
 
-UnorderedSet<DexMethod*> get_non_init_methods(IRCode* code,
+UnorderedSet<DexMethod*> get_non_init_methods(DexMethod* method,
                                               const DexType* type);
 
 bool has_builder_name(const DexType* type);

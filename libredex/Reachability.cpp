@@ -800,17 +800,23 @@ MethodReferencesGatherer::get_returning_dependency(
             (ReturningDependency){{resolved_callee}});
       }
     }
-  } else if (opcode::is_invoke_super(op) &&
-             !refs->invoke_super_targets.empty()) {
-    const auto* super_method = only(refs->invoke_super_targets);
-    always_assert(super_method->is_virtual());
-    always_assert(!super_method->is_external());
-    if (!is_abstract(super_method) && !is_method_returning(super_method)) {
-      return std::optional<MethodReferencesGatherer::ReturningDependency>(
-          (ReturningDependency){{super_method}});
+  } else if (opcode::is_invoke_super(op)) {
+    if (refs->unknown_invoke_super_target) {
+      // The call may run a method outside the program, which may return.
+      return std::nullopt;
+    }
+    if (!refs->invoke_super_targets.empty()) {
+      const auto* super_method = only(refs->invoke_super_targets);
+      always_assert(super_method->is_virtual());
+      always_assert(!super_method->is_external());
+      if (!is_abstract(super_method) && !is_method_returning(super_method)) {
+        return std::optional<MethodReferencesGatherer::ReturningDependency>(
+            (ReturningDependency){{super_method}});
+      }
     }
   } else if (opcode::is_invoke_virtual(op) || opcode::is_invoke_interface(op)) {
     if (refs->unknown_invoke_virtual_targets) {
+      // The call may run a method outside the program, which may return.
       return std::nullopt;
     }
     // We cannot have both exact and base targets.
@@ -937,10 +943,18 @@ void MethodReferencesGatherer::gather_invoke_targets(
     // A method handle can run a different method on different ART versions.
     std::vector<DexMethod*> callees;
     if (method_handle == nullptr) {
-      auto* callee =
-          resolve_method_deprecated(method_ref, MethodSearch::Super, m_method);
-      if (callee != nullptr) {
-        callees.push_back(callee);
+      auto* callee = resolve_method(method_ref, MethodSearch::Super, m_method);
+      // When the target is unknown, its possible targets include overrides
+      // below the named class, which a super call never runs; keeping them
+      // only costs precision.
+      m_shared_state->possible_targets.for_each(
+          method_ref, MethodSearch::Super, callee,
+          [&](DexMethod* target) { callees.push_back(target); });
+      if (callee == nullptr) {
+        refs->unknown_invoke_super_target = true;
+        // Marking the method ref keeps at most one of these.
+        refs->methods.insert(refs->methods.end(), callees.begin(),
+                             callees.end());
       }
     } else {
       // Unlike the method that an invoke-super names, the handle's method ref
@@ -962,13 +976,23 @@ void MethodReferencesGatherer::gather_invoke_targets(
       }
     }
   } else if (opcode::is_invoke_virtual(op) || opcode::is_invoke_interface(op)) {
-    auto* resolved_callee =
-        resolve_invoke_method_deprecated(op, method_ref, m_method);
+    auto* resolved_callee = resolve_invoke_method(op, method_ref, m_method);
     if (resolved_callee == nullptr) {
-      // Typically clone() on an array, or other obscure external references
+      // e.g. clone() on an array, or a call whose target depends on a type
+      // missing from the input
       TRACE(REACH, 2, "Unresolved virtual callee %s in %s", SHOW(method_ref),
             SHOW(m_method));
       refs->unknown_invoke_virtual_targets = true;
+      // Base, not exact, targets: a possible target may be abstract. Each
+      // target's base type is its own class, as the referenced class may be
+      // undefined, so every override of it is a target too, including ones in
+      // classes no receiver of the call can be: a safe superset.
+      m_shared_state->possible_targets.for_each(
+          method_ref, opcode_to_search(op), /* resolved */ nullptr,
+          [&](DexMethod* target) {
+            refs->base_invoke_virtual_targets_if_class_instantiable[target]
+                .insert(target->get_class());
+          });
       return;
     }
     auto* base_type = method_ref->get_class();
@@ -1095,6 +1119,8 @@ void MethodReferencesGatherer::advance(const Advance& advance,
           auto unknown_invoke_virtual_targets =
               refs->unknown_invoke_virtual_targets;
           refs->unknown_invoke_virtual_targets = false;
+          auto unknown_invoke_super_target = refs->unknown_invoke_super_target;
+          refs->unknown_invoke_super_target = false;
           m_gather_mie(this, *it, refs);
           auto returning_dep = get_returning_dependency(it->insn, refs);
           std::swap(methods, refs->methods);
@@ -1119,6 +1145,9 @@ void MethodReferencesGatherer::advance(const Advance& advance,
           }
           if (unknown_invoke_virtual_targets) {
             refs->unknown_invoke_virtual_targets = true;
+          }
+          if (unknown_invoke_super_target) {
+            refs->unknown_invoke_super_target = true;
           }
           if (returning_dep) {
             return std::make_optional<Dependency>(std::move(*returning_dep));
@@ -1248,15 +1277,19 @@ References TransitiveClosureMarkerWorker::gather(const DexField* field) const {
 
 bool TransitiveClosureMarkerWorker::has_class_forName(const DexMethod* meth) {
   const auto* code = meth->get_code();
-  auto* class_forName = method::java_lang_Class_forName();
-  if ((code == nullptr) || (class_forName == nullptr)) {
+  if (code == nullptr) {
     return false;
   }
   always_assert(code->cfg_built());
+  const auto* class_forName = method::java_lang_Class_forName();
+  const auto* class_forName_with_loader =
+      method::java_lang_Class_forName_with_loader();
   const auto& cfg = code->cfg();
   for (const auto& mie : InstructionIterable(cfg)) {
     auto* insn = mie.insn;
-    if (insn->has_method() && insn->get_method() == class_forName) {
+    if (insn->has_method() &&
+        (insn->get_method() == class_forName ||
+         insn->get_method() == class_forName_with_loader)) {
       return true;
     }
   }
@@ -1391,7 +1424,9 @@ template <class Parent>
 void TransitiveClosureMarkerWorker::push_typelike_strings(
     const Parent* parent, const std::vector<const DexString*>& strings) {
   for (auto const& str : strings) {
-    auto* type = java_names::get_type_from_external_name(str->str());
+    // An array name such as `[Lcom.foo.Bar;` names its element class too,
+    // whether or not the program has the array type.
+    auto* type = java_names::get_element_type_from_external_name(str->str());
     if (!type) {
       continue;
     }
@@ -2010,6 +2045,7 @@ std::unique_ptr<ReachableObjects> compute_reachable_objects(
 
   size_t num_threads = redex_parallel::default_num_threads();
   Stats stats;
+  PossibleCallTargets possible_targets(scope);
   TransitiveClosureMarkerSharedState shared_state{
       std::move(scope_set),
       &ignore_sets,
@@ -2023,7 +2059,8 @@ std::unique_ptr<ReachableObjects> compute_reachable_objects(
       &cond_marked,
       reachable_objects.get(),
       reachable_aspects,
-      &stats};
+      &stats,
+      possible_targets};
 
   workqueue_run<ReachableObject>(
       [&](TransitiveClosureMarkerWorkerState* worker_state,

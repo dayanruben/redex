@@ -163,21 +163,15 @@ void try_desuperify(const DexMethod* caller,
   if (!opcode::is_invoke_super(insn->opcode())) {
     return;
   }
-  auto* cls = type_class(caller->get_class());
-  if (cls == nullptr) {
-    return;
-  }
-  // Skip if the callee is an interface default method (037).
-  auto* callee_cls = type_class(insn->get_method()->get_class());
-  if ((callee_cls == nullptr) || is_interface(callee_cls)) {
-    return;
-  }
-  // start resolve_method search in the superclass of :cls.
-  auto* callee = resolve_method_deprecated(
-      type_class(cls->get_super_class()), insn->get_method()->get_name(),
-      insn->get_method()->get_proto(), MethodSearch::Virtual);
-  // External methods may not always be final across runtime versions
-  if (callee == nullptr || callee->is_external() || !is_final(callee)) {
+  auto* callee =
+      resolve_method(insn->get_method(), MethodSearch::Super, caller);
+  // Only a final class method keeps its target under an invoke-virtual. An
+  // interface reference cannot be invoked virtually, and AccessMarking makes
+  // default methods final too, though an invoke-virtual of one fails for a
+  // subclass that inherits a conflicting default method. External methods may
+  // not be final on every runtime version.
+  if (callee == nullptr || callee->is_external() || !is_final(callee) ||
+      is_interface(type_class(callee->get_class()))) {
     return;
   }
 
@@ -218,8 +212,8 @@ std::optional<DexMethod*> get_inferred_method_def(
     // class hierarchy
     method_search = MethodSearch::Virtual;
   }
-  auto* resolved = resolve_method_deprecated(
-      inferred_cls, callee->get_name(), callee->get_proto(), method_search);
+  auto* resolved = resolve_method(inferred_cls, callee->get_name(),
+                                  callee->get_proto(), method_search);
   // 1. If we cannot resolve the callee based on the inferred_cls, we bail.
   if ((resolved == nullptr) || !resolved->is_def()) {
     TRACE(RESO, 4, "Bailed resolved upon inferred_cls %s for %s",
@@ -228,7 +222,19 @@ std::optional<DexMethod*> get_inferred_method_def(
     return std::nullopt;
   }
   auto* resolved_cls = type_class(resolved->get_class());
-  bool is_external = (resolved_cls != nullptr) && resolved_cls->is_external();
+  // The search returns a method of a class it found through `type_class`.
+  always_assert(resolved_cls != nullptr);
+  if (is_interface(resolved_cls) && !opcode::is_invoke_interface(invoke_op)) {
+    // The refinement keeps an invoke-virtual's opcode, and an invoke-virtual
+    // cannot name an interface method. resolve_method_refs makes every such
+    // call it rebinds an invoke-interface; the calls it leaves, e.g. of an
+    // external method missing from the min SDK API, stay as they are.
+    TRACE(RESO, 4, "Bailed on interface method %s for invoke-virtual",
+          SHOW(resolved));
+    stats.num_failed_infer_callee_target_type++;
+    return std::nullopt;
+  }
+  bool is_external = resolved_cls->is_external();
   // 2. If the resolved target is an excluded external, we bail.
   if (is_external && is_excluded_external(excluded_externals, show(resolved))) {
     TRACE(RESO, 4, "Bailed on excluded external%s", SHOW(resolved));
@@ -248,8 +254,9 @@ std::optional<DexMethod*> get_inferred_method_def(
     set_public(resolved_cls);
   }
   if (is_interface(inferred_cls) && !opcode::is_invoke_interface(invoke_op)) {
-    // If we pass in an interface class with MethodSearch::Virtual into the
-    // Resolver, it can resolve to an interface method.
+    // An invoke-virtual whose inferred type is an interface. Its search finds
+    // an interface method, which the check above rejects, or a method of
+    // java.lang.Object, which this check leaves alone.
     TRACE(RESO, 4, "Bailed on incompatible invoke opcode: %s is an interface",
           SHOW(inferred_cls));
     stats.num_failed_infer_callee_target_type++;
@@ -271,8 +278,8 @@ void ResolveRefsPass::resolve_method_refs(const DexMethod* caller,
   always_assert(insn->has_method());
   auto* mref = insn->get_method();
   bool resolved_virtual_to_interface;
-  auto* mdef = resolve_invoke_method_deprecated(insn, caller,
-                                                &resolved_virtual_to_interface);
+  auto* mdef =
+      resolve_invoke_method(insn, caller, &resolved_virtual_to_interface);
   if ((mdef == nullptr) && is_array_clone(insn)) {
     auto* object_array_clone = method::java_lang_Objects_clone();
     TRACE(RESO, 3, "Resolving %s\n\t=>%s", SHOW(mref),
@@ -300,6 +307,14 @@ void ResolveRefsPass::resolve_method_refs(const DexMethod* caller,
     return;
   }
   redex_assert(cls != nullptr || !cls->is_external());
+  if (opcode::is_invoke_super(insn->opcode()) && is_interface(cls)) {
+    // `mdef` is an interface method that the reference does not name. An
+    // invoke-super may name an interface method only of a direct
+    // superinterface of the caller (`I.super.m()`, JVMS 4.9.2), which `cls`
+    // need not be, so the reference stays.
+    TRACE(RESO, 4, "Kept invoke-super of interface method %s", SHOW(mdef));
+    return;
+  }
   if (!is_public(cls)) {
     set_public(cls);
   }
@@ -307,7 +322,7 @@ void ResolveRefsPass::resolve_method_refs(const DexMethod* caller,
   insn->set_method(mdef);
   stats.num_mref_simple_resolved++;
   if (resolved_virtual_to_interface && (cls != nullptr) && is_interface(cls)) {
-    TRACE(RESO, 4, "InterfaceVirtual resolve to %s in %s", SHOW(mdef),
+    TRACE(RESO, 4, "Resolved to interface method %s in %s", SHOW(mdef),
           SHOW(insn));
     insn->set_opcode(OPCODE_INVOKE_INTERFACE);
     stats.num_resolve_to_interface++;
@@ -442,8 +457,7 @@ RefStats ResolveRefsPass::refine_virtual_callsites(
     }
 
     auto* mref = insn->get_method();
-    auto* callee =
-        resolve_method_deprecated(mref, opcode_to_search(insn), method);
+    auto* callee = resolve_method(mref, opcode_to_search(insn), method);
     if (callee == nullptr) {
       if (mref != method::java_lang_Objects_clone()) {
         stats.num_unresolvable_mrefs++;

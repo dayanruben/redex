@@ -37,6 +37,10 @@
  *   field accesses, monitor instructions), and to be conservative, all other
  *   writes to the heap (fields, array elements) are also treated as a memory
  *   barrier. This certainly ensures that thread-local behaviors is unaffected.
+ * - A value stored to a field or array element is forwarded to later reads of
+ *   it (store-to-load forwarding), except for aput-object, and for fields of
+ *   an array type whose merges ART's verifier may give a type the field's
+ *   users reject (see get_equivalent_put_value).
  * - There is no proper notion of phi-nodes at this time. Instead, conflicting
  *   information in the register-to-values and values'-first-definitions envs
  *   simply merge to top. Similarly, (memory) barriers are realized by setting
@@ -72,6 +76,7 @@
 #include "Show.h"
 #include "Trace.h"
 #include "TypeInference.h"
+#include "TypeUtil.h"
 
 using namespace sparta;
 using namespace cse_impl;
@@ -227,8 +232,7 @@ static Barrier make_barrier(const IRInstruction* insn) {
                                              ? FieldSearch::Static
                                              : FieldSearch::Instance);
   } else if (opcode::is_a_method_invoke(insn->opcode())) {
-    b.method =
-        resolve_method_deprecated(insn->get_method(), opcode_to_search(insn));
+    b.method = resolve_invoke_method(insn);
   }
   return b;
 }
@@ -842,6 +846,18 @@ class Analyzer final : public BaseEdgeAwareIRAnalyzer<CseEnvironment> {
   std::optional<IRValue> get_equivalent_put_value(
       const IRInstruction* insn, CseEnvironment* current_state) const {
     const auto& ref_env = current_state->get_ref_env();
+    if ((opcode::is_an_sput(insn->opcode()) ||
+         opcode::is_an_iput(insn->opcode())) &&
+        type::merge_can_lose_array_bound(insn->get_field()->get_type())) {
+      // A forwarded load takes the stored value's verifier type, which can be
+      // narrower than the field's type. Where ART's verifier merges it with
+      // another value, the merge can then lose the field's type (`C[]` and
+      // `D[]` merge to `Object[]`, not `I[]`), and ART rejects a use that
+      // accepted the field's type. CSE knows neither the stored value's type
+      // nor where the value is merged, so it does not forward stores to such
+      // fields.
+      return std::nullopt;
+    }
     if (opcode::is_an_sput(insn->opcode())) {
       always_assert(insn->srcs_size() == 1);
       IRValue value;
@@ -1088,7 +1104,11 @@ SharedState::SharedState(
   // - virtual methods defined in final classes
   // that do not mutate any fields or array elements that could be directly
   // accessed (read or written) by user code, and they will not invoke user
-  // code.
+  // code. The exception is class initialization: `Class.forName` and
+  // `Enum.valueOf` can run a static initializer, and CSE may reuse a value read
+  // before such a call even if that initializer changes it (see "Static
+  // initializer timing and order" in
+  // website/docs/fb/redex_team_internal/redex_introduction/decided_non_bugs.md).
   //
   // The list of methods is not exhaustive; it was derived by observing the most
   // common barriers encountered in real-life code, and then studying their spec
@@ -1393,7 +1413,7 @@ bool SharedState::is_invoke_safe(const IRInstruction* insn,
     return true;
   }
 
-  auto* method = resolve_method_deprecated(method_ref, opcode_to_search(insn));
+  auto* method = resolve_invoke_method(insn);
   if (method == nullptr) {
     return false;
   }
@@ -1434,8 +1454,7 @@ CseUnorderedLocationSet SharedState::get_relevant_written_locations(
   }
 
   auto* method_ref = insn->get_method();
-  DexMethod* method =
-      resolve_method_deprecated(method_ref, opcode_to_search(insn));
+  DexMethod* method = resolve_method(method_ref, opcode_to_search(insn));
   CseUnorderedLocationSet written_locations;
   if (!process_base_and_overriding_methods(
           m_method_override_graph.get(), method, &m_safe_method_defs,
@@ -1468,8 +1487,8 @@ void SharedState::log_barrier(const Barrier& barrier) {
 const CseUnorderedLocationSet&
 SharedState::get_read_locations_of_conditionally_pure_method(
     const DexMethodRef* method_ref, IROpcode opcode) const {
-  auto* method = resolve_method_deprecated(
-      const_cast<DexMethodRef*>(method_ref), opcode_to_search(opcode));
+  auto* method = resolve_method(const_cast<DexMethodRef*>(method_ref),
+                                opcode_to_search(opcode));
   if (method == nullptr) {
     return no_locations;
   }
@@ -1505,8 +1524,7 @@ bool SharedState::has_pure_method(const IRInstruction* insn) const {
     return true;
   }
 
-  auto* method =
-      resolve_method_deprecated(insn->get_method(), opcode_to_search(insn));
+  auto* method = resolve_method(insn->get_method(), opcode_to_search(insn));
   if (method != nullptr &&
       m_pure_methods.find(method) != m_pure_methods.end()) {
     TRACE(CSE, 4, "[CSE] resolved %spure for %s",

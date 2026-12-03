@@ -13,7 +13,6 @@
 #include "MethodOverrideGraph.h"
 #include "MethodUtil.h"
 #include "PassManager.h"
-#include "ReachableClasses.h"
 #include "Show.h"
 #include "Trace.h"
 #include "WorkQueue.h"
@@ -60,15 +59,10 @@ void RtypeStats::print(PassManager* mgr) const {
 
 namespace {
 
-// Whether keep rules and the method itself allow changing its return type.
-bool is_safe_to_specialize(const DexMethod* meth) {
-  return can_delete(meth) && method::can_change_signature(meth);
-}
-
 bool can_update_rtype_for(const SubtypeMaps& subtype_maps,
                           DexMethod* meth,
                           const DexProto* new_proto) {
-  if (!is_safe_to_specialize(meth)) {
+  if (!method::can_change_signature(meth)) {
     return false;
   }
   if (has_signature_collision(subtype_maps, meth, new_proto)) {
@@ -181,7 +175,7 @@ void RtypeCandidates::collect_inferred_rtype(
     const DexTypeDomain& inferred_rtype,
     DexTypeDomain& curr_rtype) {
   // Method itself is not qualified for proto rtype update
-  if (!is_safe_to_specialize(meth)) {
+  if (!method::can_change_signature(meth)) {
     return;
   }
 
@@ -318,7 +312,8 @@ void RtypeSpecialization::specialize_true_virtuals(
   if (overriddens.size() == 1) {
     // For now, we only focus on methods with one abstract overridden here.
     DexMethod* overridden = const_cast<DexMethod*>(*unordered_any(overriddens));
-    if (!is_safe_to_specialize(overridden) || overridden->is_external()) {
+    if (!method::can_change_signature(overridden) ||
+        overridden->is_external()) {
       // Overridden has code or is external. Give up
       TRACE(RESO, 4, "specialize bail on more complex overridden %s",
             SHOW(overridden));
@@ -378,10 +373,18 @@ void RtypeSpecialization::specialize_rtypes(const Scope& scope,
   Timer t("specialize_rtype");
   const auto& override_graph = method_override_graph::build_graph(scope);
   InsertOnlyConcurrentMap<DexMethod*, const DexType*> virtual_roots;
+  // A method handle, or a call with an unknown target, names a method by a
+  // reference that specialization does not rewrite, so the methods it may run
+  // keep their return type. A resolved invoke-super that ResolveRefs leaves
+  // naming another method needs the same and does not get it yet: dex 037
+  // only (T300238161).
   const auto methods_named_by_method_handles =
       method::gather_methods_named_by_method_handles(scope);
-  auto is_named_by_method_handle = [&](const DexMethod* meth) {
-    return methods_named_by_method_handles.count(meth) != 0;
+  const auto possible_targets_of_unknown_calls =
+      method::gather_possible_targets_of_unknown_calls(scope);
+  auto has_fixed_proto = [&](const DexMethod* meth) {
+    return methods_named_by_method_handles.count(meth) != 0 ||
+           possible_targets_of_unknown_calls.count(meth) != 0;
   };
 
   // Preprocess the candidates to cut down the size of candidates.
@@ -413,7 +416,7 @@ void RtypeSpecialization::specialize_rtypes(const Scope& scope,
   // Update direct targets.
   for (const auto& pair : m_candidates) {
     auto* meth = pair.first;
-    if (meth->is_virtual() || is_named_by_method_handle(meth)) {
+    if (meth->is_virtual() || has_fixed_proto(meth)) {
       continue;
     }
     const auto* better_rtype = pair.second;
@@ -435,8 +438,7 @@ void RtypeSpecialization::specialize_rtypes(const Scope& scope,
     const auto* better_rtype = virtual_roots.at(root);
     const auto& overrides = method_override_graph::get_overriding_methods(
         *override_graph, root, true);
-    if (is_named_by_method_handle(root) ||
-        unordered_any_of(overrides, is_named_by_method_handle)) {
+    if (has_fixed_proto(root) || unordered_any_of(overrides, has_fixed_proto)) {
       continue;
     }
     auto* new_proto =

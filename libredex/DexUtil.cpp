@@ -69,6 +69,10 @@ const DexType* get_init_class_type_demand(const IRInstruction* insn,
 
 } // namespace
 
+const DexType* get_init_class_type_trigger(const IRInstruction* insn) {
+  return get_init_class_type_demand(insn, /* skip_assumenosideeffects */ false);
+}
+
 const DexType* get_init_class_type_demand(const IRInstruction* insn) {
   return get_init_class_type_demand(insn, /* skip_assumenosideeffects */ true);
 }
@@ -464,13 +468,12 @@ struct VisibilityChangeGetter {
     });
     for_each_invoke(insn, [&](IROpcode opcode, DexMethodRef* method_ref,
                               const DexMethodHandle* method_handle) {
-      process_method(
-          method_ref,
-          method_handle == nullptr
-              ? resolve_method_deprecated(method_ref, opcode_to_search(opcode),
+      process_method(method_ref,
+                     method_handle == nullptr
+                         ? resolve_method(method_ref, opcode_to_search(opcode),
                                           effective_caller_resolved_from)
-              : resolve_method_handle(method_handle,
-                                      effective_caller_resolved_from));
+                         : resolve_method_handle(
+                               method_handle, effective_caller_resolved_from));
     });
   }
 
@@ -524,8 +527,7 @@ namespace {
 bool invoked_method_prevents_relocation(const DexMethod* caller,
                                         IROpcode opcode,
                                         DexMethodRef* method_ref) {
-  auto* meth =
-      resolve_method_deprecated(method_ref, opcode_to_search(opcode), caller);
+  auto* meth = resolve_method(method_ref, opcode_to_search(opcode), caller);
   if (meth == nullptr) {
     return opcode != OPCODE_INVOKE_VIRTUAL ||
            !unknown_virtuals::is_method_known_to_be_public(method_ref);

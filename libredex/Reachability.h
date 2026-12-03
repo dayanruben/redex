@@ -21,6 +21,7 @@
 #include "RemoveUninstantiablesImpl.h"
 
 class DexAnnotation;
+class PossibleCallTargets;
 
 namespace reachability {
 
@@ -282,8 +283,10 @@ class MethodReferencesGatherer {
       const IRInstruction* insn, const References* refs) const;
   // Gathers what a call `op` of `method_ref`, made by `method_handle` if it is
   // not null, may run besides `method_ref` itself: its overrides for
-  // invoke-virtual and invoke-interface, and the resolved super method for
-  // invoke-super.
+  // invoke-virtual and invoke-interface, or, when the target is unknown, every
+  // method `PossibleCallTargets` lists and their overrides, and for
+  // invoke-super the resolved super method, or every method it may run when
+  // that is unknown.
   void gather_invoke_targets(IROpcode op,
                              DexMethodRef* method_ref,
                              const DexMethodHandle* method_handle,
@@ -393,12 +396,20 @@ struct References {
   UnorderedSet<const DexMethod*>
       exact_invoke_virtual_targets_if_class_instantiable;
   // Base invoke-virtual targets may include external virtual methods, and they
-  // imply that all overriding methods may be targets as well.
+  // imply that all overriding methods may be targets as well. Each maps to the
+  // receiver types of its calls: only the overrides that a receiver of such a
+  // type may select are targets, and the method's own class allows them all.
   UnorderedMap<const DexMethod*, UnorderedSet<const DexType*>>
       base_invoke_virtual_targets_if_class_instantiable;
-  // Whether there are may have been any unresolved or external invoke virtual
-  // targets.
+  // Whether some virtual or interface call gathered here may run a method
+  // outside the program, which may return. The maps above hold the program
+  // methods such a call may run (type-aware RemoveUnreachable fills them only
+  // for calls that method handles make).
   bool unknown_invoke_virtual_targets{false};
+  // Whether an invoke-super's target is unknown, so that it may run a method
+  // outside the program; the program methods it may run are in
+  // invoke_super_targets.
+  bool unknown_invoke_super_target{false};
   UnorderedSet<const DexClass*> classes_dynamically_referenced;
   std::vector<const DexClass*>
       method_references_gatherer_dependencies_if_class_instantiable;
@@ -538,13 +549,17 @@ struct TransitiveClosureMarkerSharedState {
   ReachableObjects* reachable_objects;
   ReachableAspects* reachable_aspects;
   Stats* stats;
+  // The methods each call with an unknown target may run, over the same scope.
+  const PossibleCallTargets& possible_targets;
 };
 
 using TransitiveClosureMarkerWorkerState = sparta::WorkerState<ReachableObject>;
 
 /*
- * Resolve the method reference more conservatively without the context of the
- * call, such as call instruction, target type and the caller method.
+ * The first method with the reference's name and proto that a depth-first walk
+ * of `cls`, its superclasses and its interfaces finds, skipping undefined
+ * types. It can be a method the call does not run, and it never answers that
+ * the target is unknown: nullptr only means the walk found nothing.
  */
 const DexMethod* resolve_without_context(const DexMethodRef* method,
                                          const DexClass* cls);
