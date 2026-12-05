@@ -20,8 +20,12 @@
 #include "DexUtil.h"
 #include "EnumUpcastAnalysis.h"
 #include "EnumUtilsHolders.h"
+#include "LiveRange.h"
+#include "MethodUtil.h"
 #include "Mutators.h"
+#include "OptimizeEnumsAnalysis.h"
 #include "RedexContext.h"
+#include "RefChecker.h"
 #include "Resolver.h"
 #include "Show.h"
 #include "SourceBlocks.h"
@@ -1350,7 +1354,8 @@ class EnumTransformer final {
     for (const auto& enum_type : UnorderedIterable(config.candidate_enums)) {
       auto* enum_cls = type_class(enum_type);
       auto attributes = optimize_enums::analyze_enum_clinit(
-          enum_cls, config.support_kt_19_enum_entries, &reads);
+          enum_cls, config.support_kt_19_enum_entries,
+          config.box_enums_with_computed_fields, &reads);
       size_t num_enum_constants = attributes.m_constants_map.size();
       if (num_enum_constants == 0) {
         TRACE(ENUM, 2, "\tCannot analyze enum %s : ord %zu sfields %zu",
@@ -1369,6 +1374,14 @@ class EnumTransformer final {
                 "guaranteed",
                 SHOW(enum_cls), num_enum_constants);
         }
+      }
+      auto stored_fields = collect_stored_fields(enum_cls, attributes, config);
+      if (!stored_fields ||
+          !store_instance_fields(enum_cls, *stored_fields, attributes,
+                                 static_cast<uint32_t>(num_enum_constants))) {
+        TRACE(ENUM, 2, "\tCannot store instance fields of enum %s",
+              SHOW(enum_cls));
+        continue;
       }
       m_int_objs = std::max<uint32_t>(
           m_int_objs, static_cast<uint32_t>(num_enum_constants));
@@ -1764,6 +1777,9 @@ class EnumTransformer final {
    *     ...
    *   }
    * }
+   *
+   * A field whose values are kept in an array returns
+   * redex$OE$<field>[obj.intValue()] instead.
    */
   void create_get_instance_field_method(DexMethodRef* method_ref,
                                         DexFieldRef* ifield_ref) {
@@ -1779,6 +1795,18 @@ class EnumTransformer final {
                            m_enum_util->INTEGER_INTVALUE_METHOD, {0_v}),
                       dasm(OPCODE_MOVE_RESULT, {0_v})});
     auto* ifield_type = ifield_ref->get_type();
+    auto stored_it = m_stored_field_arrays.find(ifield_ref);
+    if (stored_it != m_stored_field_arrays.end()) {
+      // return redex$OE$field[obj.intValue()];
+      const IROpcode aget = opcode::aget_opcode_for_type(ifield_type);
+      entry->push_back({dasm(OPCODE_SGET_OBJECT, stored_it->second),
+                        dasm(IOPCODE_MOVE_RESULT_PSEUDO_OBJECT, {1_v}),
+                        dasm(aget, {1_v, 0_v}),
+                        dasm(opcode::move_result_pseudo_for(aget), {2_v}),
+                        dasm(opcode::return_opcode(ifield_type), {2_v})});
+      cfg.recompute_registers_size();
+      return;
+    }
     std::vector<std::pair<int32_t, cfg::Block*>> cases;
     for (auto& pair :
          m_enum_attributes_map[cls->get_type()].m_field_map[ifield_ref]) {
@@ -1819,6 +1847,329 @@ class EnumTransformer final {
   }
 
   /**
+   * An instance field without a constant value per enum constant, and the type
+   * of the array that keeps its values (see get_stored_array_type).
+   */
+  struct StoredField {
+    DexField* field;
+    DexType* array_type;
+  };
+
+  /**
+   * The stored fields of an enum and, for each constructor, the argument each
+   * of them is set from (none when the constructor stores null or never sets
+   * it).
+   */
+  struct StoredFields {
+    std::vector<StoredField> fields;
+    UnorderedMap<const DexMethod*, std::vector<std::optional<src_index_t>>>
+        ctor_args;
+  };
+
+  // Whether `def` puts zero, or null, in its register.
+  static bool is_zero_literal(const IRInstruction* def) {
+    return opcode::is_a_literal_const(def->opcode()) && def->get_literal() == 0;
+  }
+
+  /**
+   * Find, for each stored field, the argument of the simple constructor `ctor`
+   * it is set from: `ctor` calls `Enum.<init>` and then only puts parameters
+   * and constants into its fields. Return none when a field is set more than
+   * once or from anything but a parameter or null.
+   */
+  [[nodiscard]] static std::optional<std::vector<std::optional<src_index_t>>>
+  collect_simple_ctor_args(const DexMethod* ctor,
+                           const std::vector<StoredField>& fields) {
+    const auto& cfg = ctor->get_code()->cfg();
+    const auto param_to_arg = get_load_param_map(cfg);
+    live_range::MoveAwareChains chains(cfg);
+    const auto use_def_chains = chains.get_use_def_chains();
+    UnorderedMap<const DexFieldRef*, std::optional<src_index_t>> field_to_arg;
+    for (const auto& mie : cfg::ConstInstructionIterable(cfg)) {
+      auto* insn = mie.insn;
+      if (!opcode::is_an_iput(insn->opcode())) {
+        continue;
+      }
+      auto* field = resolve_field(insn->get_field(), FieldSearch::Instance);
+      if (std::none_of(fields.begin(), fields.end(), [&](const auto& stored) {
+            return stored.field == field;
+          })) {
+        continue;
+      }
+      const auto* def = live_range::get_single_def(use_def_chains, insn, 0);
+      std::optional<src_index_t> arg;
+      auto param_it = param_to_arg.find(def);
+      if (param_it != param_to_arg.end()) {
+        // The instance itself (argument 0) disappears; it cannot be stored.
+        if (param_it->second == 0) {
+          return std::nullopt;
+        }
+        arg = param_it->second;
+      } else if (def == nullptr || !is_zero_literal(def)) {
+        // The constructor is simple, so the value is a literal. Null leaves
+        // every slot null; a string constant in a field of another type, as
+        // in Kotlin's `val label: CharSequence = "x"`, keeps the enum.
+        return std::nullopt;
+      }
+      if (!field_to_arg.emplace(field, arg).second) {
+        return std::nullopt;
+      }
+    }
+    std::vector<std::optional<src_index_t>> args;
+    for (const auto& stored : fields) {
+      auto it = field_to_arg.find(stored.field);
+      args.push_back(it == field_to_arg.end() ? std::nullopt : it->second);
+    }
+    return args;
+  }
+
+  /**
+   * Find, for each of the enum's stored fields and each constructor, the
+   * constructor argument it is set from. A simple constructor sets it (see
+   * collect_simple_ctor_args); a constructor that delegates, like the one
+   * Kotlin generates for default arguments, passes it on to the constructor
+   * it calls, from one of its own arguments or as null. Return none when a
+   * stored value is computed rather than passed on.
+   */
+  [[nodiscard]] static std::optional<StoredFields> collect_stored_fields(
+      const DexClass* enum_cls,
+      const EnumAttributes& attributes,
+      const Config& config) {
+    StoredFields stored;
+    for (auto* field : enum_cls->get_ifields()) {
+      if (!attributes.m_stored_fields.contains(field)) {
+        continue;
+      }
+      auto* array_type =
+          get_stored_array_type(enum_cls, field->get_type(), config);
+      if (array_type == nullptr) {
+        return std::nullopt;
+      }
+      stored.fields.push_back({field, array_type});
+    }
+    if (stored.fields.empty()) {
+      return stored;
+    }
+    const auto ctors = analyze_enum_ctors(enum_cls);
+    if (ctors.result != CtorAnalysisResult::Success) {
+      return std::nullopt;
+    }
+    for (const auto& delegation : ctors.ordered) {
+      std::vector<std::optional<src_index_t>> args;
+      if (delegation.delegate == method::java_lang_Enum_ctor()) {
+        auto simple_args =
+            collect_simple_ctor_args(delegation.ctor, stored.fields);
+        if (!simple_args) {
+          return std::nullopt;
+        }
+        args = std::move(*simple_args);
+      } else {
+        // The delegate comes first, so its arguments are known.
+        for (const auto& delegate_arg :
+             stored.ctor_args.at(delegation.delegate)) {
+          if (!delegate_arg) {
+            args.emplace_back(std::nullopt);
+            continue;
+          }
+          const auto& param = delegation.src_params.at(*delegate_arg);
+          const auto* def = delegation.src_defs.at(*delegate_arg);
+          // The instance itself (argument 0) disappears; it cannot be stored.
+          if (param && *param != 0) {
+            args.emplace_back(*param);
+          } else if (!param && def != nullptr && is_zero_literal(def)) {
+            args.emplace_back(std::nullopt);
+          } else {
+            return std::nullopt;
+          }
+        }
+      }
+      stored.ctor_args.emplace(delegation.ctor, std::move(args));
+    }
+    return stored;
+  }
+
+  /**
+   * The type of the array that keeps the values of a stored field of type
+   * `field_type`, or null when `<clinit>` of `enum_cls` cannot allocate it.
+   *
+   * The verifier proves that a value stored into a field of a class type
+   * belongs to that class, and ART's also proves it for an array type, whose
+   * components it checks strictly, interfaces included (see jvm_rules.md,
+   * "Where ART is stricter"), so an array of exactly that type accepts the
+   * value and `aput-object` cannot throw ArrayStoreException. The verifier
+   * treats an interface type itself like `Object`, though, so a field of
+   * interface type may hold a value that does not implement the interface;
+   * such values go into an `Object[]`, and reading the field back from it
+   * needs no cast, by the same rule.
+   *
+   * Declaring and writing a field checks access to the field, not to its
+   * type, so the field's class may be one that `<clinit>` cannot allocate an
+   * array of: one that Redex has no definition for (nor can it tell whether
+   * it is an interface), one that `enum_cls` may not name (see
+   * RefChecker::check_type_from_package), such as a class of a newer SDK than
+   * the minimum one, and an array type that already has the 255 dimensions
+   * DEX allows.
+   */
+  static DexType* get_stored_array_type(const DexClass* enum_cls,
+                                        const DexType* field_type,
+                                        const Config& config) {
+    // The DEX format allows array types of at most 255 dimensions.
+    constexpr uint32_t MAX_ARRAY_DIMENSIONS = 255;
+    const auto* component = field_type;
+    if (!type::is_primitive(field_type) && !type::is_array(field_type)) {
+      const auto* cls = type_class(field_type);
+      if (cls == nullptr) {
+        return nullptr;
+      }
+      if (is_interface(cls)) {
+        component = type::java_lang_Object();
+      }
+    }
+    auto* array_type = type::make_array_type(component);
+    if (type::get_array_level(array_type) > MAX_ARRAY_DIMENSIONS) {
+      return nullptr;
+    }
+    const auto* enum_type = enum_cls->get_type();
+    const RefChecker ref_checker(config.xstores,
+                                 config.xstores == nullptr
+                                     ? 0
+                                     : config.xstores->get_store_idx(enum_type),
+                                 config.min_sdk_api);
+    return ref_checker.check_type_from_package(
+               array_type, type::get_package_name(enum_type))
+               ? array_type
+               : nullptr;
+  }
+
+  /**
+   * Keep the values of stored fields in static arrays indexed by ordinal.
+   * <clinit> allocates each array before anything else runs and holds it in a
+   * register, then writes each constant's value right before the constructor
+   * call that would have set the field. For a field `owner` of type `User` of
+   * an enum with two constants:
+   *
+   *   redex$OE$owner = new User[2];   // at the start of <clinit>
+   *   ...
+   *   redex$OE$owner[1] = <the constructor argument for owner>;
+   *   new CandidateEnum(name, 1, ...);  // dropped once the constants
+   *                                     // become Integers
+   *
+   * The slot is the ordinal of the constant the call constructs, which
+   * `analyze_enum_clinit` proves for each allocation. It is written before the
+   * constructor call, so before any code can read the constant's field. Once
+   * boxed, a read of a constant no longer sees null, so a read before <clinit>
+   * assigns the constant would see an unwritten slot; analyze_enum_clinit
+   * keeps every enum whose <clinit>, the code it calls, or a static initializer
+   * it triggers may make such a read.
+   * Returns false, before changing anything, when a constructor call's
+   * instance is not one of those allocations (defensive: analyze_enum_clinit
+   * rejects every other allocation of the class).
+   */
+  [[nodiscard]] bool store_instance_fields(DexClass* enum_cls,
+                                           const StoredFields& stored_fields,
+                                           const EnumAttributes& attributes,
+                                           uint32_t num_constants) {
+    if (stored_fields.fields.empty()) {
+      return true;
+    }
+    auto* clinit = enum_cls->get_clinit();
+    auto& cfg = clinit->get_code()->cfg();
+    live_range::MoveAwareChains chains(cfg);
+    const auto use_def_chains = chains.get_use_def_chains();
+    // Each constructor call and the ordinal of the constant it constructs.
+    std::vector<std::pair<cfg::InstructionIterator, uint32_t>> ctor_calls;
+    auto ii = cfg::InstructionIterable(cfg);
+    for (auto it = ii.begin(); it != ii.end(); ++it) {
+      auto* insn = it->insn;
+      if (!opcode::is_invoke_direct(insn->opcode()) ||
+          stored_fields.ctor_args.find(insn->get_method()->as_def()) ==
+              stored_fields.ctor_args.end()) {
+        continue;
+      }
+      const auto* allocation =
+          live_range::get_single_def(use_def_chains, insn, 0);
+      auto allocation_it = attributes.m_constant_allocations.find(allocation);
+      if (allocation_it == attributes.m_constant_allocations.end()) {
+        return false;
+      }
+      ctor_calls.emplace_back(
+          it,
+          static_cast<uint32_t>(
+              attributes.m_constants_map.at(allocation_it->second).ordinal));
+    }
+    struct StoredArray {
+      DexField* field;
+      const DexType* component;
+      // Holds the array for the rest of <clinit>; nothing else writes it.
+      reg_t reg;
+    };
+    std::vector<StoredArray> arrays;
+    for (const auto& stored : stored_fields.fields) {
+      auto* array_type = stored.array_type;
+      const auto* component = type::get_array_component_type(array_type);
+      // The class may already have a field of this name and type, such as a
+      // second field of the same name whose type also needs an `Object[]`.
+      const auto* name = DexField::get_unique_name(
+          enum_cls->get_type(),
+          DexString::make_string("redex$OE$" + stored.field->str()),
+          array_type);
+      // Not ACC_SYNTHETIC: clean_generated_methods_fields erases static final
+      // synthetic fields as the values array.
+      auto* array_field =
+          DexField::make_field(enum_cls->get_type(), name, array_type)
+              ->make_concrete(ACC_PRIVATE | ACC_STATIC | ACC_FINAL);
+      array_field->set_deobfuscated_name(show_deobfuscated(array_field));
+      enum_cls->add_field(array_field);
+      m_stored_field_arrays.emplace(stored.field, array_field);
+      arrays.push_back({array_field, component, cfg.allocate_temp()});
+    }
+
+    auto size_reg = cfg.allocate_temp();
+    auto ordinal_reg = cfg.allocate_temp();
+    std::vector<IRInstruction*> allocations;
+    allocations.push_back(
+        dasm(OPCODE_CONST, {{VREG, size_reg}, {LITERAL, num_constants}}));
+    for (const auto& array : arrays) {
+      allocations.push_back(
+          dasm(OPCODE_NEW_ARRAY, array.field->get_type(), {{VREG, size_reg}}));
+      allocations.push_back(
+          dasm(IOPCODE_MOVE_RESULT_PSEUDO_OBJECT, {{VREG, array.reg}}));
+      allocations.push_back(
+          dasm(OPCODE_SPUT_OBJECT, array.field, {{VREG, array.reg}}));
+    }
+
+    cfg::CFGMutation mutation(cfg);
+    for (const auto& [call, ordinal] : ctor_calls) {
+      const auto& ctor_args =
+          stored_fields.ctor_args.at(call->insn->get_method()->as_def());
+      std::vector<IRInstruction*> stores{
+          dasm(OPCODE_CONST, {{VREG, ordinal_reg}, {LITERAL, ordinal}})};
+      for (size_t i = 0; i < arrays.size(); ++i) {
+        if (!ctor_args[i]) {
+          continue;
+        }
+        stores.push_back(dasm(opcode::aput_opcode_for_type(arrays[i].component),
+                              {{VREG, call->insn->src(*ctor_args[i])},
+                               {VREG, arrays[i].reg},
+                               {VREG, ordinal_reg}}));
+      }
+      mutation.insert_before(call, std::move(stores));
+    }
+    mutation.flush();
+    // Allocate the arrays in a new entry block. The entry block dominates
+    // every other block, exception handlers included, so every store finds the
+    // arrays allocated.
+    auto* allocation_block = cfg.create_block();
+    for (auto* insn : allocations) {
+      allocation_block->push_back(insn);
+    }
+    cfg.add_edge(allocation_block, cfg.entry_block(), cfg::EDGE_GOTO);
+    cfg.set_entry_block(allocation_block);
+    cfg.recompute_registers_size();
+    return true;
+  }
+
+  /**
    * 1. Erase the enum instance fields and synthetic array field which is
    * usually `$VALUES`.
    * 2. Delete <init>, values() and valueOf(String) methods, and delete
@@ -1854,7 +2205,7 @@ class EnumTransformer final {
     std::erase_if(dmethods, [&, this](auto* method) {
       if (method::is_clinit(method)) {
         clean_clinit(attributes, enum_cls, method, synth_fields);
-        return empty(method->get_code());
+        return method::is_trivial_clinit(*method->get_code());
       }
       return this->is_generated_enum_method(method);
     });
@@ -1893,8 +2244,6 @@ class EnumTransformer final {
                            DexMethod* clinit,
                            const UnorderedSet<DexField*>& synth_fields) {
     auto* code = clinit->get_code();
-    auto ctors = enum_cls->get_ctors();
-    auto* ctor = only(ctors);
     side_effects::InvokeToSummaryMap summaries;
     auto& cfg = code->cfg();
     auto ii = InstructionIterable(cfg);
@@ -1918,8 +2267,9 @@ class EnumTransformer final {
           m.remove(it);
         }
       } else if (opcode::is_invoke_direct(insn->opcode()) &&
-                 insn->get_method() == ctor) {
-        // The enum constructor is side-effect free (see is_safe_enum). Its
+                 method::is_init(insn->get_method()) &&
+                 insn->get_method()->get_class() == enum_cls->get_type()) {
+        // The enum constructors are side-effect free (see is_safe_enum). Their
         // instance is the boxed constant now, which may have other uses.
         m.remove(it);
       } else if ((opcode::is_invoke_static(insn->opcode()) &&
@@ -1936,7 +2286,7 @@ class EnumTransformer final {
     cfg.calculate_exit_block();
     ptrs::FixpointIterator fp_iter(cfg);
     fp_iter.run(ptrs::Environment());
-    used_vars::FixpointIterator uv_fpiter(fp_iter, summaries, cfg, ctor);
+    used_vars::FixpointIterator uv_fpiter(fp_iter, summaries, cfg, clinit);
     uv_fpiter.run(used_vars::UsedVarsSet());
     auto dead_instructions = used_vars::get_dead_instructions(cfg, uv_fpiter);
     for (const auto& insn : dead_instructions) {
@@ -1950,15 +2300,6 @@ class EnumTransformer final {
                             !synth_fields.count(insn->get_field()->as_def()),
                         "%s can not be deleted", SHOW(insn));
     }
-  }
-
-  /**
-   * Only use for <clinit> code.
-   */
-  static bool empty(IRCode* code) {
-    auto iterable = InstructionIterable(code->cfg());
-    auto begin = iterable.begin();
-    return opcode::is_return_void(begin->insn->opcode());
   }
 
   /**
@@ -2001,6 +2342,8 @@ class EnumTransformer final {
   uint32_t m_enum_objs{0}; // Eliminated Enum objects.
   bool m_disable_violation_fixes{false};
   EnumAttributeMap m_enum_attributes_map;
+  // Stored instance fields of candidates and the arrays holding their values.
+  UnorderedMap<const DexFieldRef*, DexField*> m_stored_field_arrays;
   std::unique_ptr<EnumUtil> m_enum_util;
   size_t m_kotlin_enum_classes{0};
 };

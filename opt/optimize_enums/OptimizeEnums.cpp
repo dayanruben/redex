@@ -10,10 +10,7 @@
 #include <algorithm>
 #include <fstream>
 #include <ostream>
-#include <set>
 #include <sstream>
-
-#include <sparta/WeakTopologicalOrdering.h>
 
 #include "ConfigFiles.h"
 #include "ControlFlow.h"
@@ -30,6 +27,7 @@
 #include "IRInstruction.h"
 #include "InlineEnumValues.h"
 #include "LiveRange.h"
+#include "LoopInfo.h"
 #include "MatchFlow.h"
 #include "OptimizeEnumsAnalysis.h"
 #include "OptimizeEnumsUnmap.h"
@@ -82,152 +80,6 @@ constexpr const char* METRIC_NUM_CANDIDATE_GENERATED_METHODS =
     "num_candidate_generated_enum_methods";
 constexpr const char* METRIC_NUM_REMOVED_GENERATED_METHODS =
     "num_removed_generated_enum_methods";
-
-/**
- * Simple analysis to determine which of the enums ctor argument
- * is passed for the ordinal.
- *
- * Background: The ordinal for each enum instance is set through the
- *             super class's constructor.
- *
- * Here we determine for each constructor, which of the arguments is used
- * to set the ordinal.
- */
-enum class CtorAnalysisResult {
-  Success,
-  CtorNoCode,
-  NonUniqueDelegate,
-  NoUniqueOrdinalParam,
-  DelegationCycle,
-};
-
-CtorAnalysisResult analyze_enum_ctors(
-    const DexClass* cls,
-    const DexMethod* java_enum_ctor,
-    UnorderedMap<const DexMethod*, uint32_t>& ctor_to_arg_ordinal) {
-
-  struct DelegatingCall {
-    DexMethod* ctor;
-    cfg::ControlFlowGraph& cfg;
-    IRInstruction* invoke;
-    const DexMethod* delegate;
-
-    DelegatingCall(DexMethod* ctor,
-                   cfg::ControlFlowGraph& cfg,
-                   IRInstruction* invoke)
-        : ctor{ctor},
-          cfg{cfg},
-          invoke{invoke},
-          delegate{invoke->get_method()->as_def()} {}
-  };
-
-  std::vector<DelegatingCall> delegating_calls;
-  UnorderedMap<const DexMethod*, size_t> ctor_to_delegating_call;
-  { // Find delegate constructor calls and collect them to be processed.  The
-    // call might be to `Enum.<init>(String;I)` or to a difference constructor
-    // of the same class. A direct search looks only in the class the call
-    // names, so a call it resolves names that very definition, and the
-    // delegate of every call found is one of these two.
-    mf::flow_t f;
-    auto inv = f.insn(m::invoke_direct_(m::has_method(m::resolve_method(
-        MethodSearch::Direct,
-        m::equals(java_enum_ctor) ||
-            m::is_constructor<DexMethod>() &&
-                m::member_of<DexMethod>(m::equals(cls->get_type()))))));
-
-    for (const auto& ctor : cls->get_ctors()) {
-      auto* code = ctor->get_code();
-      if (code == nullptr) {
-        return CtorAnalysisResult::CtorNoCode;
-      }
-
-      auto res = f.find(code->cfg(), inv);
-      if (auto* inv_insn = res.matching(inv).unique()) {
-        ctor_to_delegating_call.emplace(ctor, delegating_calls.size());
-        delegating_calls.emplace_back(ctor, code->cfg(), inv_insn);
-      } else {
-        return CtorAnalysisResult::NonUniqueDelegate;
-      }
-    }
-  }
-
-  // Ordinal represents the third argument.
-  // details: https://developer.android.com/reference/java/lang/Enum.html
-  ctor_to_arg_ordinal[java_enum_ctor] = 2;
-
-  // A constructor's ordinal param is found from its delegate's, so analyze the
-  // calls in a weak topological order of the graph whose edges go from each
-  // delegate to the constructors delegating to it. A root (null) leads to
-  // `Enum.<init>` and to every constructor, so that the order reaches each of
-  // them. A strongly connected component is a cycle of constructors that
-  // delegate to each other. javac and kotlinc reject such a recursive
-  // constructor invocation, so only hand-written bytecode has it; the enum is
-  // then left unanalyzed.
-  std::vector<const DexMethod*> roots{java_enum_ctor};
-  UnorderedMap<const DexMethod*, std::vector<const DexMethod*>> delegators;
-  for (const auto& dc : delegating_calls) {
-    always_assert_log(dc.delegate == java_enum_ctor ||
-                          ctor_to_delegating_call.count(dc.delegate) != 0,
-                      "Delegate %s of %s is neither Enum.<init> nor a "
-                      "constructor of its class",
-                      SHOW(dc.delegate), SHOW(dc.ctor));
-    roots.push_back(dc.ctor);
-    delegators[dc.delegate].push_back(dc.ctor);
-  }
-  sparta::WeakTopologicalOrdering<const DexMethod*> wto(
-      nullptr, [&](const DexMethod* const& method) {
-        if (method == nullptr) {
-          return roots;
-        }
-        auto it = delegators.find(method);
-        return it == delegators.end() ? std::vector<const DexMethod*>()
-                                      : it->second;
-      });
-  std::vector<const DelegatingCall*> ordered_calls;
-  for (const auto& component : wto) {
-    if (component.is_scc()) {
-      return CtorAnalysisResult::DelegationCycle;
-    }
-    auto it = ctor_to_delegating_call.find(component.head_node());
-    if (it != ctor_to_delegating_call.end()) {
-      ordered_calls.push_back(&delegating_calls.at(it->second));
-    }
-  }
-
-  for (const auto* ordered_call : ordered_calls) {
-    const auto& dc = *ordered_call;
-    uint32_t delegate_ordinal = ctor_to_arg_ordinal.at(dc.delegate);
-
-    // Track which param in dc.ctor flows into the ordinal arg of the delegate.
-    mf::flow_t f;
-    auto param = f.insn(m::load_param_());
-    auto invoke_delegate =
-        f.insn(m::equals(dc.invoke))
-            .src(delegate_ordinal, param, mf::unique | mf::alias);
-
-    auto res = f.find(dc.cfg, invoke_delegate);
-
-    auto* load_ordinal = res.matching(param).unique();
-    if (load_ordinal == nullptr) {
-      // Couldn't find a unique parameter flowing into the ordinal argument.
-      return CtorAnalysisResult::NoUniqueOrdinalParam;
-    }
-
-    // Figure out which param is being loaded.
-    uint32_t ctor_ordinal = 0;
-    auto ii = InstructionIterable(dc.cfg.get_param_instructions());
-    for (auto it = ii.begin(), end = ii.end();; ++it, ++ctor_ordinal) {
-      always_assert(it != end && "Unable to locate load_ordinal");
-      if (it->insn == load_ordinal) {
-        break;
-      }
-    }
-
-    ctor_to_arg_ordinal[dc.ctor] = ctor_ordinal;
-  }
-
-  return CtorAnalysisResult::Success;
-}
 
 /**
  * Discover the mapping from enums to cases in lookup tables defined on
@@ -345,24 +197,11 @@ void collect_generated_switch_cases(
   }
 }
 
-/**
- * Get `java.lang.Enum`'s ctor.
- * Details: https://developer.android.com/reference/java/lang/Enum.html
- */
-DexMethod* get_java_enum_ctor() {
-  DexType* java_enum_type = type::java_lang_Enum();
-  DexClass* java_enum_cls = type_class(java_enum_type);
-  const std::vector<DexMethod*>& java_enum_ctors = java_enum_cls->get_ctors();
-
-  return only(java_enum_ctors);
-}
-
 class OptimizeEnums {
  public:
   OptimizeEnums(DexStoresVector& stores, ConfigFiles& conf)
       : m_stores(stores), m_pg_map(conf.get_proguard_map()) {
     m_scope = build_class_scope(stores);
-    m_java_enum_ctor = get_java_enum_ctor();
 
     // Collect number of all enum classes.
     std::atomic<size_t> cnt{0};
@@ -461,10 +300,14 @@ class OptimizeEnums {
     };
 
     /**
-     * An enum is safe if it is not external and has only one simple enum
-     * constructor. Static fields, primitive or string instance fields, virtual
-     * methods and, with `box_enums_with_interfaces`, interfaces are safe: the
-     * usage analysis rejects an enum that code uses as one of its interfaces.
+     * An enum is safe if it is not external and its constructors are simple
+     * enum constructors or, with `box_enums_with_delegating_ctors`, delegate to
+     * one, and only one calls `Enum.<init>` unless
+     * `box_enums_with_several_ctors`. Static fields, primitive or string
+     * instance fields, other instance fields with
+     * `box_enums_with_object_fields`, virtual methods and, with
+     * `box_enums_with_interfaces`, interfaces are safe: the usage analysis
+     * rejects an enum that code uses as one of its interfaces.
      */
 
     auto is_safe_enum = [this, &base_enum_check, support_kt_19_enum_entries,
@@ -483,22 +326,39 @@ class OptimizeEnums {
           !cls->get_interfaces()->empty()) {
         utypes.insert(UnsafeType::kHasInterfaces);
       }
-      const auto* enum_entries_type =
-          DexType::get_type(optimize_enums::KT_ENUM_ENTRIES_TYPE);
-      if (support_kt_19_enum_entries && enum_entries_type != nullptr) {
-        if (!only_has_expected_static_synth_fields(cls)) {
-          utypes.insert(UnsafeType::kUnexpectedSynthFields);
-        }
-      } else {
-        if (!only_one_static_synth_field(cls)) {
-          utypes.insert(UnsafeType::kMoreThanOneSynthField);
+      const bool allow_entries =
+          support_kt_19_enum_entries &&
+          DexType::get_type(optimize_enums::KT_ENUM_ENTRIES_TYPE) != nullptr;
+      if (!only_has_expected_static_synth_fields(cls, allow_entries)) {
+        utypes.insert(allow_entries ? UnsafeType::kUnexpectedSynthFields
+                                    : UnsafeType::kMoreThanOneSynthField);
+      }
+
+      // The transformation deletes the enum constants and the synthetic
+      // fields, `$VALUES` and Kotlin's `$ENTRIES`. A keep rule preserves such a
+      // field for code Redex does not see, such as JNI or reflection.
+      const auto enum_field_access = optimize_enums::enum_field_access();
+      const auto synth_access = optimize_enums::synth_access();
+      for (auto* sfield : cls->get_sfields()) {
+        const auto access = sfield->get_access();
+        if ((check_required_access_flags(enum_field_access, access) ||
+             check_required_access_flags(synth_access, access)) &&
+            optimize_enums::is_kept_field(sfield)) {
+          utypes.insert(UnsafeType::kKeptConstantOrSynthField);
+          break;
         }
       }
 
-      const auto& ctors = cls->get_ctors();
-      if (ctors.size() != 1) {
+      const auto ctors = optimize_enums::analyze_enum_ctors(cls);
+      if (!config.box_enums_with_several_ctors &&
+          std::count_if(ctors.ordered.begin(), ctors.ordered.end(),
+                        [](const CtorDelegation& delegation) {
+                          return delegation.delegate ==
+                                 method::java_lang_Enum_ctor();
+                        }) > 1) {
         utypes.insert(UnsafeType::kMultipleCtors);
-      } else if (!is_simple_enum_constructor(ctors.front())) {
+      } else if (!all_ctors_reach_simple_ctor(
+                     ctors, config.box_enums_with_delegating_ctors)) {
         utypes.insert(UnsafeType::kComplexCtor);
       }
 
@@ -520,12 +380,11 @@ class OptimizeEnums {
       }
 
       const auto& ifields = cls->get_ifields();
-      bool all_of =
-          std::all_of(ifields.begin(), ifields.end(), [](DexField* field) {
+      if (!config.box_enums_with_object_fields &&
+          !std::all_of(ifields.begin(), ifields.end(), [](DexField* field) {
             auto* type = field->get_type();
             return type::is_primitive(type) || type == type::java_lang_String();
-          });
-      if (!all_of) {
+          })) {
         utypes.insert(UnsafeType::kComplexField);
       }
 
@@ -637,82 +496,35 @@ class OptimizeEnums {
 
  private:
   /**
-   * There is usually one synthetic static field in enum class, typically named
-   * "$VALUES", but also may be renamed.
-   * Return true if the class has exactly one static synthetic field and it is
-   * the values array, otherwise return false. Boxing deletes that field as the
-   * values array, so another one, like javac's `$assertionsDisabled` once the
-   * values array was removed, must keep the enum.
+   * The synthetic static fields must be the values array and, when
+   * `allow_entries`, Kotlin's `$ENTRIES`, each at most once. Boxing deletes
+   * just these, so another one, like javac's `$assertionsDisabled` once the
+   * values array was removed, must keep the enum. Both are recognized by their
+   * types, since shrinkers that ran on a library before Redex may have renamed
+   * them.
    */
-  bool only_one_static_synth_field(const DexClass* cls) {
-    DexField* synth_field = nullptr;
-    auto synth_access = optimize_enums::synth_access();
-    for (auto* field : cls->get_sfields()) {
-      if (check_required_access_flags(synth_access, field->get_access())) {
-        if (synth_field != nullptr) {
-          TRACE(ENUM, 2, "Multiple synthetic fields %s %s", SHOW(synth_field),
-                SHOW(field));
-          return false;
-        }
-        synth_field = field;
-      }
-    }
-    if (synth_field == nullptr) {
-      TRACE(ENUM, 2, "No synthetic field found on %s", SHOW(cls));
-      return false;
-    }
-    if (!optimize_enums::is_enum_values_field(synth_field)) {
-      TRACE(ENUM, 2, "Synthetic field %s is not the values array",
-            SHOW(synth_field));
-      return false;
-    }
-    return true;
-  }
-
-  bool only_has_expected_static_synth_fields(const DexClass* cls) {
+  bool only_has_expected_static_synth_fields(const DexClass* cls,
+                                             bool allow_entries) {
     const auto synth_access = optimize_enums::synth_access();
-    const auto* enum_entries_type =
-        DexType::get_type(optimize_enums::KT_ENUM_ENTRIES_TYPE);
-    always_assert(enum_entries_type != nullptr);
-    std::set<std::string> expected_fields = {ENUM_VALUES_FIELD,
-                                             ENUM_ENTRIES_FIELD};
+    bool has_values = false;
+    bool has_entries = false;
     for (auto* field : cls->get_sfields()) {
       if (!check_required_access_flags(synth_access, field->get_access())) {
         continue;
       }
-      auto fname = field->get_name()->str_copy();
-      if (expected_fields.count(fname) != 0u) {
-        expected_fields.erase(fname);
-        if (fname == ENUM_ENTRIES_FIELD &&
-            field->get_type() != enum_entries_type) {
-          TRACE(ENUM, 2, "Unexpected synthetic field %s", SHOW(field));
-          return false;
-        }
+      if (is_enum_values_field(field) && !has_values) {
+        has_values = true;
+      } else if (allow_entries && is_enum_entries(field) && !has_entries) {
+        has_entries = true;
       } else {
         TRACE(ENUM, 2, "Unexpected synthetic field %s", SHOW(field));
         return false;
       }
     }
-    if (expected_fields.empty()) {
-      return true;
+    if (!has_values) {
+      TRACE(ENUM, 2, "No synthetic values field found on %s", SHOW(cls));
     }
-    if (expected_fields.size() == 1 &&
-        *expected_fields.begin() == ENUM_ENTRIES_FIELD) {
-      return true;
-    }
-
-    if (traceEnabled(ENUM, 2)) {
-      std::ostringstream s;
-      for (const auto& field : cls->get_sfields()) {
-        if (!check_required_access_flags(synth_access, field->get_access())) {
-          continue;
-        }
-        s << field->get_name()->str() << ", ";
-      }
-      TRACE(ENUM, 2, "Unexpected synthetic fields found on %s %s", SHOW(cls),
-            s.str().c_str());
-    }
-    return false;
+    return has_values;
   }
 
   /**
@@ -722,7 +534,7 @@ class OptimizeEnums {
    * SubEnum.<init>:(Ljava/lang/String;I[other parameters...])V
    * load-param * // multiple load parameter instructions
    * invoke-direct {} Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V
-   * (iput|const) * // put/const instructions for primitive instance fields
+   * (iput|const) * // put/const instructions for instance fields
    * return-void
    */
   static bool is_simple_enum_constructor(const DexMethod* method) {
@@ -804,6 +616,83 @@ class OptimizeEnums {
   }
 
   /**
+   * Whether `delegation` only computes the arguments of its call to another
+   * constructor of its class from its parameters, without side effects or
+   * loops, and passes on the instance under construction and its own name and
+   * ordinal unchanged, like the synthetic constructor Kotlin generates for
+   * default arguments:
+   *
+   * SubEnum.<init>:(Ljava/lang/String;IZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+   * load-param * // multiple load parameter instructions
+   * and-int/lit v0, v_mask, 0x1
+   * if-eqz v0, :skip
+   * const v_flag, 0 // the default value
+   * :skip
+   * invoke-direct {v_this, ...} LSubEnum;.<init>:(Ljava/lang/String;IZ)V
+   * return-void
+   */
+  static bool is_plain_delegation(const CtorDelegation& delegation) {
+    const auto* ctor = delegation.ctor;
+    // Defensive: accepts what javac and kotlinc emit, a private constructor
+    // like a simple constructor's, or the synthetic constructor kotlinc
+    // generates for default arguments.
+    if (!is_private(ctor) && !is_synthetic(ctor)) {
+      return false;
+    }
+    // Defensive: javac and kotlinc pass the instance, name and ordinal on
+    // unchanged, though kotlinc may first move them to other registers.
+    for (src_index_t src = 0; src < 3; ++src) {
+      if (src >= delegation.src_params.size() ||
+          delegation.src_params[src] != src) {
+        return false;
+      }
+    }
+    const auto& cfg = ctor->get_code()->cfg();
+    // A delegation that may not finish would make boxing change whether
+    // <clinit> finishes.
+    if (loop_impl::LoopInfo(cfg).num_loops() != 0) {
+      return false;
+    }
+    // Every heap write can throw, so allowing only instructions that cannot
+    // throw also rules out side effects. A `const-string` throws only when the
+    // string cannot be allocated; simple constructors accept it too.
+    auto ii = cfg::ConstInstructionIterable(cfg);
+    return std::all_of(ii.begin(), ii.end(), [&](const MethodItemEntry& mie) {
+      const auto op = mie.insn->opcode();
+      return mie.insn == delegation.call || !opcode::can_throw(op) ||
+             op == OPCODE_CONST_STRING;
+    });
+  }
+
+  /**
+   * Returns true if the analysis of the enum's constructors succeeded and
+   * every one is simple or, when `follow_delegations`, reaches a simple one
+   * through plain delegations (see is_plain_delegation).
+   * Delegating constructors that call each other in a cycle, which only
+   * hand-written bytecode can contain, never reach a simple constructor.
+   */
+  static bool all_ctors_reach_simple_ctor(const EnumCtors& ctors,
+                                          bool follow_delegations) {
+    if (ctors.result != CtorAnalysisResult::Success || ctors.ordered.empty()) {
+      return false;
+    }
+    // Each delegate comes before the constructors delegating to it.
+    UnorderedSet<const DexMethod*> reaching;
+    for (const auto& delegation : ctors.ordered) {
+      const bool reaches = delegation.delegate == method::java_lang_Enum_ctor()
+                               ? is_simple_enum_constructor(delegation.ctor)
+                               : follow_delegations &&
+                                     reaching.contains(delegation.delegate) &&
+                                     is_plain_delegation(delegation);
+      if (!reaches) {
+        return false;
+      }
+      reaching.insert(delegation.ctor);
+    }
+    return true;
+  }
+
+  /**
    * We determine which classes are generated based on:
    * - classes that only have 1 dmethods: <clinit>
    * - no instance fields, nor virtual methods
@@ -876,8 +765,8 @@ class OptimizeEnums {
       return;
     }
 
-    UnorderedMap<const DexMethod*, uint32_t> ctor_to_arg_ordinal;
-    switch (analyze_enum_ctors(cls, m_java_enum_ctor, ctor_to_arg_ordinal)) {
+    const auto ctors = optimize_enums::analyze_enum_ctors(cls);
+    switch (ctors.result) {
     case CtorAnalysisResult::Success:
       break;
     case CtorAnalysisResult::CtorNoCode:
@@ -886,15 +775,17 @@ class OptimizeEnums {
     case CtorAnalysisResult::NonUniqueDelegate:
       ++m_stats.num_ordinal_bail_non_unique_delegate;
       return;
-    case CtorAnalysisResult::NoUniqueOrdinalParam:
-      ++m_stats.num_ordinal_bail_no_unique_param;
-      return;
     case CtorAnalysisResult::DelegationCycle:
       ++m_stats.num_ordinal_bail_ctor_delegation_cycle;
       return;
     }
+    const auto ctor_to_arg_ordinal = optimize_enums::find_ordinal_params(ctors);
+    if (!ctor_to_arg_ordinal) {
+      ++m_stats.num_ordinal_bail_no_unique_param;
+      return;
+    }
 
-    optimize_enums::OptimizeEnumsAnalysis analysis(cls, ctor_to_arg_ordinal);
+    optimize_enums::OptimizeEnumsAnalysis analysis(cls, *ctor_to_arg_ordinal);
     if (analysis.collect_ordinals(enum_field_to_ordinal)) {
       ++m_stats.num_ordinal_collected;
     } else {
@@ -1047,7 +938,6 @@ class OptimizeEnums {
   Stats m_stats;
 
   ConcurrentSet<DexField*> m_lookup_tables_replaced;
-  const DexMethod* m_java_enum_ctor;
   const ProguardMap& m_pg_map;
 };
 
@@ -1079,6 +969,23 @@ void OptimizeEnumsPass::bind_config() {
   bind("box_enums_with_interfaces", false, m_box_enums_with_interfaces,
        "Box enums that implement interfaces; an enum that code uses as one of "
        "its interfaces stays an enum.");
+  bind("box_enums_with_computed_fields", false,
+       m_box_enums_with_computed_fields,
+       "Box enums whose primitive or String instance fields get values that "
+       "the analysis of the class initializer cannot tell, like computed "
+       "ones; their values are kept in arrays.");
+  bind("box_enums_with_object_fields", false, m_box_enums_with_object_fields,
+       "Box enums with instance fields of types other than primitives and "
+       "String; their values are kept in arrays. Works without "
+       "box_enums_with_computed_fields.");
+  bind("box_enums_with_several_ctors", false, m_box_enums_with_several_ctors,
+       "Box enums with more than one constructor that calls Enum.<init>.");
+  bind("box_enums_with_delegating_ctors", false,
+       m_box_enums_with_delegating_ctors,
+       "Box enums with constructors that delegate to another constructor of "
+       "their class without side effects, like the one Kotlin generates for "
+       "default arguments. An enum with several constructors that call "
+       "Enum.<init> also needs box_enums_with_several_ctors.");
 }
 
 void OptimizeEnumsPass::run_pass(DexStoresVector& stores,
@@ -1101,6 +1008,17 @@ void OptimizeEnumsPass::run_pass(DexStoresVector& stores,
     config.skip_sanity_check = m_skip_sanity_check;
     config.support_kt_19_enum_entries = m_support_kt_19_enum_entries;
     config.box_enums_with_interfaces = m_box_enums_with_interfaces;
+    config.box_enums_with_computed_fields = m_box_enums_with_computed_fields;
+    config.box_enums_with_object_fields = m_box_enums_with_object_fields;
+    config.box_enums_with_several_ctors = m_box_enums_with_several_ctors;
+    config.box_enums_with_delegating_ctors = m_box_enums_with_delegating_ctors;
+    const auto min_sdk = mgr.get_redex_options().min_sdk;
+    if (conf.get_android_sdk_api_file(min_sdk)) {
+      config.min_sdk_api = &conf.get_android_sdk_api(min_sdk);
+    } else {
+      mgr.incr_metric("min_sdk_no_file", 1);
+      TRACE(ENUM, 2, "Android SDK API %d file cannot be found.", min_sdk);
+    }
     const XStoreRefs xstores(stores, conf.normal_primary_dex());
     config.xstores = &xstores;
     config.breaking_reference_equality_allowlist.insert(

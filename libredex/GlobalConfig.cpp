@@ -8,6 +8,7 @@
 #include "GlobalConfig.h"
 
 #include "Debug.h"
+#include "DexVersion.h"
 #include <utility>
 
 void InlinerConfig::bind_config() {
@@ -226,9 +227,10 @@ void IRTypeCheckerConfig::bind_config() {
        "undefined or conflicting register. Turn it off to allow those "
        "reads, as the Android verifier does.");
   bind("validate_invoke_super", validate_invoke_super, validate_invoke_super,
-       "Rejects `invoke-super` calls to known non-virtual methods or to "
-       "methods on known interfaces. Accessible, non-abstract external "
-       "interface methods are allowed.");
+       "Rejects `invoke-super` calls to known non-virtual methods, calls "
+       "naming a known interface that is provably neither the class of the "
+       "caller nor one of its superinterfaces, and other calls to methods on "
+       "known interfaces, except accessible, non-abstract external ones.");
   bind("run_after_passes", {}, run_after_passes,
        "With `run_after_each_pass` off, type-check the program after "
        "these named passes to narrow down where invalid code appeared. "
@@ -986,7 +988,7 @@ void GlobalConfig::bind_config() {
   bind("enforce_class_order", false, bool_param,
        "When true, check class order is obeyed to fulfill dex37 verifier "
        "requirements.");
-  bind("support_dex_version", 35, uint32_param,
+  bind("support_dex_version", dex_version::kBaseline, uint32_param,
        "Dex Version to support. Officially support 35 for now. Allow "
        "configuring for experiment. Do not use higher version.");
 

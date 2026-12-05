@@ -78,7 +78,8 @@ bool may_be_invoke_target(const DexMethod* method);
  * find it by its parameter types and call it with arguments. ProGuard leaves
  * such a method's proto alone unless the rule adds `allowoptimization`, which
  * Redex does not implement. Whether its references, overrides and colliding
- * signatures allow the change is up to the caller.
+ * signatures allow the change is up to the caller. Making an instance method
+ * static needs this too: reflection may call it as an instance method.
  */
 bool can_change_signature(const DexMethod* method);
 
@@ -157,7 +158,7 @@ InsertOnlyConcurrentSet<const DexField*> gather_fields_named_by_method_handles(
 /**
  * The fields that the field method handles of a program name. Code outside the
  * app can get or put such a field through a handle, as through reflection, so
- * analyses treat these fields like kept fields. An analysis that changes only
+ * analyses treat these fields like root fields. An analysis that changes only
  * some classes still needs the fields that the whole program names: a handle
  * that any class holds can name a field of any class.
  */

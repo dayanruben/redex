@@ -293,6 +293,236 @@ enum LABELED_SHAPE implements ShapeDefaults {
   CIRCLE;
   static Object label() { return LABELED_SHAPE.DEFAULT_LABEL; }
 }
+// Instance fields without a constant value per constant are kept in arrays
+// indexed by ordinal; their values, including object identity, are unchanged.
+// CHECK: class: redex.STORED_FIELDS
+// CHECK-NEXT: Access flags:
+// PRECHECK-NEXT: Superclass: java.lang.Enum
+// POSTCHECK-NEXT: Superclass: java.lang.Object
+// POSTCHECK-DAG: (PRIVATE, STATIC, FINAL) redex$OE$boxed:java.lang.Integer[]
+// POSTCHECK-DAG: (PRIVATE, STATIC, FINAL) redex$OE$strings:java.lang.String[][]
+enum STORED_FIELDS {
+  FIRST(1000, new String[] {"a", "b"}, 1.5f),
+  SECOND(null, null, (float) Math.sqrt(2.0));
+
+  static final Integer BOXED = FIRST.boxed;
+  final @Nullable Integer boxed;
+  final @Nullable String[] strings;
+  final float computed;
+
+  STORED_FIELDS(@Nullable Integer boxed, @Nullable String[] strings,
+                float computed) {
+    this.boxed = boxed;
+    this.strings = strings;
+    this.computed = computed;
+  }
+}
+// A field of an abstract class type keeps each constant's object itself:
+// `Double.valueOf` returns a new object, and reading the field gives that one.
+// CHECK: class: redex.AMOUNT
+// CHECK-NEXT: Access flags:
+// PRECHECK-NEXT: Superclass: java.lang.Enum
+// POSTCHECK-NEXT: Superclass: java.lang.Object
+// POSTCHECK-DAG: (PRIVATE, STATIC, FINAL) redex$OE$n:java.lang.Number[]
+enum AMOUNT {
+  ONE(Integer.valueOf(1)),
+  HALF(Double.valueOf(0.5));
+
+  static final Number HALF_NUMBER = HALF.n;
+  final Number n;
+
+  AMOUNT(Number n) { this.n = n; }
+}
+// An Object field may hold another enum's constant. Passing it as an Object
+// keeps that enum; the enum holding the field is still boxed.
+// CHECK: class: redex.STORED_OTHER_ENUM
+// CHECK-NEXT: Access flags:
+// PRECHECK-NEXT: Superclass: java.lang.Enum
+// POSTCHECK-NEXT: Superclass: java.lang.Object
+// POSTCHECK-DAG: (PRIVATE, STATIC, FINAL) redex$OE$target:java.lang.Object[]
+enum STORED_OTHER_ENUM {
+  ONE(STORED_TARGET.TARGET);
+
+  final Object target;
+
+  STORED_OTHER_ENUM(Object target) { this.target = target; }
+}
+// A field holding the instance itself cannot be kept once the instance is gone.
+// CHECK: class: redex.STORED_SELF
+// CHECK-NEXT: Access flags:
+// CHECK-NEXT: Superclass: java.lang.Enum
+enum STORED_SELF {
+  ONE;
+
+  final STORED_SELF self;
+
+  STORED_SELF() { this.self = this; }
+}
+// CHECK: class: redex.STORED_TARGET
+// CHECK-NEXT: Access flags:
+// CHECK-NEXT: Superclass: java.lang.Enum
+enum STORED_TARGET { TARGET }
+// A constructor that upcasts its parameter when it stores it keeps the enum of
+// the stored constant; the enum holding the field is still boxed.
+// CHECK: class: redex.STORED_UPCAST_IN_CTOR
+// CHECK-NEXT: Access flags:
+// PRECHECK-NEXT: Superclass: java.lang.Enum
+// POSTCHECK-NEXT: Superclass: java.lang.Object
+enum STORED_UPCAST_IN_CTOR {
+  ONE(STORED_UPCAST_TARGET.TARGET);
+
+  final Object target;
+
+  STORED_UPCAST_IN_CTOR(STORED_UPCAST_TARGET target) { this.target = target; }
+}
+// CHECK: class: redex.STORED_UPCAST_TARGET
+// CHECK-NEXT: Access flags:
+// CHECK-NEXT: Superclass: java.lang.Enum
+enum STORED_UPCAST_TARGET { TARGET }
+// A field declared as another enum keeps that enum's constants; once both
+// enums are boxed, its array is an Integer[] of boxed ordinals.
+// CHECK: class: redex.STORED_BOXED_ENUM
+// CHECK-NEXT: Access flags:
+// PRECHECK-NEXT: Superclass: java.lang.Enum
+// POSTCHECK-NEXT: Superclass: java.lang.Object
+// POSTCHECK-DAG: (PRIVATE, STATIC, FINAL) redex$OE$t{{.*}}:java.lang.Integer[]
+enum STORED_BOXED_ENUM {
+  ONE(STORED_BOXED_TARGET.Y);
+
+  final STORED_BOXED_TARGET t;
+
+  STORED_BOXED_ENUM(STORED_BOXED_TARGET t) { this.t = t; }
+}
+// CHECK: class: redex.STORED_BOXED_TARGET
+// CHECK-NEXT: Access flags:
+// PRECHECK-NEXT: Superclass: java.lang.Enum
+// POSTCHECK-NEXT: Superclass: java.lang.Object
+enum STORED_BOXED_TARGET { X, Y }
+// Primitive and String instance fields without a constant value per constant
+// are kept in arrays indexed by ordinal.
+// CHECK: class: redex.COMPUTED_FIELDS
+// CHECK-NEXT: Access flags:
+// PRECHECK-NEXT: Superclass: java.lang.Enum
+// POSTCHECK-NEXT: Superclass: java.lang.Object
+// POSTCHECK-DAG: (PRIVATE, STATIC, FINAL) redex$OE$computed:float[]
+// POSTCHECK-DAG: (PRIVATE, STATIC, FINAL) redex$OE$label:java.lang.String[]
+enum COMPUTED_FIELDS {
+  FIRST((float) Math.sqrt(2.0), "first"),
+  SECOND(1.5f, FIRST.label);
+
+  final float computed;
+  final String label;
+
+  COMPUTED_FIELDS(float computed, String label) {
+    this.computed = computed;
+    this.label = label;
+  }
+}
+// The constructor argument of REREAD_COMPUTED_FIELD.A reads
+// ComputedFieldReader.value, whose initializer reads A.x back. Initializing the
+// enum first throws, as the reader sees the null A; initializing the reader
+// first ends with snapshot == A.x == 8.
+class ComputedFieldReader {
+  static int value = Integer.parseInt("8");
+  static int snapshot = REREAD_COMPUTED_FIELD.A.x;
+}
+enum REREAD_COMPUTED_FIELD {
+  A(ComputedFieldReader.value);
+
+  final int x;
+
+  REREAD_COMPUTED_FIELD(int x) { this.x = x; }
+
+  static int read() { return A.x; }
+}
+// The same with a field holding an object.
+class ObjectFieldReader {
+  static Object value = new StringBuilder("8");
+  static @Nullable Object snapshot = REREAD_OBJECT_FIELD.A.o;
+}
+enum REREAD_OBJECT_FIELD {
+  A(ObjectFieldReader.value);
+
+  final Object o;
+
+  REREAD_OBJECT_FIELD(Object o) { this.o = o; }
+
+  static Object read() { return A.o; }
+}
+// Overloaded constructors are fine when each one is simple.
+// CHECK: class: redex.OVERLOADED_CTORS
+// CHECK-NEXT: Access flags:
+// PRECHECK-NEXT: Superclass: java.lang.Enum
+// POSTCHECK-NEXT: Superclass: java.lang.Object
+enum OVERLOADED_CTORS {
+  ONE(1),
+  TWO;
+
+  final int value;
+
+  OVERLOADED_CTORS(int value) { this.value = value; }
+
+  OVERLOADED_CTORS() { this.value = 42; }
+}
+// A constructor that only passes constants to another one is fine.
+// CHECK: class: redex.DELEGATING_CTOR
+// CHECK-NEXT: Access flags:
+// PRECHECK-NEXT: Superclass: java.lang.Enum
+// POSTCHECK-NEXT: Superclass: java.lang.Object
+enum DELEGATING_CTOR {
+  ONE(1),
+  TWO;
+
+  final int value;
+
+  DELEGATING_CTOR(int value) { this.value = value; }
+
+  DELEGATING_CTOR() { this(42); }
+}
+// A constructor that calls a method before it delegates may have side effects.
+// CHECK: class: redex.DELEGATING_CTOR_WITH_CALL
+// CHECK-NEXT: Access flags:
+// CHECK-NEXT: Superclass: java.lang.Enum
+enum DELEGATING_CTOR_WITH_CALL {
+  ONE("1");
+
+  final int value;
+
+  DELEGATING_CTOR_WITH_CALL(int value) { this.value = value; }
+
+  DELEGATING_CTOR_WITH_CALL(String value) { this(Integer.parseInt(value)); }
+}
+// A constructor that passes null on to a stored field leaves that constant's
+// slot null.
+// CHECK: class: redex.DELEGATING_CTOR_NULL
+// CHECK-NEXT: Access flags:
+// PRECHECK-NEXT: Superclass: java.lang.Enum
+// POSTCHECK-NEXT: Superclass: java.lang.Object
+enum DELEGATING_CTOR_NULL {
+  ONE(new String[] {"1"}),
+  NONE;
+
+  final @Nullable Object o;
+
+  DELEGATING_CTOR_NULL(@Nullable Object o) { this.o = o; }
+
+  DELEGATING_CTOR_NULL() { this(null); }
+}
+// A constructor that computes the value it passes on to a stored field, here a
+// string, would need its own store, so the enum is kept.
+// CHECK: class: redex.DELEGATING_CTOR_COMPUTED
+// CHECK-NEXT: Access flags:
+// CHECK-NEXT: Superclass: java.lang.Enum
+enum DELEGATING_CTOR_COMPUTED {
+  ONE(new String[] {"1"}),
+  DEFAULT;
+
+  final Object o;
+
+  DELEGATING_CTOR_COMPUTED(Object o) { this.o = o; }
+
+  DELEGATING_CTOR_COMPUTED() { this("default"); }
+}
 // CHECK: class: redex.CAST_CHECK_CAST
 // CHECK-NEXT: Access flags:
 // CHECK-NEXT: Superclass: java.lang.Enum
@@ -776,11 +1006,91 @@ public class EnumTransformTest {
   }
 
   @Test
+  public void computed_fields() {
+    assertThat(COMPUTED_FIELDS.FIRST.computed).isEqualTo((float) Math.sqrt(2.0));
+    assertThat(COMPUTED_FIELDS.SECOND.computed).isEqualTo(1.5f);
+    assertThat(COMPUTED_FIELDS.FIRST.label).isEqualTo("first");
+    assertThat(COMPUTED_FIELDS.SECOND.label).isEqualTo("first");
+  }
+
+  // Reading the enum first runs its initializer, which triggers the reader's.
+  // That one reads A before <clinit> assigns it and throws on the null A, as in
+  // the original program. Were the enum boxed, the reader would see the boxed A
+  // and read 0 from its unwritten array slot. If the reader's initializer ran
+  // first instead, the snapshot would be the value the field holds.
+  @Test
+  public void computed_field_read_back_by_triggered_initializer() {
+    int x;
+    try {
+      x = REREAD_COMPUTED_FIELD.read();
+    } catch (ExceptionInInitializerError e) {
+      assertThat(e.getCause()).isInstanceOf(NullPointerException.class);
+      return;
+    }
+    assertThat(x).isEqualTo(ComputedFieldReader.value);
+    assertThat(ComputedFieldReader.snapshot).isEqualTo(x);
+  }
+
+  // Reading the enum first runs its initializer, which triggers the reader's.
+  // That one reads A before <clinit> assigns it and throws on the null A, as in
+  // the original program. Were the enum boxed, the reader would see the boxed A
+  // and read null from its unwritten array slot. If the reader's initializer
+  // ran first instead, the snapshot would be the object the field holds.
+  @Test
+  public void object_field_read_back_by_triggered_initializer() {
+    Object o;
+    try {
+      o = REREAD_OBJECT_FIELD.read();
+    } catch (ExceptionInInitializerError e) {
+      assertThat(e.getCause()).isInstanceOf(NullPointerException.class);
+      return;
+    }
+    assertThat(o).isSameAs(ObjectFieldReader.value);
+    assertThat(ObjectFieldReader.snapshot).isSameAs(o);
+  }
+
+  @Test
   public void interface_methods() {
     assertThat(POLYGON.TRIANGLE.sides()).isEqualTo(3);
     assertThat(POLYGON.SQUARE.sides()).isEqualTo(4);
     assertThat(SHAPE_ARGUMENT.sidesOf(SHAPE_ARGUMENT.CIRCLE)).isEqualTo(0);
     assertThat(SHAPE_INSTANCE_OF.isShape(SHAPE_INSTANCE_OF.CIRCLE)).isTrue();
     assertThat(LABELED_SHAPE.label()).isEqualTo("shape");
+  }
+
+  @Test
+  public void stored_fields() {
+    assertThat(STORED_FIELDS.FIRST.boxed.intValue()).isEqualTo(1000);
+    assertThat(STORED_FIELDS.FIRST.boxed == STORED_FIELDS.BOXED).isTrue();
+    assertThat(STORED_FIELDS.SECOND.boxed == null).isTrue();
+    assertThat(STORED_FIELDS.FIRST.strings).containsExactly("a", "b");
+    assertThat(STORED_FIELDS.SECOND.strings == null).isTrue();
+    assertThat(STORED_FIELDS.FIRST.computed).isEqualTo(1.5f);
+    assertThat(STORED_FIELDS.SECOND.computed).isEqualTo((float) Math.sqrt(2.0));
+    assertThat(AMOUNT.ONE.n.intValue()).isEqualTo(1);
+    assertThat(AMOUNT.HALF.n.doubleValue()).isEqualTo(0.5);
+    assertThat(AMOUNT.HALF.n == AMOUNT.HALF_NUMBER).isTrue();
+    assertThat(STORED_OTHER_ENUM.ONE.target.toString()).isEqualTo("TARGET");
+    assertThat(STORED_SELF.ONE.self == STORED_SELF.ONE).isTrue();
+    assertThat(STORED_UPCAST_IN_CTOR.ONE.target.toString()).isEqualTo("TARGET");
+    assertThat(STORED_BOXED_ENUM.ONE.t.ordinal()).isEqualTo(1);
+    assertThat(STORED_BOXED_ENUM.ONE.t.name()).isEqualTo("Y");
+  }
+
+  @Test
+  public void overloaded_ctors() {
+    assertThat(OVERLOADED_CTORS.ONE.value).isEqualTo(1);
+    assertThat(OVERLOADED_CTORS.TWO.value).isEqualTo(42);
+  }
+
+  @Test
+  public void delegating_ctors() {
+    assertThat(DELEGATING_CTOR.ONE.value).isEqualTo(1);
+    assertThat(DELEGATING_CTOR.TWO.value).isEqualTo(42);
+    assertThat(DELEGATING_CTOR_WITH_CALL.ONE.value).isEqualTo(1);
+    assertThat((String[]) DELEGATING_CTOR_NULL.ONE.o).containsExactly("1");
+    assertThat(DELEGATING_CTOR_NULL.NONE.o).isNull();
+    assertThat((String[]) DELEGATING_CTOR_COMPUTED.ONE.o).containsExactly("1");
+    assertThat(DELEGATING_CTOR_COMPUTED.DEFAULT.o).isEqualTo("default");
   }
 }

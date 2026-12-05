@@ -14,6 +14,10 @@
 
 class XStoreRefs;
 
+namespace api {
+class AndroidSDK;
+} // namespace api
+
 namespace optimize_enums {
 /**
  * A summary of how the parameters are used in a method.
@@ -57,6 +61,35 @@ struct Config {
    * analysis keeps an enum that code uses as one of its interfaces.
    */
   bool box_enums_with_interfaces{false};
+  /**
+   * Whether an enum whose primitive or String instance field gets a value that
+   * the analysis of `<clinit>` cannot tell, like a computed one, may be boxed.
+   * The values of such a field are kept in an array.
+   */
+  bool box_enums_with_computed_fields{false};
+  /**
+   * Whether an enum with instance fields of types other than primitives and
+   * `String` may be boxed. The values of such a field are kept in an array.
+   */
+  bool box_enums_with_object_fields{false};
+  /**
+   * Whether an enum with more than one constructor that calls `Enum.<init>`
+   * may be boxed.
+   */
+  bool box_enums_with_several_ctors{false};
+  /**
+   * Whether an enum with constructors that delegate to another constructor of
+   * their class without side effects, like the one Kotlin generates for
+   * default arguments, may be boxed. An enum with several constructors that
+   * call `Enum.<init>` also needs `box_enums_with_several_ctors`.
+   */
+  bool box_enums_with_delegating_ctors{false};
+  /**
+   * The API of the minimum SDK, which decides whether a class may reference an
+   * external type it does not reference yet (see RefChecker), or null when its
+   * file is missing, which makes every external type unavailable.
+   */
+  const api::AndroidSDK* min_sdk_api{nullptr};
   /**
    * The stores, which decide whether a class may reference a type of another
    * store (see XStoreRefs), or null to allow references between any of them.

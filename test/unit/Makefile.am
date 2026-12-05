@@ -57,6 +57,7 @@ check_PROGRAMS = \
     cfg_positions_test \
     chrome_trace_writer_test \
     class_checker_test \
+    class_merging_default_method_test \
     class_merging_fields_test \
     class_merging_hot_cold_grouping_test \
     class_merging_method_handle_test \
@@ -177,6 +178,7 @@ check_PROGRAMS = \
     method_splitter_region_hot_loop_membership_test \
     method_splitter_region_combination_test \
     method_splitter_suffix_net_gate_test \
+    method_splitter_unreachable_value_test \
     method_dedup_method_handle_test \
     method_util_test \
     metrics_sink_test \
@@ -383,6 +385,9 @@ $(eval $(call make_env,clinit_batching_pass_test,manifest=$(srcdir)/../integ/Cli
 
 class_checker_test_SOURCES = ClassCheckerTest.cpp ScopeHelper.cpp
 
+class_merging_default_method_test_SOURCES = \
+    ClassMergingDefaultMethodTest.cpp ScopeHelper.cpp
+
 class_merging_fields_test_SOURCES = \
     ClassMergingFieldsTest.cpp ScopeHelper.cpp
 
@@ -498,6 +503,7 @@ extract_native_test_SOURCES = ExtractNativeTest.cpp
 fast_reg_alloc_test_SOURCES = FastRegAllocTest.cpp
 
 fbjni_marker_test_SOURCES = FbjniMarkerTest.cpp
+fbjni_marker_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 EXTRA_fbjni_marker_test_DEPENDENCIES = fbjni_marker_test.env
 $(eval $(call make_env,fbjni_marker_test,test_fbjni_json=$(srcdir)/example_fbjni.json))
 
@@ -659,6 +665,10 @@ method_splitter_region_multi_live_out_array_test_SOURCES = \
 method_splitter_region_multi_exit_test_SOURCES = \
 	MethodSplitterTestFixture.cpp \
 	MethodSplitterRegionMultiExitTest.cpp
+
+method_splitter_unreachable_value_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterUnreachableValueTest.cpp
 
 method_splitter_region_contained_construction_test_SOURCES = \
 	MethodSplitterTestFixture.cpp \

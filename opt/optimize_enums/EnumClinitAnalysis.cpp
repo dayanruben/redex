@@ -8,6 +8,7 @@
 #include "EnumClinitAnalysis.h"
 
 #include <algorithm>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -15,6 +16,7 @@
 #include "Debug.h"
 #include "DeterministicContainers.h"
 #include "DexAccess.h"
+#include "DexUtil.h"
 #include "EnumUpcastAnalysis.h"
 #include "IROpcode.h"
 #include "KotlinNullCheckMethods.h"
@@ -103,6 +105,23 @@ struct EnumOrdinalAnalyzerState {
 
   // The instance fields of the enum whose <clinit> we are analyzing.
   UnorderedSet<DexField*> enum_instance_fields;
+
+  // The effect of a constructor of the enum, analyzed for the arguments and
+  // the heap at a call.
+  struct CtorSummary {
+    std::vector<ConstantValue> args;
+    ConstantHeap heap_before;
+    ConstantValue result;
+    ConstantHeap heap_after;
+  };
+  // The summaries of the constructors analyzed so far, shared by the
+  // analyzers of the constructors that this analysis follows. The analysis of
+  // a method analyzes each of its calls again after its fixpoint, so without
+  // them the k-th constructor down a chain of delegations would be analyzed
+  // 2^k times.
+  std::shared_ptr<UnorderedMap<const DexMethod*, std::vector<CtorSummary>>>
+      ctor_summaries{std::make_shared<
+          UnorderedMap<const DexMethod*, std::vector<CtorSummary>>>()};
 };
 
 class EnumOrdinalAnalyzer;
@@ -185,12 +204,36 @@ class EnumOrdinalAnalyzer
       return true;
     } else if (method::is_init(method) &&
                method->get_class() == state.clinit_class) {
+      // The analysis of a constructor depends only on its arguments and on the
+      // heap at the call.
+      std::vector<ConstantValue> args;
+      args.reserve(insn->srcs_size());
+      for (auto src : insn->srcs()) {
+        args.push_back(env->get(src));
+      }
+      const auto& summaries = (*state.ctor_summaries)[method];
+      for (const auto& summary : summaries) {
+        if (std::equal(
+                args.begin(), args.end(), summary.args.begin(),
+                summary.args.end(),
+                [](const auto& a, const auto& b) { return a.equals(b); }) &&
+            summary.heap_before.equals(env->get_heap())) {
+          env->set(RESULT_REGISTER, summary.result);
+          env->mutate_heap(
+              [&summary](ConstantHeap* heap) { *heap = summary.heap_after; });
+          return true;
+        }
+      }
+      auto heap_before = env->get_heap();
       // TODO(fengliu) : Analyze enums with an instance string field.
       cp::semantically_inline_method(
           method->get_code(),
           insn,
           CombinedAnalyzer(state, nullptr, nullptr, nullptr, nullptr, nullptr),
           env);
+      (*state.ctor_summaries)[method].push_back(
+          {std::move(args), std::move(heap_before), env->get(RESULT_REGISTER),
+           env->get_heap()});
       return true;
     }
     return false;
@@ -368,6 +411,25 @@ bool may_read_unassigned_constant(
           (is_call && reads->call_may_read(insn, unassigned)));
 }
 
+/**
+ * Whether a static initializer that `insn` may trigger, directly or in the code
+ * a call runs, may read one of `cls`'s constants before `<clinit>` has assigned
+ * it on every path, given the state `env` before `insn`.
+ */
+bool initializer_may_read_unassigned_constant(
+    const DexClass* cls,
+    const IRInstruction* insn,
+    const ConstantEnvironment& env,
+    optimize_enums::ConstantReadSummaries* reads) {
+  if (env.is_bottom() || (get_init_class_type_trigger(insn) == nullptr &&
+                          !opcode::is_a_method_invoke(insn->opcode()))) {
+    return false;
+  }
+  const auto unassigned = unassigned_constants(cls, env);
+  return !unassigned.empty() &&
+         reads->initializer_may_read(insn, cls->get_type(), unassigned);
+}
+
 } // namespace
 
 namespace optimize_enums {
@@ -474,6 +536,9 @@ ConstantReadSummaries::Body ConstantReadSummaries::scan(
   for (const auto& mie : cfg::ConstInstructionIterable(code->cfg())) {
     auto* insn = mie.insn;
     add_constants_read(insn, &*body.own);
+    if (const auto* type = get_init_class_type_trigger(insn)) {
+      body.triggered.insert(type);
+    }
     const bool is_call = opcode::is_a_method_invoke(insn->opcode()) ||
                          insn->opcode() == OPCODE_INVOKE_CUSTOM ||
                          insn->opcode() == OPCODE_INVOKE_POLYMORPHIC;
@@ -506,8 +571,10 @@ void ConstantReadSummaries::compute(const DexMethod* root) {
     bodies.emplace(method, std::move(body));
   }
   UnorderedMap<const DexMethod*, Summary> computed;
+  UnorderedMap<const DexMethod*, UnorderedSet<const DexType*>> triggered;
   for (auto& [method, body] : UnorderedIterable(bodies)) {
     computed.emplace(method, body.own);
+    triggered.emplace(method, body.triggered);
   }
   for (bool changed = true; changed;) {
     changed = false;
@@ -516,6 +583,7 @@ void ConstantReadSummaries::compute(const DexMethod* root) {
       if (!summary) {
         continue;
       }
+      auto& method_triggered = triggered.at(method);
       for (const auto* callee : body.callees) {
         const auto* stored = m_summaries.get(callee);
         const auto& callee_summary =
@@ -528,8 +596,18 @@ void ConstantReadSummaries::compute(const DexMethod* root) {
         for (const auto* field : UnorderedIterable(*callee_summary)) {
           changed |= summary->insert(field).second;
         }
+        const auto& callee_triggered =
+            stored != nullptr ? *m_triggered.get(callee) : triggered.at(callee);
+        for (const auto* type : UnorderedIterable(callee_triggered)) {
+          changed |= method_triggered.insert(type).second;
+        }
       }
     }
+  }
+  // A summary is stored only after its triggered classes, so whoever finds the
+  // summary finds them too.
+  for (auto& [method, types] : UnorderedIterable(triggered)) {
+    m_triggered.emplace(method, std::move(types));
   }
   for (auto& [method, summary] : UnorderedIterable(computed)) {
     m_summaries.emplace(method, std::move(summary));
@@ -545,6 +623,74 @@ const ConstantReadSummaries::Summary& ConstantReadSummaries::of(
   const auto* summary = m_summaries.get(method);
   always_assert(summary != nullptr);
   return *summary;
+}
+
+bool ConstantReadSummaries::initializer_may_read(
+    const IRInstruction* insn,
+    const DexType* initializing,
+    const UnorderedSet<const DexField*>& constants) {
+  std::vector<const DexType*> work;
+  auto add_triggered = [&](const DexMethod* method) {
+    const auto& summary = of(method);
+    if (!summary) {
+      return false;
+    }
+    for (const auto* type : UnorderedIterable(*m_triggered.get(method))) {
+      work.push_back(type);
+    }
+    return true;
+  };
+  if (const auto* type = get_init_class_type_trigger(insn)) {
+    work.push_back(type);
+  }
+  if (opcode::is_a_method_invoke(insn->opcode())) {
+    std::vector<const DexMethod*> callees;
+    if (!add_callees(insn, &callees)) {
+      return true;
+    }
+    for (const auto* callee : callees) {
+      if (!add_triggered(callee)) {
+        return true;
+      }
+    }
+  }
+  UnorderedSet<const DexType*> visited{initializing};
+  while (!work.empty()) {
+    const auto* type = work.back();
+    work.pop_back();
+    if (!visited.insert(type).second) {
+      continue;
+    }
+    const auto* cls = type_class(type);
+    // The static initializers of classes outside the app run no app code
+    // (website/docs/fb/faq/specbreaker.md, Limits).
+    if (cls == nullptr || cls->is_external()) {
+      continue;
+    }
+    // Initializing a class first initializes its superclass and the interfaces
+    // that declare default methods; all of its interfaces are followed.
+    if (const auto* super = cls->get_super_class()) {
+      work.push_back(super);
+    }
+    for (const auto* intf : *cls->get_interfaces()) {
+      work.push_back(intf);
+    }
+    const auto* clinit = cls->get_clinit();
+    if (clinit == nullptr) {
+      continue;
+    }
+    if (clinit->rstate.no_optimizations() || clinit->get_code() == nullptr) {
+      return true;
+    }
+    const auto& summary = of(clinit);
+    if (!summary || unordered_any_of(*summary, [&](const DexField* field) {
+          return constants.count(field) != 0u;
+        })) {
+      return true;
+    }
+    add_triggered(clinit);
+  }
+  return false;
 }
 
 bool ConstantReadSummaries::call_may_read(
@@ -566,6 +712,7 @@ bool ConstantReadSummaries::call_may_read(
 
 EnumAttributes analyze_enum_clinit(const DexClass* cls,
                                    const bool support_kt_19_enum_entries,
+                                   const bool box_computed_fields,
                                    ConstantReadSummaries* reads) {
   always_assert(is_enum(cls));
 
@@ -580,10 +727,10 @@ EnumAttributes analyze_enum_clinit(const DexClass* cls,
     TRACE(ENUM, 2, "\t%s makes a method handle call", SHOW(cls));
     return EnumAttributes();
   }
+  EnumOrdinalAnalyzerState state(cls->get_type());
   auto fp_iter = std::make_unique<cp::intraprocedural::FixpointIterator>(
       cfg,
-      CombinedAnalyzer(cls->get_type(), nullptr, nullptr, nullptr, nullptr,
-                       nullptr));
+      CombinedAnalyzer(state, nullptr, nullptr, nullptr, nullptr, nullptr));
   fp_iter->run(ConstantEnvironment());
 
   // XXX we can't use collect_return_state below because it doesn't capture the
@@ -591,6 +738,7 @@ EnumAttributes analyze_enum_clinit(const DexClass* cls,
   // and using the heap to model static field values as well, which would
   // simplify code like this.
   auto return_env = ConstantEnvironment::bottom();
+  bool initializer_reads_early = false;
   for (cfg::Block* b : cfg.blocks()) {
     auto env = fp_iter->get_entry_state_at(b);
     auto last_insn = b->get_last_insn();
@@ -600,6 +748,14 @@ EnumAttributes analyze_enum_clinit(const DexClass* cls,
         TRACE(ENUM, 2, "\t%s may read a constant before assigning it: %s",
               SHOW(cls), SHOW(insn));
         return EnumAttributes();
+      }
+      if (!initializer_reads_early &&
+          initializer_may_read_unassigned_constant(cls, insn, env, reads)) {
+        TRACE(ENUM, 4,
+              "\t%s may trigger a static initializer that reads a constant "
+              "before <clinit> assigns it: %s",
+              SHOW(cls), SHOW(insn));
+        initializer_reads_early = true;
       }
       fp_iter->analyze_instruction(insn, &env, insn == last_insn->insn);
       if (opcode::is_a_return(insn->opcode())) {
@@ -614,6 +770,9 @@ EnumAttributes analyze_enum_clinit(const DexClass* cls,
   auto* ordinal_field = get_ordinal_field();
   auto* enum_name_field = get_enum_name_field();
   EnumAttributes attributes;
+  attributes.m_num_ctor_analyses = unordered_accumulate(
+      *state.ctor_summaries, size_t{0},
+      [](size_t sum, const auto& entry) { return sum + entry.second.size(); });
   for (const auto& pair : return_env.get_field_environment().bindings()) {
     const auto* enum_sfield = pair.first;
     if (enum_sfield->get_class() != cls->get_type() ||
@@ -651,6 +810,21 @@ EnumAttributes analyze_enum_clinit(const DexClass* cls,
     attributes.m_constant_allocations.emplace(*allocation, enum_sfield);
 
     for (auto* enum_ifield : cls->get_ifields()) {
+      if (attributes.m_stored_fields.contains(enum_ifield)) {
+        continue;
+      }
+      auto store_field = [&]() {
+        attributes.m_field_map.erase(enum_ifield);
+        attributes.m_stored_fields.insert(enum_ifield);
+      };
+      // Only primitive and String values can become constants of the getter;
+      // any other field keeps its values in an array (is_safe_enum admits such
+      // fields only with box_enums_with_object_fields).
+      if (!type::is_primitive(enum_ifield->get_type()) &&
+          enum_ifield->get_type() != type::java_lang_String()) {
+        store_field();
+        continue;
+      }
       auto env_value = ptr.get(enum_ifield);
       if (env_value.is_bottom()) {
         if (enum_ifield->get_type() == type::java_lang_String()) {
@@ -698,15 +872,34 @@ EnumAttributes analyze_enum_clinit(const DexClass* cls,
         }
       }
 
-      TRACE(ENUM, 9,
-            "Reject enum %s because we could not find constant value of "
-            "instance field %s",
-            SHOW(cls), SHOW(enum_ifield));
-      return EnumAttributes();
+      if (!box_computed_fields) {
+        TRACE(ENUM, 9,
+              "Reject enum %s because we could not find constant value of "
+              "instance field %s",
+              SHOW(cls), SHOW(enum_ifield));
+        return EnumAttributes();
+      }
+      TRACE(ENUM, 9, "Store instance field %s of enum %s: no constant value",
+            SHOW(enum_ifield), SHOW(cls));
+      store_field();
     }
   }
   if (!validate_result(cls, attributes.m_constants_map,
                        support_kt_19_enum_entries)) {
+    return EnumAttributes();
+  }
+  // A static initializer that <clinit> triggers, reading a constant that
+  // <clinit> has not assigned yet, sees null; once boxed, it sees the boxed
+  // constant. While every field has a constant value, that is what it sees in
+  // the original program when it runs first and its read initializes the enum.
+  // A stored field's slot is still unwritten at that point, a state that no
+  // initialization order produces (website/docs/fb/faq/specbreaker.md, Static
+  // initializers still run in some order).
+  if (initializer_reads_early && !attributes.m_stored_fields.empty()) {
+    TRACE(ENUM, 2,
+          "\t%s stores instance fields and may trigger a static initializer "
+          "that reads a constant before <clinit> assigns it",
+          SHOW(cls));
     return EnumAttributes();
   }
   // Every candidate allocation must create exactly one known constant. An
