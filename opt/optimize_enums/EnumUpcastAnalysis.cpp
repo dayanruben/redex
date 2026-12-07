@@ -680,27 +680,15 @@ class EnumUpcastDetector {
       }
     }
     auto* method = resolve_method(method_ref, MethodSearch::Static);
-    if ((method == nullptr) ||
-        !params_contain_object_type(method, OBJECT_TYPE)) {
-      process_general_invocation(insn, env);
-      return;
-    }
-    auto summary_it = m_config->param_summary_map.find(method);
-    UnorderedSet<uint16_t>* safe_params = nullptr;
-    if (summary_it != m_config->param_summary_map.end()) {
-      auto& summary = summary_it->second;
-      safe_params = &summary.safe_params;
-    }
-
-    auto* const args = method->get_proto()->get_args();
-    auto it = args->begin();
-    for (size_t arg_id = 0; arg_id < insn->srcs_size(); ++arg_id, ++it) {
-      if ((safe_params != nullptr) && (safe_params->count(arg_id) != 0u)) {
-        continue;
+    if ((method != nullptr) &&
+        params_contain_object_type(method, OBJECT_TYPE)) {
+      auto summary_it = m_config->param_summary_map.find(method);
+      if (summary_it != m_config->param_summary_map.end()) {
+        process_general_invocation(insn, env, summary_it->second.safe_params);
+        return;
       }
-      reject_if_inconsistent(insn, env->get(insn->src(arg_id)), *it,
-                             UnsafeType::kUsageCastParameter);
     }
+    process_general_invocation(insn, env);
   }
 
   /**
@@ -791,7 +779,9 @@ class EnumUpcastDetector {
   /**
    * Analyze invoke instruction's arguments, if the type of arguments are not
    * consistent with the method signature, reject these types. The sources in
-   * `unchecked_srcs` are not checked here.
+   * `unchecked_srcs` are not checked here: the instance a candidate's
+   * constructor initializes, or `Object` arguments the callee does not let
+   * escape except by returning them (see `ParamSummary`).
    */
   void process_general_invocation(
       const IRInstruction* insn,
@@ -1329,8 +1319,7 @@ void reject_unsafe_enums(
         auto* elem_type =
             const_cast<DexType*>(type::make_element_type_if_array(type));
         if (candidate_enums->count_unsafe(elem_type) != 0u) {
-          TRACE(ENUM, 5,
-                "Rejecting %s due to !can_rename or usage from annotation",
+          TRACE(ENUM, 5, "Rejecting %s due to a kept or annotation method",
                 SHOW(elem_type));
           reject_fn(elem_type, u);
           rejected_enums.insert(elem_type);
@@ -1338,8 +1327,11 @@ void reject_unsafe_enums(
       }
     };
 
-    if (!can_rename(method)) {
-      reject_proto_types(method, UnsafeType::kUsageUnrenamableMethodRef);
+    // Boxing changes the signature of every method whose prototype names the
+    // enum, which a keep rule forbids even when it lets Redex rename the
+    // method.
+    if (!can_rename(method) || !can_delete(method)) {
+      reject_proto_types(method, UnsafeType::kUsageKeptMethodRef);
       if (!is_static(method) &&
           (candidate_enums->count_unsafe(method->get_class()) != 0u)) {
         rejected_enums.insert(method->get_class());
