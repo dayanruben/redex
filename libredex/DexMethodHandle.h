@@ -39,6 +39,16 @@ class DexType;
  * originals stay distinct. A member renamed in place is renamed in every handle
  * whose reference is that member.
  *
+ * Object identity. The const-method-handle loads of one DexMethodHandle
+ * object, and the const-method-type loads of one DexProto, load one constant.
+ * The dex format does not say whether two loads of one constant yield one
+ * run-time object; the JVM specification requires them to (JVMS 5.4.3). So no
+ * specification lets code depend on two loads yielding two objects, and a pass
+ * may merge such loads into one, as CSE does, which takes no semantic liberty.
+ * A pass must not split one load into several: as the dex format does not
+ * promise one object either, a value could then compare unequal to a copy of
+ * itself. Equal handles held as two DexMethodHandle objects are two constants.
+ *
  * Method types are DexProto values, held by const-method-type (dex 039),
  * call sites, static field values and annotations. invoke-polymorphic
  * (dex 038) names a signature-polymorphic method, such as
@@ -59,7 +69,11 @@ class DexType;
  * const-method-type) only if `Pass::pass_support_dex_version()` is at least
  * that version; otherwise it aborts the run. A pass that raises its version
  * declares, and nothing checks, that it follows this contract and
- * DexCallSite's.
+ * DexCallSite's, and that each decision it makes to delete a member, change
+ * a method's prototype, make a method static or merge a class asks the
+ * `method::MethodHandlePins` of the scope it decides on; class merging also
+ * keeps the prototype types that
+ * `type_reference::gather_types_pinned_by_method_handle` finds.
  *
  * What a handle accesses: `method_handle_opcode` gives the instruction
  * whose rules the access follows. `resolve_method_handle` gives the method
@@ -79,31 +93,30 @@ class DexType;
  * that calls a handle: a pass may rely on a liberty only if that page states
  * it, and a new liberty is added there first.
  *
- * Members that handles name. This is the current policy, decided in the
- * shared helpers listed below. A change that a handle cannot follow is
- * skipped: code that changes a method's prototype, makes it static or
- * deletes it leaves out the methods that
- * `method::gather_methods_named_by_method_handles` returns, and class
- * merging leaves out the classes that `class_merging::MergeabilityChecker`
- * finds handles referring to. A change that a handle can follow, such as
- * renaming a member, retargeting a reference to a deleted method or
- * replacing a type everywhere, is made in every holder of the handle,
- * through MethodHandleRewriter or by renaming the member in place. For a
- * const-method-handle or a bootstrap argument that names `Foo.bar` in
+ * Members that handles name. Code that Redex cannot see may use a member
+ * that a handle names, as through reflection. `method::MethodHandlePins`
+ * states which classes, methods and fields the handles of a scope pin, and
+ * which methods calling a handle may run, which the single, multiple and
+ * complete call graphs root. A change that a handle cannot
+ * follow is skipped: code that changes a method's prototype, makes it static
+ * or deletes it leaves out the pinned methods, and class merging leaves out
+ * the pinned classes. A change that a handle can follow, such as renaming a
+ * member or replacing a type everywhere, is made in every holder of the
+ * handle, through MethodHandleRewriter or by renaming the member in place.
+ * For a const-method-handle or a bootstrap argument that names `Foo.bar` in
  *
  *   class Foo {
  *     void bar(int unused) {}
  *   }
  *
- * MethodDevirtualizer does not make `bar` static,
- * `remove_unused_args::RemoveArgs` does not remove its unused parameter,
- * the inliner's `delete_methods` does not delete it after inlining every
- * invoke of it, and MergeabilityChecker keeps class merging from merging
- * `Foo`, while Obfuscate may rename `bar`, and the handle names the new
- * name. DedupVirtualMethods may delete an override that duplicates the
- * method it overrides; the handle then keeps the class, name and prototype
- * that it named, and resolves to the inherited method
- * (`method_fixup::fixup_references_to_removed_methods`). When class merging
+ * `remove_unused_args::RemoveArgs` keeps the unused parameter, while
+ * Obfuscate may rename `bar`, and the handle names the new name. A handle
+ * cannot be redirected to another method, as an invoke can: on Android 8.1
+ * and 9 the type of an invoke-instance handle begins with the class that
+ * declares the method it resolves to
+ * (`ClassLinker::ResolveMethodHandleForMethod`; Android 10 takes the class
+ * that the handle names, b/115964401), and what an invoke-direct handle runs
+ * depends on the class of the code that holds it. When class merging
  * replaces a merged class, `type_reference` replaces it in method types and
  * in the prototypes of invoke-polymorphic calls too.
  *
@@ -111,16 +124,6 @@ class DexType;
  * analysis that learns from field instructions how a field is used, or what
  * it holds, takes field handles into account as well, as constant
  * propagation, FinalInlineV2 and global type analysis do.
- *
- * The helpers do not distinguish the source patterns that produce a handle:
- * - `method::gather_methods_named_by_method_handles`: the methods that
- *   handles name, resolve to or can run;
- * - `method::gather_method_handle_callees`: the methods that calling a
- *   handle can run, which the call graph strategies root;
- * - `method::gather_fields_named_by_method_handles` and
- *   `method::gather_method_handle_fields`: the fields that handles name or
- *   resolve to, the latter with those that resolve to no definition;
- * - `class_merging::MergeabilityChecker`: the classes that handles pin.
  *
  * With desugaring, d8's default, Java and Kotlin lambdas, method
  * references, string concatenation, records and pattern switches compile to

@@ -390,7 +390,8 @@ struct EnumUtil {
    */
   std::vector<DexClass*> make_enumutils_classes(uint32_t fields_count) {
     // Note that the EnumUtilsFieldAnalyzer recognizes the fXXX fields of these
-    // classes through enum_utils, which names them.
+    // classes through enum_utils, by their names and the holder flag that
+    // `enum_utils::record_holder` sets.
     const uint32_t split_size = m_config.enum_utils_split_size;
     uint32_t num_holders = 1;
     if (split_size != 0 && fields_count > split_size) {
@@ -433,6 +434,7 @@ struct EnumUtil {
     DexClass* cls = cc.create();
     cls->rstate.set_generated();
     cls->rstate.set_clinit_has_no_side_effects();
+    enum_utils::record_holder(cls);
 
     // values() in the first holder reads the other holders' arrays.
     auto* values_field =
@@ -476,7 +478,7 @@ struct EnumUtil {
                             IRCode* code) {
     uint32_t value = first + index;
     // Note that the EnumUtilsFieldAnalyzer recognizes this field through
-    // enum_utils, which names it.
+    // enum_utils, by its name and the holder flag of its class.
     const auto* name = DexString::make_string(enum_utils::field_name(value));
     auto* field = DexField::make_field(cls->get_type(), name, INTEGER_TYPE)
                       ->make_concrete(ACC_PUBLIC | ACC_FINAL | ACC_STATIC);
@@ -558,12 +560,9 @@ struct EnumUtil {
                                    uint32_t total_integer_fields) {
     always_assert(!holders.empty());
     auto* cls = holders.front().cls;
-    const auto* name = DexString::make_string("values");
-    auto* integer_array_type = type::make_array_type(INTEGER_TYPE);
-    DexProto* proto = DexProto::make_proto(
-        integer_array_type, DexTypeList::make_type_list({type::_int()}));
-    DexMethod* method = DexMethod::make_method(cls->get_type(), name, proto)
+    DexMethod* method = enum_utils::values_method(cls->get_type())
                             ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+    auto* integer_array_type = method->get_proto()->get_rtype();
     method->set_code(std::make_unique<IRCode>(method, 0));
     cls->add_method(method);
     method->set_deobfuscated_name(show_deobfuscated(method));
@@ -2199,7 +2198,6 @@ class EnumTransformer final {
       return false;
     });
 
-    always_assert(!synth_fields.empty());
     auto& dmethods = enum_cls->get_dmethods();
     // Delete <init>, values() and valueOf(String) methods, and clean <clinit>.
     std::erase_if(dmethods, [&, this](auto* method) {

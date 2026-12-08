@@ -51,6 +51,13 @@
  *
  * 2. Try to replace enum objects with boxed Integer objects based on static
  * analysis results.
+ *
+ * The pass may run more than once in a pipeline. A later run checks the code
+ * as the passes in between left it, with the same checks, and boxes the enums
+ * that became safe. It sees the constants an earlier run boxed as plain
+ * Integers, so it keeps an enum whose constants are compared by identity with
+ * them. Each run creates its own holder classes (EnumUtilsHolders.h) and
+ * replaces the redex-unsafe-enums.txt of the runs before it.
  */
 
 namespace {
@@ -329,7 +336,8 @@ class OptimizeEnums {
       const bool allow_entries =
           support_kt_19_enum_entries &&
           DexType::get_type(optimize_enums::KT_ENUM_ENTRIES_TYPE) != nullptr;
-      if (!only_has_expected_static_synth_fields(cls, allow_entries)) {
+      if (!only_has_expected_static_synth_fields(
+              cls, allow_entries, config.box_enums_without_values_array)) {
         utypes.insert(allow_entries ? UnsafeType::kUnexpectedSynthFields
                                     : UnsafeType::kMoreThanOneSynthField);
       }
@@ -430,10 +438,10 @@ class OptimizeEnums {
       }
     }
 
-    // Write unsafe enums to file.
+    // Write unsafe enums to file. A later run of the pass may box an enum this
+    // run rejects, so each run replaces the list of the runs before it.
     {
-      std::ofstream ofs(conf.metafile("redex-unsafe-enums.txt"),
-                        std::ofstream::out | std::ofstream::app);
+      std::ofstream ofs(conf.metafile("redex-unsafe-enums.txt"));
       auto unsafe_types =
           unordered_to_ordered_keys(unsafe_enums, compare_dextypes);
       for (const auto* t : unsafe_types) {
@@ -500,14 +508,18 @@ class OptimizeEnums {
  private:
   /**
    * The synthetic static fields must be the values array and, when
-   * `allow_entries`, Kotlin's `$ENTRIES`, each at most once. Boxing deletes
-   * just these, so another one, like javac's `$assertionsDisabled` once the
-   * values array was removed, must keep the enum. Both are recognized by their
-   * types, since shrinkers that ran on a library before Redex may have renamed
-   * them.
+   * `allow_entries`, Kotlin's `$ENTRIES`, which kotlinc builds from the values
+   * array, each at most once. Boxing deletes just these, so another one, like
+   * javac's `$assertionsDisabled` once the values array was removed, must keep
+   * the enum. Both are recognized by their types, since shrinkers that ran on a
+   * library before Redex may have renamed them. When `allow_missing_values`,
+   * an enum without `$ENTRIES` may have no values array: RemoveUnusedFieldsPass
+   * deletes it once nothing reads it, as after an earlier OptimizeEnums run
+   * deleted an unused `values()`.
    */
   bool only_has_expected_static_synth_fields(const DexClass* cls,
-                                             bool allow_entries) {
+                                             bool allow_entries,
+                                             bool allow_missing_values) {
     const auto synth_access = optimize_enums::synth_access();
     bool has_values = false;
     bool has_entries = false;
@@ -524,10 +536,11 @@ class OptimizeEnums {
         return false;
       }
     }
-    if (!has_values) {
+    if (!has_values && (has_entries || !allow_missing_values)) {
       TRACE(ENUM, 2, "No synthetic values field found on %s", SHOW(cls));
+      return false;
     }
-    return has_values;
+    return true;
   }
 
   /**
@@ -950,8 +963,8 @@ namespace optimize_enums {
 
 void OptimizeEnumsPass::bind_config() {
   bind("max_enum_size", 100, m_max_enum_size,
-       "The maximum number of enum field substitutions that are generated and "
-       "stored in primary dex.");
+       "The maximum number of enum field substitutions that each run of the "
+       "pass generates and stores in primary dex.");
   bind("enum_utils_split_size", 0u, m_enum_utils_split_size,
        "When positive, put each block of this many boxed values into its own "
        "holder class, so that the runtime boxes a block only when code first "
@@ -989,6 +1002,11 @@ void OptimizeEnumsPass::bind_config() {
        "their class without side effects, like the one Kotlin generates for "
        "default arguments. An enum with several constructors that call "
        "Enum.<init> also needs box_enums_with_several_ctors.");
+  bind("box_enums_without_values_array", false,
+       m_box_enums_without_values_array,
+       "Box enums whose values array was deleted, as RemoveUnusedFieldsPass "
+       "does once nothing reads it; Kotlin enums with an entries field still "
+       "need it.");
 }
 
 void OptimizeEnumsPass::run_pass(DexStoresVector& stores,
@@ -1015,6 +1033,7 @@ void OptimizeEnumsPass::run_pass(DexStoresVector& stores,
     config.box_enums_with_object_fields = m_box_enums_with_object_fields;
     config.box_enums_with_several_ctors = m_box_enums_with_several_ctors;
     config.box_enums_with_delegating_ctors = m_box_enums_with_delegating_ctors;
+    config.box_enums_without_values_array = m_box_enums_without_values_array;
     const auto min_sdk = mgr.get_redex_options().min_sdk;
     if (conf.get_android_sdk_api_file(min_sdk)) {
       config.min_sdk_api = &conf.get_android_sdk_api(min_sdk);

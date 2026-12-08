@@ -15,6 +15,7 @@
 #include "DeterministicContainers.h"
 #include "DexClass.h"
 #include "IROpcode.h"
+#include "ReachableClasses.h"
 #include "WellKnownTypes.h"
 
 namespace method {
@@ -50,7 +51,9 @@ bool is_trivial_clinit(const IRCode& code);
  * True if the static initializer analysis (clinit_may_have_side_effects) may
  * ignore a call of this method. A true result does not prove the call is
  * harmless: any method named clone, concat or append is accepted by name
- * alone, whatever its class, app methods included.
+ * alone, whatever its class, app methods included. The `values(int)` method
+ * of every OptimizeEnums holder (`enum_utils::is_values_method`) is accepted
+ * too: it only reads the holders' boxed values.
  *
  * For listed library methods, ignoring the app code they run through
  * callbacks (an override of toString, hashCode or equals, a CharsetProvider,
@@ -108,33 +111,6 @@ bool runs_method_handle_target(const DexMethodRef* method);
 bool has_unknown_target(const IRInstruction* insn);
 
 /**
- * The methods whose prototypes the method handles in `scope` fix: for every
- * method handle that code (const-method-handle, or the bootstrap method or a
- * bootstrap argument of a call site), a static field value or an annotation in
- * `scope` holds, the method that it names, the method that it resolves to
- * (`resolve_call`) and every method that calling it can run on some ART
- * version (`resolve_method_handle_callees`; a handle outside code resolves
- * without a caller). Changing the prototype of the member changes the handle's
- * type, and the caller of an invoke-polymorphic fixes the prototype of the
- * call, so a pass cannot rewrite these calls when it changes such a prototype:
- * it must leave these methods, and the virtual scopes that they belong to, as
- * they are.
- */
-InsertOnlyConcurrentSet<const DexMethod*>
-gather_methods_named_by_method_handles(const Scope& scope);
-
-/**
- * The methods that the method handles in `scope` resolve to: for each handle
- * that code, a static field value or an annotation holds, every method that
- * calling it can run as its resolved method on some ART version
- * (`resolve_method_handle_callees`; a handle outside code resolves without a
- * caller). Calling an invoke-virtual or invoke-interface handle can also run
- * an override of that method, which a caller must add itself if it needs it.
- */
-InsertOnlyConcurrentSet<const DexMethod*> gather_method_handle_callees(
-    const Scope& scope);
-
-/**
  * Every method that an invoke in `scope` that resolves to no method may run
  * (see `PossibleCallTargets`). Such a call names none of these methods, so a
  * pass cannot rewrite it when it changes how one of them is called (its name,
@@ -145,51 +121,102 @@ InsertOnlyConcurrentSet<const DexMethod*>
 gather_possible_targets_of_unknown_calls(const Scope& scope);
 
 /**
- * The fields that the method handles in `scope` get or put: for every method
- * handle that code, a static field value or an annotation in `scope` holds, the
- * field that it names and the field that it resolves to
- * (`resolve_field_handle`). Such a handle reads or writes its field without a
- * field instruction, so a pass that learns how a field is used from field
- * instructions alone cannot delete, move or rewrite these fields.
+ * The classes, methods and fields that the method handles of a scope pin.
+ * Code that Redex cannot see may use such a member through the handle, as
+ * through reflection, so a pass must not delete a pinned method or field,
+ * make a pinned method static or change its prototype, or merge a pinned
+ * class. `gather_method_handle_pins` gathers it.
+ *
+ * A handle held by code of `caller` (nullptr outside code) pins these
+ * internal members:
+ * - methods: the method that it names, when that method is defined; the
+ *   method that it resolves to (`resolve_call`); every method that calling it
+ *   can run on some ART version (`resolve_method_handle_callees`); and, for a
+ *   handle that calls a method for which `resolve_method_handle_callees` gives
+ *   none, every method that `PossibleCallTargets` visits for a call of its
+ *   opcode that does not resolve;
+ * - fields: the field that it names, when that field is defined, and the
+ *   field that it resolves to (`resolve_field_handle`);
+ * - classes: the class that it names, and the class of the member that it
+ *   resolves to (`resolve_method_handle`, `resolve_field_handle`).
+ *
+ * The value is an immutable snapshot of the scope that it was gathered from;
+ * `can_delete`, `root` and `can_change_signature` read the keep state of the
+ * member when asked. It stays valid until a change to the holders of handles,
+ * to the identity or access of members or to the class hierarchy can change
+ * what a handle resolves to; after such a change, gather it again. A change
+ * that only removes holders of handles leaves it a superset of what the
+ * remaining handles pin, so a decision may go on using it. A handle
+ * that any class holds can name a member of any class, so a decision gathers
+ * it from the whole program, even when it changes only some classes. Gather
+ * it where a decision needs it and keep it no longer than that operation:
+ * never in ReferencedState, RedexContext or a static. Queries are const reads,
+ * safe from parallel walks.
  */
-InsertOnlyConcurrentSet<const DexField*> gather_fields_named_by_method_handles(
-    const Scope& scope);
+class MethodHandlePins {
+ public:
+  // Whether a handle pins `cls`, `method` or `field`. A consumer whose keep
+  // handling differs from that of the queries below asks this: one that
+  // ignores keep rules, tests another keep predicate or transforms kept
+  // members.
+  bool contains(const DexClass* cls) const { return m_classes.count(cls) != 0; }
+  bool contains(const DexMethod* method) const {
+    return m_methods.count(method) != 0;
+  }
+  bool contains(const DexField* field) const {
+    return m_fields.count(field) != 0;
+  }
 
-/**
- * The fields that the field method handles of a program name. Code outside the
- * app can get or put such a field through a handle, as through reflection, so
- * analyses treat these fields like root fields. An analysis that changes only
- * some classes still needs the fields that the whole program names: a handle
- * that any class holds can name a field of any class.
- */
-struct MethodHandleFields {
-  // Field types, by field name.
-  using NamesAndTypes =
-      UnorderedMap<const DexString*, UnorderedSet<const DexType*>>;
+  // Whether calling a handle may run `method` as its resolved method: a method
+  // that `resolve_method_handle_callees` gives for a handle, or, for a handle
+  // for which it gives none, one that `PossibleCallTargets` visits. Calling an
+  // invoke-instance or invoke-interface handle can also run an override of
+  // such a method, which a caller adds itself if it needs it; as this does
+  // not say which handle a method comes from, adding the overrides of every
+  // such method gives a superset. A pin is not a call: an invoke-direct handle
+  // of `A.m` held by code of `C extends B extends A`, where `B` overrides `m`,
+  // pins `A.m`, but `resolve_method_handle_callees` does not give `A.m`.
+  bool is_callee(const DexMethod* method) const {
+    return m_callees.count(method) != 0;
+  }
 
-  // The defined fields that field handles name, found as
-  // `gather_fields_named_by_method_handles` finds them. Ask `contains` whether
-  // a handle can access a given field.
-  UnorderedSet<const DexField*> defined;
-  // The names and types of the fields that handles name but that resolve to no
-  // definition: a field of a library class that Redex did not load, for
-  // example, or one that an app class inherits from such a class.
-  NamesAndTypes undefined;
+  // `::can_delete` of a member that no handle pins.
+  template <class DexMember>
+  bool can_delete(const DexMember* member) const {
+    return ::can_delete(member) && !contains(member);
+  }
 
-  // Whether a field handle can access the field `definition` (a field that
-  // `is_def`): whether one names it or a field that resolves to it, or, for a
-  // library field, names a field of its name and type that resolves to no
-  // definition and so can be `definition` at run time.
-  bool contains(const DexField* definition) const;
-  // Whether the program holds no field handle.
-  bool empty() const { return defined.empty() && undefined.empty(); }
+  template <class DexMember>
+  bool root(const DexMember* member) const {
+    return !can_delete(member);
+  }
+
+  // `method::can_change_signature` of a method that no handle pins.
+  bool can_change_signature(const DexMethod* method) const {
+    return method::can_change_signature(method) && !contains(method);
+  }
+
+ private:
+  MethodHandlePins() = default;
+  friend MethodHandlePins gather_method_handle_pins(const Scope& scope);
+
+  InsertOnlyConcurrentSet<const DexClass*> m_classes;
+  InsertOnlyConcurrentSet<const DexMethod*> m_methods;
+  InsertOnlyConcurrentSet<const DexMethod*> m_callees;
+  InsertOnlyConcurrentSet<const DexField*> m_fields;
 };
 
 /**
- * The fields that the field method handles that code, static field values and
- * annotations in `scope` hold name.
+ * What the method handles that code, static field values and annotations in
+ * `scope` hold pin (see `MethodHandlePins`).
+ *
+ * Redex assumes that every method handle that the program holds was published
+ * (`RedexContext::has_method_handles`): the dex loader, the IR assembler and
+ * MethodHandleRewriter publish theirs. So when none was ever published, this
+ * returns an empty value at once; with `slow_invariants_debug`, it first
+ * asserts that `scope` holds no handle.
  */
-MethodHandleFields gather_method_handle_fields(const Scope& scope);
+[[nodiscard]] MethodHandlePins gather_method_handle_pins(const Scope& scope);
 
 using ClInitHasNoSideEffectsPredicate = std::function<bool(const DexType*)>;
 

@@ -12,10 +12,12 @@
 #include <boost/regex.hpp>
 #include <limits>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "ClassUtil.h"
+#include "ConcurrentContainers.h"
 #include "ConfigFiles.h"
 #include "Debug.h"
 #include "DexClass.h"
@@ -144,10 +146,40 @@ size_t count_digits(uint64_t index) {
   return digits;
 }
 
+// Returns the letter that `package_letter` from_major_version selects for
+// `version_name`; fails the build (always_assert_log) when there is no
+// version name or it does not start with a decimal digit.
+char get_package_letter_from_version_name(
+    const std::optional<std::string>& version_name) {
+  always_assert_log(version_name,
+                    "RenameClassesPassV2.package_letter from_major_version "
+                    "needs the manifest's android:versionName, but the app "
+                    "has no manifest or no literal versionName");
+  constexpr uint32_t letters = Locator::renamed_package_letter_last -
+                               Locator::renamed_package_letter_first + 1;
+  // The major version modulo the letter count, digit by digit, so that a long
+  // major version cannot overflow.
+  uint32_t major_mod = 0;
+  size_t digits = 0;
+  for (char c : *version_name) {
+    if (c < '0' || c > '9') {
+      break;
+    }
+    major_mod = (major_mod * 10 + (c - '0')) % letters;
+    ++digits;
+  }
+  always_assert_log(digits > 0,
+                    "RenameClassesPassV2.package_letter from_major_version "
+                    "needs a versionName that starts with a decimal major "
+                    "version, got \"%s\"",
+                    version_name->c_str());
+  return static_cast<char>(Locator::renamed_package_letter_first + major_mod);
+}
+
 } // namespace
 
 // Returns the class descriptor that writes `value` with `digits` base-62
-// digits, such as `LX/0a;`.
+// digits in the package `m_package_letter`, such as `LX/0a;`.
 std::string RenameClassesPassV2::encode_class_name(uint32_t value,
                                                    size_t digits) const {
   const uint64_t names_of_width = pow_base(digits);
@@ -155,12 +187,16 @@ std::string RenameClassesPassV2::encode_class_name(uint32_t value,
   std::array<char, Locator::encoded_global_class_index_max> array;
   char* descriptor = array.data();
   always_assert(value != Locator::invalid_global_class_index);
-  Locator::encodeGlobalClassIndex(value, digits, descriptor);
-  always_assert_log(
-      facebook::Locator::decodeGlobalClassIndex(descriptor) == value,
-      "global class index didn't roundtrip; %s generated from "
-      "%u parsed to %u",
-      descriptor, value, facebook::Locator::decodeGlobalClassIndex(descriptor));
+  always_assert_log(m_package_letter.has_value(),
+                    "RenameClassesPassV2.package_letter from_major_version "
+                    "gives a letter only in eval_pass");
+  Locator::encodeGlobalClassIndex(value, digits, *m_package_letter, descriptor);
+  always_assert_log(facebook::Locator::decodeRenamedClassIndex(descriptor) ==
+                        value,
+                    "global class index didn't roundtrip; %s generated from "
+                    "%u parsed to %u",
+                    descriptor, value,
+                    facebook::Locator::decodeRenamedClassIndex(descriptor));
   return prepend_package_prefix(descriptor);
 }
 
@@ -187,9 +223,9 @@ bool RenameClassesPassV2::NameLayout::values_fit_java_int() const {
   return max_digits() <= JAVA_INT_DIGITS;
 }
 
-// Names are "LX/<digits>;" with base-62 digits '0'-'9', 'A'-'Z', 'a'-'z',
-// which sort in that order. The names of the minimum width come first and
-// start with any digit but the `wide_markers` highest ones ('z', 'y', ...),
+// Names are "L<letter>/<digits>;" with base-62 digits '0'-'9', 'A'-'Z',
+// 'a'-'z', which sort in that order. The names of the minimum width come first
+// and start with any digit but the `wide_markers` highest ones ('z', 'y', ...),
 // which start the names one digit wider. For example, with a three-digit
 // minimum and one wide marker, names run from "000" through "yzz", then from
 // "z000" through "zzzz". So a larger index gets a larger name, both as a
@@ -198,7 +234,8 @@ bool RenameClassesPassV2::NameLayout::values_fit_java_int() const {
 // and a wider name starts with a marker, which is never '0', so it decodes to
 // at least 62^w. The first digits of a wider name never form a shorter name,
 // because shorter names never start with a marker. Returns nullopt when
-// `index` does not fit the layout.
+// `index` does not fit the layout, or when its name would have more digits
+// than a renamed name has (Locator::renamed_class_index_digits_max).
 std::optional<std::string> RenameClassesPassV2::make_class_name(
     uint32_t index, const NameLayout& layout) const {
   assert_valid(layout);
@@ -206,8 +243,13 @@ std::optional<std::string> RenameClassesPassV2::make_class_name(
     return std::nullopt;
   }
   const uint64_t narrow = layout.narrow_capacity();
+  const size_t digits =
+      index < narrow ? layout.min_digits : layout.min_digits + 1;
+  if (digits > Locator::renamed_class_index_digits_max) {
+    return std::nullopt;
+  }
   if (index < narrow) {
-    return encode_class_name(index, layout.min_digits);
+    return encode_class_name(index, digits);
   }
   // The first wide index, `narrow`, gets the lowest marker followed by zeros,
   // which is the value 62 * narrow; later wide indices follow it.
@@ -215,7 +257,7 @@ std::optional<std::string> RenameClassesPassV2::make_class_name(
       index + (Locator::global_class_index_digits_base - 1) * narrow;
   always_assert_log(value < Locator::invalid_global_class_index,
                     "class index %u needs a name beyond 32-bit values", index);
-  return encode_class_name(static_cast<uint32_t>(value), layout.min_digits + 1);
+  return encode_class_name(static_cast<uint32_t>(value), digits);
 }
 
 // Returns idx of the vector of packages if the given class name matches, or -1
@@ -229,6 +271,31 @@ ssize_t find_matching_package(
     }
   }
   return -1;
+}
+
+RenameClassesPassV2::PackageLetterChoice
+RenameClassesPassV2::parse_package_letter(std::string_view value) {
+  if (value == "from_major_version") {
+    return FromMajorVersion{};
+  }
+  always_assert_log(
+      value.size() == 1 && Locator::isRenamedPackageLetter(value[0]),
+      "RenameClassesPassV2.package_letter must be a letter from S to Z or "
+      "from_major_version, got \"%s\"",
+      str_copy(value).c_str());
+  return value[0];
+}
+
+// Consumers of the rename maps have to read the letter from the top-level
+// one-letter package of the renamed names, which a prefix would hide.
+void RenameClassesPassV2::check_package_prefix() const {
+  // from_major_version selects letters other than X, too.
+  const auto* letter = std::get_if<char>(&m_package_letter_choice);
+  always_assert_log((letter != nullptr && *letter == 'X') ||
+                        m_package_prefix.empty(),
+                    "RenameClassesPassV2.package_prefix must be empty when "
+                    "package_letter is not X, got \"%s\"",
+                    m_package_prefix.c_str());
 }
 
 bool referenced_by_layouts(const DexClass* clazz) {
@@ -798,6 +865,14 @@ void RenameClassesPassV2::eval_pass(DexStoresVector& stores,
   const auto& json = conf.get_json_config();
   json.get("apk_dir", "", m_apk_dir);
   TRACE(RENAME, 3, "APK Dir: %s", m_apk_dir.c_str());
+  if (std::holds_alternative<FromMajorVersion>(m_package_letter_choice)) {
+    always_assert_log(!m_apk_dir.empty(),
+                      "RenameClassesPassV2.package_letter from_major_version "
+                      "needs the manifest's android:versionName, but the "
+                      "config sets no apk_dir");
+    m_package_letter = get_package_letter_from_version_name(
+        create_resource_reader(m_apk_dir)->get_version_name());
+  }
   auto scope = build_class_scope(stores);
   ClassHierarchy class_hierarchy = build_type_hierarchy(scope);
   eval_classes(scope, class_hierarchy, conf, m_rename_annotations, mgr);
@@ -1097,6 +1172,48 @@ std::vector<std::pair<DexType*, const DexString*>> get_array_type_renames(
   return renames;
 }
 
+// Whether `type`, or its element type if it is an array, is in a package whose
+// top-level name is one letter from 'S' to 'Z' ("LT/Foo;", "LT/sub/Foo;"). The
+// element type itself may not exist: code can reference `[LFoo;` without ever
+// referencing `LFoo;`.
+bool is_in_renamed_package(const DexType* type) {
+  auto name = type->str().substr(type::get_array_level(type));
+  return name.size() > 3 && name[0] == 'L' &&
+         Locator::isRenamedPackageLetter(name[1]) && name[2] == '/';
+}
+
+// Fails the build if the input has a type for which is_in_renamed_package
+// holds: a class of the scope, whether or not the pass would rename it, or a
+// type the scope references. Types are those the code, fields, methods and
+// annotations reference; class names inside generic signature strings are not
+// checked.
+void check_renamed_packages_are_free(const Scope& scope) {
+  InsertOnlyConcurrentSet<const DexType*> conflicts;
+  walk::parallel::classes(scope, [&](DexClass* cls) {
+    std::vector<const DexType*> types;
+    cls->gather_types(types);
+    for (const auto* type : types) {
+      if (is_in_renamed_package(type)) {
+        conflicts.insert(type);
+      }
+    }
+  });
+  if (conflicts.empty()) {
+    return;
+  }
+  auto ordered = unordered_to_ordered(conflicts, compare_dextypes);
+  std::string names;
+  for (const auto* type : ordered) {
+    names += "\n  ";
+    names += type->str();
+  }
+  always_assert_type_log(false, RedexError::REJECTED_CODING_PATTERN,
+                         "RenameClassesPassV2: one-letter packages from S to "
+                         "Z hold only the names this pass gives, but the input "
+                         "has these types:%s",
+                         names.c_str());
+}
+
 } // namespace
 
 void RenameClassesPassV2::rename_classes(
@@ -1228,6 +1345,7 @@ void RenameClassesPassV2::run_pass(DexStoresVector& stores,
   auto renamable_classes = get_renamable_classes(scope, conf, mgr);
   auto unrenamable_classes =
       get_unrenamable_classes(scope, renamable_classes, mgr);
+  check_renamed_packages_are_free(scope);
 
   auto avoid_type_lookup_table_collisions =
       m_avoid_type_lookup_table_collisions;

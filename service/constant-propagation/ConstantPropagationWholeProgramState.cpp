@@ -140,7 +140,10 @@ bool bind_result(const ConstantValue& value, ConstantEnvironment* env) {
 bool is_eligible_ifield(const DexField* field) {
   return !is_static(field) && !field->is_external() && can_delete(field) &&
          !is_volatile(field) &&
-         // A transient field may be null after deserialization.
+         // Java serialization and, by default, Gson skip transient fields, so
+         // one may hold its default in an object they created without a
+         // constructor ("Objects created without a constructor" in
+         // website/docs/fb/faq/specbreaker.md).
          !is_transient(field);
 }
 
@@ -157,9 +160,10 @@ void initialize_ifields(
     }
     // For instance fields that every constructor stores before any read, code
     // ordered after a constructor's store cannot see the initial 0 value, so we
-    // don't include it. A read that races with construction could see it; Redex
-    // assumes it does not ("Fields that every constructor sets" in
-    // website/docs/fb/faq/specbreaker.md).
+    // don't include it. A read that races with construction could see it, and
+    // so could a read of an object created without a constructor; Redex assumes
+    // neither happens ("Fields that every constructor sets" and "Objects
+    // created without a constructor" in website/docs/fb/faq/specbreaker.md).
     auto value = definitely_assigned_ifields.count(field) != 0u
                      ? SignedConstantDomain::bottom()
                      : SignedConstantDomain(0);
@@ -188,12 +192,12 @@ WholeProgramState::WholeProgramState(
     const interprocedural::FixpointIterator& fp_iter,
     const InsertOnlyConcurrentSet<DexMethod*>& non_true_virtuals,
     const UnorderedSet<const DexType*>& field_blocklist,
-    const method::MethodHandleFields& method_handle_fields,
+    const method::MethodHandlePins& method_handle_pins,
     const UnorderedSet<const DexField*>& definitely_assigned_ifields,
     std::shared_ptr<const call_graph::Graph> call_graph)
     : m_call_graph(std::move(call_graph)), m_field_blocklist(field_blocklist) {
   add_known_fields_and_methods(scope, non_true_virtuals, field_blocklist,
-                               method_handle_fields);
+                               method_handle_pins);
   analyze_clinits(scope, fp_iter, &m_field_partition);
   collect(scope, fp_iter, definitely_assigned_ifields);
 }
@@ -203,13 +207,13 @@ std::unique_ptr<WholeProgramState> WholeProgramState::make_field_search_start(
     const interprocedural::FixpointIterator& fp_iter,
     const InsertOnlyConcurrentSet<DexMethod*>& non_true_virtuals,
     const UnorderedSet<const DexType*>& field_blocklist,
-    const method::MethodHandleFields& method_handle_fields,
+    const method::MethodHandlePins& method_handle_pins,
     const UnorderedSet<const DexField*>& definitely_assigned_ifields,
     std::shared_ptr<const call_graph::Graph> call_graph) {
   auto wps = std::make_unique<WholeProgramState>(std::move(call_graph));
   wps->m_field_blocklist = field_blocklist;
   wps->add_known_fields_and_methods(scope, non_true_virtuals, field_blocklist,
-                                    method_handle_fields);
+                                    method_handle_pins);
   analyze_clinits(scope, fp_iter, &wps->m_field_partition);
   // `collect` would join in the values that other methods write to a static
   // field; without analyzing those methods, the field is unknown.
@@ -228,7 +232,7 @@ void WholeProgramState::add_known_fields_and_methods(
     const Scope& scope,
     const InsertOnlyConcurrentSet<DexMethod*>& non_true_virtuals,
     const UnorderedSet<const DexType*>& field_blocklist,
-    const method::MethodHandleFields& method_handle_fields) {
+    const method::MethodHandlePins& method_handle_pins) {
   walk::fields(scope, [&](DexField* field) {
     // We exclude roots, the fields Redex may not delete: they may be
     // written to by non-Dex bytecode. Likewise any field that a method handle
@@ -240,7 +244,7 @@ void WholeProgramState::add_known_fields_and_methods(
     // website/docs/fb/faq/specbreaker.md).
     // All fields not in m_known_fields will be bound to Top.
     if (field_blocklist.count(field->get_class()) != 0u ||
-        method_handle_fields.contains(field)) {
+        method_handle_pins.contains(field)) {
       return;
     }
     const bool is_non_root_static_field = is_static(field) && !root(field);

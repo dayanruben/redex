@@ -511,6 +511,22 @@ class that extends or implements one, are renamed despite these rules. When
 the pass renames a class that resource XML names, it writes the new name
 where the XML spells the name out.
 
+The one-letter package of the new names is `X` by default. `package_letter`
+selects another letter from `S` to `Z`, or one derived from the app's major
+version: consecutive major versions get different letters, hotfixes share
+the letter of their major version, and the letter repeats every 8 major
+versions.
+A letter other than `X`, or the major version's letter, requires an empty
+`package_prefix`. The rename maps do not name the letter: tools have to take
+it from the top-level one-letter package of the renamed names.
+
+The pass reserves every one-letter top-level package from `S` to `Z`,
+subpackages included, for its own names, so that tools can recognize a renamed
+name without knowing which letter the build used. So the pass fails when a
+class of the app, renamable or not, or a type the app references is in such a
+package. Class names that appear only in generic signature strings are not
+checked.
+
 `RenameClassesPassV2` relies on the [app's config file](config.md), excluding
 of the class or hierarchy, or use of reflection.
 
