@@ -124,20 +124,14 @@ std::vector<const DexClass*> get_classes_initialized_with(
   return classes;
 }
 
-/*
- * Whenever code of a class runs, the initialization of the class and of its
- * superclasses has completed or is in progress on the current thread. Its
- * superinterfaces are initialized after its superclass, so a superclass
- * initializer can run its code before them. An interface has started
- * initializing when one of its static methods runs, not when a default method
- * does.
- */
+} // namespace
+
 UnorderedSet<const DexClass*> get_classes_started_initializing(
-    const DexMethod* method) {
+    bool is_static, const DexType* declaring_type) {
   UnorderedSet<const DexClass*> started;
-  const auto* cls = type_class(method->get_class());
+  const auto* cls = type_class(declaring_type);
   if (cls != nullptr && is_interface(cls)) {
-    if (is_static(method)) {
+    if (is_static) {
       started.insert(cls);
     }
     return started;
@@ -148,7 +142,11 @@ UnorderedSet<const DexClass*> get_classes_started_initializing(
   return started;
 }
 
-} // namespace
+UnorderedSet<const DexClass*> get_classes_started_initializing(
+    const DexMethod* method) {
+  return get_classes_started_initializing(is_static(method),
+                                          method->get_class());
+}
 
 std::vector<DexMethod*> get_clinits_run_by(const DexMethod* method,
                                            const IRInstruction* insn) {
@@ -167,6 +165,18 @@ std::vector<DexMethod*> get_clinits_run_by(const DexMethod* method,
     }
   }
   return clinits;
+}
+
+std::vector<const DexClass*> get_classes_started_by(const IRInstruction* insn) {
+  std::vector<const DexClass*> classes;
+  const auto* type =
+      get_init_class_type_demand(insn, /* skip_assumenosideeffects */ false);
+  for (const auto* cls = type == nullptr ? nullptr : type_class(type);
+       cls != nullptr && !cls->is_external();
+       cls = type_class(cls->get_super_class())) {
+    classes.push_back(cls);
+  }
+  return classes;
 }
 
 std::vector<DexMethod*> get_clinits_run_before(const DexClass* cls) {

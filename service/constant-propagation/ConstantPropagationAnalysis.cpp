@@ -19,6 +19,7 @@
 #include "IRCode.h"
 #include "IRInstruction.h"
 #include "MethodUtil.h"
+#include "Purity.h"
 #include "RedexContext.h"
 
 #include <bit>
@@ -36,6 +37,7 @@ std::enable_if_t<std::is_integral<T>::value, int> fpclassify(T x) {
 #include "DexAccess.h"
 #include "DexAnnotation.h"
 #include "DexInstruction.h"
+#include "DexUtil.h"
 #include "EnumUtilsHolders.h"
 #include "Resolver.h"
 #include "Trace.h"
@@ -1116,8 +1118,8 @@ UnorderedSet<const DexField*> get_clinit_only_written_fields(
   for (const auto* cls : scope) {
     for (const auto* field : cls->get_sfields()) {
       // Like a root field, a field that a method handle names, even a get
-      // handle, is not confined to the <clinit>: code outside the app may use
-      // the handle, as through reflection.
+      // handle, is not confined to the <clinit>: code in a class that is not
+      // part of the app may use the handle, as through reflection.
       if (!is_volatile(field) && method_handle_pins.can_delete(field) &&
           written_outside_clinit.count(field) == 0) {
         fields.emplace(field);
@@ -1127,9 +1129,84 @@ UnorderedSet<const DexField*> get_clinit_only_written_fields(
   return fields;
 }
 
+namespace {
+
+// Forgets the tracked fields that code the write analysis cannot see may
+// write: all of them, except those that only the <clinit> writes.
+void forget_fields_unseen_code_may_write(const ClinitFieldAnalyzerState& state,
+                                         ConstantEnvironment* env) {
+  if (state.clinit_only_fields == nullptr) {
+    env->clear_field_environment();
+    return;
+  }
+  env->mutate_field_environment([&](FieldEnvironment* fields) {
+    auto retained = *fields;
+    fields->visit([&](const auto& binding) {
+      if (state.clinit_only_fields->count(binding.first) == 0) {
+        retained.set(binding.first, ConstantValue::top());
+      }
+    });
+    *fields = std::move(retained);
+  });
+}
+
+// Forgets the tracked fields that `invalidated_fields` names for `insn`: those
+// whose values the code it runs may change.
+void forget_fields_written_by_code_run_by(const ClinitFieldAnalyzerState& state,
+                                          const IRInstruction* insn,
+                                          ConstantEnvironment* env) {
+  if (state.class_under_init == nullptr) {
+    return;
+  }
+  const StaticFieldAccessAnalysis::Result* writes = nullptr;
+  if (state.invalidated_fields != nullptr) {
+    auto it = state.invalidated_fields->find(insn);
+    if (it != state.invalidated_fields->end()) {
+      writes = &it->second;
+    }
+  }
+  if (writes == nullptr || writes->is_top()) {
+    // No entry, or a top one: the code may be code the analysis cannot see.
+    forget_fields_unseen_code_may_write(state, env);
+    return;
+  }
+  env->mutate_field_environment([&](FieldEnvironment* fields) {
+    for (const auto* field : writes->elements()) {
+      fields->set(field, ConstantValue::top());
+    }
+  });
+}
+
+// The <clinit> of `state.class_under_init`, which must have one (see
+// `ClinitFieldAnalyzerState::class_under_init`).
+const DexMethod* get_clinit_under_init(const ClinitFieldAnalyzerState& state) {
+  const auto* cls = type_class(state.class_under_init);
+  const auto* clinit = cls == nullptr ? nullptr : cls->get_clinit();
+  always_assert_log(clinit != nullptr, "%s has no class initializer",
+                    SHOW(state.class_under_init));
+  return clinit;
+}
+
+// An sget, sput, new-instance or init-class that may start other class
+// initializers runs them, which may write the tracked fields like a call can.
+void forget_fields_written_by_started_clinits(
+    const ClinitFieldAnalyzerState& state,
+    const IRInstruction* insn,
+    ConstantEnvironment* env) {
+  if (state.class_under_init == nullptr) {
+    return;
+  }
+  if (!get_clinits_run_by(get_clinit_under_init(state), insn).empty()) {
+    forget_fields_written_by_code_run_by(state, insn, env);
+  }
+}
+
+} // namespace
+
 bool ClinitFieldAnalyzer::analyze_sget(const ClinitFieldAnalyzerState& state,
                                        const IRInstruction* insn,
                                        ConstantEnvironment* env) {
+  forget_fields_written_by_started_clinits(state, insn, env);
   auto* field = resolve_field(insn->get_field());
   if (field == nullptr) {
     return false;
@@ -1144,6 +1221,7 @@ bool ClinitFieldAnalyzer::analyze_sget(const ClinitFieldAnalyzerState& state,
 bool ClinitFieldAnalyzer::analyze_sput(const ClinitFieldAnalyzerState& state,
                                        const IRInstruction* insn,
                                        ConstantEnvironment* env) {
+  forget_fields_written_by_started_clinits(state, insn, env);
   auto* field = resolve_field(insn->get_field());
   if (field == nullptr) {
     return false;
@@ -1161,45 +1239,54 @@ bool ClinitFieldAnalyzer::analyze_invoke(const ClinitFieldAnalyzerState& state,
   if (state.class_under_init == nullptr) {
     return false;
   }
-  if (method::runs_method_handle_target(insn->get_method())) {
-    // Like a dynamic invoke, this runs code that cannot be resolved here.
-    env->clear_field_environment();
-    return false;
+  // A call's entry in `invalidated_fields` decides which fields it may change:
+  // it counts the class initializers the call may start, and nothing for the
+  // methods of a call that runs no app code (liberty "Static Initializers",
+  // `CallsRunningNoAppCode`). A call without an entry was created after the
+  // entries were computed, as by IPCP's wrapped-primitives rewrite before its
+  // StringBuilder steps re-analyze the class initializer; like
+  // `StaticFieldAccessAnalysis`, such a call writes nothing only if it starts
+  // no class initializer and runs no app code. An invoke that a transform
+  // rewrites in place keeps its entry, which stays sound because such a
+  // rewrite runs no app code, and starts no class initializer, that the
+  // original call could not.
+  const bool summarized =
+      state.invalidated_fields != nullptr &&
+      state.invalidated_fields->find(insn) != state.invalidated_fields->end();
+  if (!summarized && state.calls_running_no_app_code != nullptr) {
+    auto* callee_ref = insn->get_method();
+    const auto* clinit = get_clinit_under_init(state);
+    if (get_clinits_run_by(clinit, insn).empty() &&
+        state.calls_running_no_app_code->contains(
+            insn->opcode(), callee_ref, resolve_invoke_method(insn, clinit))) {
+      return false;
+    }
   }
-  // As in StaticFieldReadAnalysis, external cross-class calls are assumed not
-  // to modify the tracked fields. An unresolved call through an internal class
-  // is not external: it can run internal code, e.g. the implementations of an
-  // interface method declared in an undefined superinterface.
-  auto* callee_ref = insn->get_method();
-  if (state.class_under_init != callee_ref->get_class() &&
-      is_external_call(callee_ref,
-                       resolve_method(callee_ref, opcode_to_search(insn)))) {
-    return false;
-  }
-  if (state.clinit_only_fields == nullptr) {
-    env->clear_field_environment();
-  } else {
-    env->mutate_field_environment([&](FieldEnvironment* fields) {
-      auto retained = *fields;
-      fields->visit([&](const auto& binding) {
-        if (state.clinit_only_fields->count(binding.first) == 0) {
-          retained.set(binding.first, ConstantValue::top());
-        }
-      });
-      *fields = std::move(retained);
-    });
-  }
+  forget_fields_written_by_code_run_by(state, insn, env);
   return false;
 }
 
 bool ClinitFieldAnalyzer::analyze_dynamic_invoke(
     const ClinitFieldAnalyzerState& state,
-    const IRInstruction* /*insn*/,
+    const IRInstruction* insn,
     ConstantEnvironment* env) {
-  if (state.class_under_init != nullptr) {
-    // The target of a dynamic invoke cannot be resolved here.
-    env->clear_field_environment();
-  }
+  forget_fields_written_by_code_run_by(state, insn, env);
+  return false;
+}
+
+bool ClinitFieldAnalyzer::analyze_new_instance(
+    const ClinitFieldAnalyzerState& state,
+    const IRInstruction* insn,
+    ConstantEnvironment* env) {
+  forget_fields_written_by_started_clinits(state, insn, env);
+  return false;
+}
+
+bool ClinitFieldAnalyzer::analyze_init_class(
+    const ClinitFieldAnalyzerState& state,
+    const IRInstruction* insn,
+    ConstantEnvironment* env) {
+  forget_fields_written_by_started_clinits(state, insn, env);
   return false;
 }
 

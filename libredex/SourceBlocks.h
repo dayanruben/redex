@@ -22,6 +22,7 @@
 #include "DeterministicContainers.h"
 #include "IRCode.h"
 #include "IRList.h"
+#include "RedexContext.h"
 #include "SourceBlocksUtils.h"
 
 class DexClass;
@@ -350,6 +351,12 @@ bool have_same_source_block_counts(const cfg::Block* a, const cfg::Block* b);
  */
 bool add_source_blocks_pairwise(cfg::Block* into, const cfg::Block* from);
 
+/**
+ * Like `add_source_blocks_pairwise`, but takes the larger of each pair of
+ * values (see `SourceBlock::max`).
+ */
+bool max_source_blocks_pairwise(cfg::Block* into, const cfg::Block* from);
+
 template <typename Fn>
 inline void foreach_source_block(cfg::Block* b, const Fn& fn) {
   for (const auto& mie : *b) {
@@ -668,10 +675,14 @@ namespace normalize {
 size_t num_interactions(const cfg::ControlFlowGraph& cfg,
                         const SourceBlock* sb);
 
-inline float get_factor(SourceBlock* dominating,
-                        SourceBlock* dominated,
-                        size_t idx) {
-  float caller_val;
+// The factor, and the product it scales a count by, are doubles: the float
+// quotient c / e, multiplied back by e, misses c by a float ulp for about 8% of
+// pairs (13 * float(7 / 13) is 7.0000005), so a count meant to equal another
+// came out next to it. In double, the product rounds back to c exactly.
+inline double get_factor(SourceBlock* dominating,
+                         SourceBlock* dominated,
+                         size_t idx) {
+  double caller_val;
   {
     if (dominating == nullptr) {
       return NAN;
@@ -683,10 +694,10 @@ inline float get_factor(SourceBlock* dominating,
     caller_val = *val;
   }
   if (caller_val == 0) {
-    return 0.0f;
+    return 0.0;
   }
 
-  float callee_val;
+  double callee_val;
   {
     if (dominated == nullptr) {
       return NAN;
@@ -698,7 +709,7 @@ inline float get_factor(SourceBlock* dominating,
     callee_val = *val;
   }
   if (callee_val == 0) {
-    return 0.0f;
+    return 0.0;
   }
 
   // Expectation would be that callee_val >= caller_val. But tracking might
@@ -708,7 +719,7 @@ inline float get_factor(SourceBlock* dominating,
   return caller_val / callee_val;
 }
 
-inline void normalize(SourceBlock* sb, size_t idx, float factor) {
+inline void normalize(SourceBlock* sb, size_t idx, double factor) {
   sb->apply_at(idx, [&](auto& val) {
     if (val) {
       // Captured BEFORE the multiply: the product of two positives can flush
@@ -717,7 +728,10 @@ inline void normalize(SourceBlock* sb, size_t idx, float factor) {
       // zero. Guarding on the result is what the old 1e-3 floor did, which is
       // why it never actually prevented an underflow.
       const bool was_positive = val->val > 0.0f;
-      val->val *= factor;
+      // `disable_violation_fixes` keeps the float product this replaced
+      val->val = g_redex->disable_violation_fixes
+                     ? val->val * static_cast<float>(factor)
+                     : static_cast<float>(val->val * factor);
       // A NaN `factor` (e.g. an unprofiled/none dominating block) turns `val`
       // into "none" here, flipping `operator bool()` to false; re-guard before
       // dereferencing again so the guard below never trips Val's operator->
@@ -727,8 +741,8 @@ inline void normalize(SourceBlock* sb, size_t idx, float factor) {
       // stay positive, or a hot block is silently reclassified as cold. A zero
       // factor still yields a hard zero (cold caller zeroes the inlined body),
       // and a NaN factor still yields "none" -- `factor > 0` excludes both.
-      if (val && was_positive && factor > 0.0f &&
-          val->val < kMinPositiveCount) {
+      if (val && was_positive && factor > 0.0 && val->val < kMinPositiveCount &&
+          !g_redex->disable_violation_fixes) {
         val->val = kMinPositiveCount;
       }
     }
@@ -744,6 +758,10 @@ inline void normalize(SourceBlock* dominating,
   }
 }
 
+// How far apart two float counts of the same executions can be when they were
+// rounded separately: a few float ulps (one is 2^-23, about 1.2e-7, relative)
+constexpr double kRoundingRelEps = 1e-6;
+
 inline void normalize(ControlFlowGraph& cfg,
                       SourceBlock* dominating,
                       SourceBlock* dominated,
@@ -751,7 +769,7 @@ inline void normalize(ControlFlowGraph& cfg,
   if (interactions == 0) {
     return;
   }
-  std::vector<float> factors;
+  std::vector<double> factors;
   factors.reserve(interactions);
   for (size_t i = 0; i != interactions; ++i) {
     // Whole-CFG scaling (the inlining path): `dominating` is the callsite and
@@ -768,8 +786,15 @@ inline void normalize(ControlFlowGraph& cfg,
     //
     // NaN is passed through rather than collapsed by std::min's ordering, so
     // an unprofiled dominating block still yields "no data" instead of 1.
-    const float f = get_factor(dominating, dominated, i);
-    factors.push_back(std::isnan(f) ? f : std::min(f, 1.0f));
+    //
+    // A factor at most `kRoundingRelEps` above 1 is neither: the callsite and
+    // the callee entry count the same executions, rounded apart. Scale by it,
+    // so the inlined entry gets exactly the callsite's count.
+    const double f = get_factor(dominating, dominated, i);
+    factors.push_back(std::isnan(f) || g_redex->disable_violation_fixes ||
+                              f <= 1.0 + kRoundingRelEps
+                          ? f
+                          : 1.0);
   }
   for (auto* b : cfg.blocks()) {
     source_blocks::foreach_source_block(b, [&](auto* sb) {

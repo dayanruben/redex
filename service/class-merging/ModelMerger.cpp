@@ -10,6 +10,7 @@
 #include "AtomicStatCounter.h"
 #include "CFGMutation.h"
 #include "ClassAssemblingUtils.h"
+#include "ConcurrentContainers.h"
 #include "ConfigFiles.h"
 #include "ConstructorAnalysis.h"
 #include "Creators.h" // NOLINT
@@ -210,8 +211,7 @@ void update_refs_to_mergeable_fields(
     const Scope& scope,
     const std::vector<const MergerType*>& mergers,
     const UnorderedMap<const DexType*, DexType*>& mergeable_to_merger,
-    MergerFields& merger_fields,
-    bool disable_violation_fixes) {
+    MergerFields& merger_fields) {
   UnorderedMap<DexField*, DexField*> fields_lookup;
   for (const auto& merger : mergers) {
     cook_merger_fields_lookup(merger_fields.at(merger->type), merger->field_map,
@@ -272,8 +272,7 @@ void update_refs_to_mergeable_fields(
                                                             : field_type;
         auto sb_it = sb_before_igets.find(insn);
         patch_iget(cfg, it, field_type,
-                   sb_it != sb_before_igets.end() ? sb_it->second : nullptr,
-                   disable_violation_fixes);
+                   sb_it != sb_before_igets.end() ? sb_it->second : nullptr);
       } else if (opcode::is_an_iput(insn->opcode())) {
         patch_iput(it);
       }
@@ -318,6 +317,27 @@ DexMethod* create_instanceof_method(const DexType* merger_type,
   instance_of_block->ret(ret_loc);
 
   return mc.create();
+}
+
+// The mergers whose mergeables some `instance-of` in scope tests for. Only
+// they need a `$instanceof` stub: a stub without a site would have no caller.
+InsertOnlyConcurrentSet<const DexType*> collect_instance_of_mergers(
+    const Scope& scope,
+    const UnorderedMap<const DexType*, DexType*>& mergeable_to_merger) {
+  InsertOnlyConcurrentSet<const DexType*> mergers;
+  walk::parallel::code(scope, [&](DexMethod* /*caller*/, IRCode& code) {
+    always_assert(code.cfg_built());
+    for (const auto& mie : cfg::InstructionIterable(code.cfg())) {
+      if (mie.insn->opcode() != OPCODE_INSTANCE_OF) {
+        continue;
+      }
+      auto it = mergeable_to_merger.find(mie.insn->get_type());
+      if (it != mergeable_to_merger.end()) {
+        mergers.insert(it->second);
+      }
+    }
+  });
+  return mergers;
 }
 
 void update_instance_of(
@@ -436,9 +456,14 @@ void update_refs_to_mergeable_types(
     update_instance_of_no_type_tag(scope, mergeable_to_merger);
     return;
   }
+  const auto instance_of_mergers =
+      collect_instance_of_mergers(scope, mergeable_to_merger);
   UnorderedMap<const DexType*, DexMethod*> merger_to_instance_of_meth;
   for (const auto* merger : mergers) {
     const auto* type = merger->type;
+    if (instance_of_mergers.count(type) == 0) {
+      continue;
+    }
     auto* type_tag_field = type_tag_fields.at(merger);
     auto* instance_of_meth = create_instanceof_method(type, type_tag_field);
     instance_of_meth->get_code()->build_cfg();
@@ -661,14 +686,15 @@ size_t redirect_relaxed_inits(
 
 } // namespace
 
-void ModelMerger::materialize_relaxed_inits(
+MergerToMethods ModelMerger::materialize_relaxed_inits(
     const Scope& scope,
     ConfigFiles& conf,
-    Model& model,
+    const Model& model,
     const std::vector<const MergerType*>& mergers,
     bool update_method_profiles_stats) {
   Forwarders forwarders;
   std::vector<DexMethod*> created;
+  MergerToMethods created_by_merger;
   for (const auto* merger : mergers) {
     for (const auto* mergeable : merger->mergeables) {
       const auto* relaxed_inits = model.get_relaxed_inits(mergeable);
@@ -684,7 +710,7 @@ void ModelMerger::materialize_relaxed_inits(
           ctor = create_forwarding_ctor(const_cast<DexType*>(mergeable),
                                         forwarder.super_ctor);
           type_class(mergeable)->add_method(ctor);
-          model.add_relaxed_init_ctor(merger->type, ctor);
+          created_by_merger[merger].push_back(ctor);
           created.push_back(ctor);
           ++m_stats.m_relaxed_init_ctors_created;
         }
@@ -693,7 +719,7 @@ void ModelMerger::materialize_relaxed_inits(
     }
   }
   if (forwarders.empty()) {
-    return;
+    return created_by_merger;
   }
 
   UnorderedMap<const DexMethod*, ForwarderCallSites> call_sites;
@@ -712,41 +738,39 @@ void ModelMerger::materialize_relaxed_inits(
       method_profiles.derive_stats(ctor, it->second.callers);
     }
   }
+  return created_by_merger;
 }
 
 std::vector<DexClass*> ModelMerger::merge_model(
     Scope& scope,
     DexStoresVector& stores,
     ConfigFiles& conf,
-    Model& model,
+    const Model& model,
+    const TypeSystem& type_system,
     bool update_method_profiles_stats,
     const RefChecker& ref_checker) {
   Timer t("merge_model");
   std::vector<const MergerType*> to_materialize;
   std::vector<DexClass*> merger_classes;
-  const auto model_spec = model.get_model_spec();
+  const auto& model_spec = model.get_model_spec();
   bool input_has_type_tag = model_spec.input_has_type_tag();
 
   model.walk_hierarchy([&](const MergerType& merger) {
-    // a model hierarchy is walked top down BFS style.
-    // The walker is passed only merger that need computation.
     // A set of properties in the MergerType define the operation to
     // perform on the given type.
 
     auto* cls = type_class(merger.type);
-    const auto& intfs = model.get_interfaces(merger.type);
     TRACE(CLMG, 3, "%s", merger_info(merger).c_str());
     always_assert_log(cls == nullptr,
                       "Shape type %s already names a class",
                       SHOW(merger.type));
 
-    const auto* parent = model.get_parent(merger.type);
-    update_merger_fields(merger, parent, ref_checker,
+    update_merger_fields(merger, merger.super_type, ref_checker,
                          model_spec.preserve_unanimous_field_types);
     cls = create_merger_class(merger.type,
-                              parent,
+                              merger.super_type,
                               m_merger_fields.at(merger.type),
-                              intfs,
+                              merger.interfaces,
                               model_spec.generate_type_tag(),
                               !merger.has_mergeables());
     // When inferring the interdex grouping using coldstart_pct markers, we do
@@ -791,8 +815,8 @@ std::vector<DexClass*> ModelMerger::merge_model(
     to_materialize.emplace_back(&merger);
   });
 
-  materialize_relaxed_inits(scope, conf, model, to_materialize,
-                            update_method_profiles_stats);
+  auto relaxed_init_ctors = materialize_relaxed_inits(
+      scope, conf, model, to_materialize, update_method_profiles_stats);
 
   // Merging transformations.
   UnorderedMap<const DexType*, DexType*> mergeable_to_merger;
@@ -828,21 +852,21 @@ std::vector<DexClass*> ModelMerger::merge_model(
   auto type_tag_fields = get_type_tag_fields(to_materialize, input_has_type_tag,
                                              model_spec.generate_type_tag());
   UnorderedMap<DexMethod*, std::string> method_debug_map;
-  const auto& subtype_maps = model.get_type_system().get_subtype_maps();
+  const auto& subtype_maps = type_system.get_subtype_maps();
   update_refs_to_mergeable_types(
       scope, subtype_maps, to_materialize, mergeable_to_merger, type_tags,
       type_tag_fields, method_debug_map, model_spec.has_type_tag(),
       m_is_intra_dex_merging);
   trim_method_debug_map(mergeable_to_merger, method_debug_map);
   update_refs_to_mergeable_fields(scope, to_materialize, mergeable_to_merger,
-                                  m_merger_fields,
-                                  conf.disable_violation_fixes());
+                                  m_merger_fields);
 
   // Merge methods
   method_profiles::MethodProfiles& method_profile = conf.get_method_profiles();
   ModelMethodMerger mm(
       scope,
       to_materialize,
+      relaxed_init_ctors,
       type_tag_fields,
       &type_tags,
       method_debug_map,
@@ -851,7 +875,7 @@ std::vector<DexClass*> ModelMerger::merge_model(
       update_method_profiles_stats
           ? std::optional<method_profiles::MethodProfiles*>(&method_profile)
           : std::nullopt);
-  auto mergeable_to_merger_ctor = mm.merge_methods();
+  mm.merge_methods();
   update_stats(model.get_name(), to_materialize, mm);
 
   // Rewrite strings in annotation dalvik.annotation.Signature
@@ -865,9 +889,6 @@ std::vector<DexClass*> ModelMerger::merge_model(
   // Write out mapping files
   auto method_dedup_map = mm.get_method_dedup_map();
   write_out_type_mapping(conf, type_tags, to_materialize, method_dedup_map);
-  if (!to_materialize.empty()) {
-    post_process(model, type_tags, mergeable_to_merger_ctor);
-  }
 
   // Properly update merged classes or even remove them.
   auto* no_interface = DexTypeList::make_type_list({});

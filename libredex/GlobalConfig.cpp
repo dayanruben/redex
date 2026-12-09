@@ -229,8 +229,9 @@ void IRTypeCheckerConfig::bind_config() {
   bind("validate_invoke_super", validate_invoke_super, validate_invoke_super,
        "Rejects `invoke-super` calls to known non-virtual methods, calls "
        "naming a known interface that is provably neither the class of the "
-       "caller nor one of its superinterfaces, and other calls to methods on "
-       "known interfaces, except accessible, non-abstract external ones.");
+       "caller nor one of its superinterfaces, and, in input older than dex "
+       "037, calls naming an interface the app defines with only app "
+       "interfaces above it.");
   bind("run_after_passes", {}, run_after_passes,
        "With `run_after_each_pass` off, type-check the program after "
        "these named passes to narrow down where invalid code appeared. "
@@ -744,9 +745,10 @@ void GlobalConfig::bind_config() {
        "needs more room. `bytecode_debugger` doubles the effective "
        "limit.");
   bind("disable_violation_fixes", false, bool_param,
-       "Stops several optimizations from updating block-level execution "
-       "counts when they generate or reroute code. Use this to compare "
-       "profile-guided optimization with and without those updates.");
+       "Undoes the fixes to block-level execution counts made since September "
+       "2025, so that a build with them can be compared with one without: "
+       "optimizations then create, copy and combine those counts as they did "
+       "before the fixes, and `preserve_count_integrity` has no effect.");
   bind("emit_class_method_info_map", false, bool_param,
        "Writes `redex-class-method-info-map.txt` in the metadata "
        "directory. It lists original and output names, method counts per "
@@ -784,9 +786,10 @@ void GlobalConfig::bind_config() {
   bind("ignore_no_keep_rules", {}, bool_param,
        "By default Redex refuses to run, with an error, when the "
        "ProGuard configuration contains no keep rules at all, because "
-       "without them it cannot tell which code is reached by reflection "
-       "or from outside the app. Set this to run anyway, e.g. for test "
-       "inputs or apps whose entry points are all kept by other means.");
+       "without them it cannot tell which code is reached by reflection, "
+       "from native code or from classes that are not part of the app. Set "
+       "this to run anyway, e.g. for test inputs or apps whose entry points "
+       "are all kept by other means.");
   bind("instruction_size_bitwidth_limit", 0u, uint32_param,
        "When nonzero (valid values 0 to 31), Redex aborts while writing "
        "the output if any method's encoded code item -- header, "
@@ -850,6 +853,11 @@ void GlobalConfig::bind_config() {
        "Lists class descriptor prefixes such as `Lcom/example/legacy/`. "
        "Methods in matching classes and their subclasses are marked to "
        "be skipped by optimizations such as inlining into those methods.");
+  bind("polymorphic_zero_constants", false, bool_param,
+       "Keeps a `const 0` both the int 0 and null after an int or reference "
+       "read, as Android's verifiers do, so passes still know the register "
+       "is null and may emit code that reads one zero both ways. When off, "
+       "the first such read makes the zero an int or a reference.");
   bind("preserve_count_integrity", false, bool_param,
        "Use this with block-level profiles that contain execution "
        "counts. When supported rewrites copy or combine blocks, Redex "
@@ -903,8 +911,14 @@ void GlobalConfig::bind_config() {
        "Changes where string data sits in each dex, not the sorted "
        "string ID table. `class_order` puts type and static-initializer "
        "strings ahead of other method strings for locality; "
-       "`class_strings` puts class descriptors first. Other values use "
-       "the normal sorted layout.");
+       "`class_strings` puts class descriptors first; `coldstart_strings` "
+       "puts the strings that cold-start code references first, where "
+       "cold-start code is a method whose `ColdStart` method profile, or a "
+       "block whose positive `ColdStart` source-block value, appears in at "
+       "least `method_profile_order.min_appear_percent` of the samples; "
+       "its `const-string` literals come first, then the type, member and "
+       "proto strings it references. Other values use the normal sorted "
+       "layout.");
   bind("write_cfg_each_pass", false, bool_param,
        "With `dump_cfg_classes` set, saves the accumulated control-flow "
        "graph dump to `meta/redex-cfg-dumps.cfg` after each pass instead "

@@ -36,16 +36,17 @@ struct SubtypeMaps;
  * - For an Any search, the first vmethod or dmethod of the class chain; no
  *   interfaces are searched, and no invoke resolves this way.
  * - For an Interface search, the first match of a depth-first walk of the
- *   interface and its superinterfaces, skipping undefined ones, and never a
- *   method of java.lang.Object: looked up through `Comparable`, `hashCode()`
- *   resolves to nullptr. Which method an invoke-interface runs is decided by
- *   the receiver's class.
+ *   interface and its superinterfaces, skipping those missing from the input,
+ *   and never a method of java.lang.Object: looked up through `Comparable`,
+ *   `hashCode()` resolves to nullptr. Which method an invoke-interface runs is
+ *   decided by the receiver's class.
  * - nullptr when the resolver cannot determine that method from the input:
  *   there is none, several default methods are equally specific (the call
- *   throws an IncompatibleClassChangeError), or an undefined type could change
- *   the answer. For example, with `class C implements Known, Missing {}`,
- *   `Missing` could declare `m()` itself, as a default method that conflicts
- *   with `Known.m()`, so `C.m()` resolves to nullptr.
+ *   throws an IncompatibleClassChangeError), or a type missing from the
+ *   input could change the answer. For example, with
+ *   `class C implements Known, Missing {}`, `Missing` could declare `m()`
+ *   itself, as a default method that conflicts with `Known.m()`, so `C.m()`
+ *   resolves to nullptr.
  *
  * Because nullptr also covers targets the input leaves open, callers must not
  * read it as "no such method". Nor is such a call external unless the class the
@@ -88,9 +89,9 @@ struct SubtypeMaps;
  * reference that resolves is its own definition, and an invoke-virtual that
  * resolves only to an interface method has become an invoke-interface.
  * Resolution then still matters for invoke-super, for references that
- * `ResolveRefsPass` leaves alone (e.g. external methods missing from the
- * minimum SDK, or undefined types), and for lookups through another class,
- * such as an inferred receiver type.
+ * `ResolveRefsPass` leaves alone (e.g. references to external methods the
+ * minimum SDK lacks, or to classes missing from the input), and for lookups
+ * through another class, such as an inferred receiver type.
  *
  * `find_top_impl` and `find_top_intf_impl` answer structural questions about
  * the known hierarchy instead; their nullptr means "not in the known chain".
@@ -106,7 +107,9 @@ struct SubtypeMaps;
  * - the method ART checks access to: `resolve_call`; the method an invoke-super
  *   names: `resolve_super_reference`;
  * - which class of the chain defines a vmethod: `find_class_chain_vmethod`;
- * - whether a call leaves the program: `is_external_call`.
+ * - whether a call is an external call (it resolves to an external method, or
+ *   does not resolve and names a class that is not part of the program):
+ *   `is_external_call`.
  */
 
 /**
@@ -626,16 +629,16 @@ bool is_external_call(const DexMethodRef* ref, const DexMethod* resolved);
  * make any of them the target, or let the call dispatch to one in a subclass. A
  * type missing from the input is not a subtype of a program type, so the call
  * runs on an instance of a known subtype of the class the reference names, or,
- * when that class is outside the program, possibly of a class with a supertype
- * without a definition, which may itself be a subtype of that class. Only
- * methods that such a class declares or inherits are visited. For a Super
+ * when that class is not part of the program, possibly of a class with a
+ * supertype without a definition, which may itself be a subtype of that class.
+ * Only methods that such a class declares or inherits are visited. For a Super
  * search they are a superset: they include overrides below the named class,
  * which an invoke-super never runs. MethodOverrideGraph does not list these
  * methods: it knows overrides only through defined supertypes. A Direct
  * or Static call does not dispatch, so one with an unknown target runs no
- * method of the program: the method is missing, or declared in a class outside
- * the program. Nor does a call through an array type, which runs a method of
- * java.lang.Object. Thread-safe.
+ * method of the program: the method is missing, or declared in a class that is
+ * not part of the program. Nor does a call through an array type, which runs a
+ * method of java.lang.Object. Thread-safe.
  */
 class PossibleCallTargets {
  public:

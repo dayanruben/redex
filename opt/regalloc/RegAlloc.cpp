@@ -47,6 +47,14 @@ void RegAllocPass::run_pass(DexStoresVector& stores,
         1,
         "Total check-cast result live ranges split: %zu",
         stats.split_check_cast_result_live_ranges_count);
+  TRACE(REG,
+        1,
+        "Total zero copies turned into constants: %zu",
+        stats.zero_copies_turned_into_constants_count);
+  TRACE(REG,
+        1,
+        "Total zero live ranges split: %zu",
+        stats.split_zero_live_ranges_count);
   TRACE(REG, 1, "Total coalesce count: %zu", stats.moves_coalesced);
   TRACE(REG, 1, "Total net moves: %zu", stats.net_moves());
 
@@ -55,6 +63,10 @@ void RegAllocPass::run_pass(DexStoresVector& stores,
   mgr.incr_metric("spill_count", stats.moves_inserted());
   mgr.incr_metric("split_check_cast_result_live_ranges_count",
                   stats.split_check_cast_result_live_ranges_count);
+  mgr.incr_metric("zero_copies_turned_into_constants_count",
+                  stats.zero_copies_turned_into_constants_count);
+  mgr.incr_metric("split_zero_live_ranges_count",
+                  stats.split_zero_live_ranges_count);
   mgr.incr_metric("coalesce_count", stats.moves_coalesced);
   mgr.incr_metric("net_moves", stats.net_moves());
 

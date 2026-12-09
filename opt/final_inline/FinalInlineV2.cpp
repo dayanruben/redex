@@ -22,10 +22,11 @@
 #include "MethodOverrideGraph.h"
 #include "MethodUtil.h"
 #include "PassManager.h"
+#include "Purity.h"
 #include "Resolver.h"
 #include "Show.h"
 #include "Shrinker.h"
-#include "StaticFieldReadAnalysis.h"
+#include "StaticFieldAccessAnalysis.h"
 #include "Timer.h"
 #include "Trace.h"
 #include "Walkers.h"
@@ -133,9 +134,28 @@ class encoding_visitor
   const DexType* m_declaring_type;
 };
 
+// ART stores a class's encoded static values right before it runs the class's
+// own initializer, once the initialization of its superclasses and of its
+// superinterfaces that declare default methods has finished or is already in
+// progress on the same thread. `written_before` holds the fields of the class
+// that those initializers may write. The dex file lists the values in the order
+// of the fields and stops at the last nonzero one, and later passes may still
+// change that order by renaming, removing or adding fields. So when
+// `written_before` is not empty, encoding never changes whether a field's value
+// is zero (no value, or 0, false, null or 0.0, but not -0.0). Then, whatever
+// order the fields end up in, ART stores into the same fields as it would
+// without this encoding, so the encoding never makes ART overwrite, or stop
+// overwriting, a value those initializers wrote
+// (`website/docs/fb/faq/specbreaker.md`, Limit "Static initializers still run
+// in some order"). This does not stop a later pass that renames, removes or
+// adds fields from changing those stores.
+// Example: a superclass initializer writes 7 to `A0`. Encoding `A = 5` would
+// store nothing into `A0` while `A` sorts first, but would store 0 into it
+// once renaming moves `A` after `A0`.
 void encode_values(DexClass* cls,
                    const FieldEnvironment& field_env,
                    const PatriciaTreeSet<const DexField*>& blocklist,
+                   const cp::StaticFieldAccessAnalysis::Result& written_before,
                    const XStoreRefs* xstores) {
   for (auto* field : cls->get_sfields()) {
     if (blocklist.contains(field)) {
@@ -147,38 +167,19 @@ void encode_values(DexClass* cls,
     if (encoded_value == nullptr) {
       continue;
     }
+    if (!written_before.empty()) {
+      // DexField::set_value gives every static field a value, zero if the dex
+      // file encodes none.
+      const auto* old_value = field->get_static_value();
+      always_assert_log(old_value != nullptr, "%s has no static value",
+                        SHOW(field));
+      if (encoded_value->is_zero() != old_value->is_zero()) {
+        continue;
+      }
+    }
     field->set_value(std::move(encoded_value));
     TRACE(FINALINLINE, 2, "Found encodable field: %s %s", SHOW(field),
           SHOW(value));
-  }
-}
-
-// Joins into `values` each field's value on entry to every initializer
-// instruction that runs code which may read it (`reads.at_insn`). `fp_iter`
-// has run on `cfg`.
-void join_values_seen_during_clinit(
-    const cp::StaticFieldReadAnalysis::ClinitReads& reads,
-    const cp::intraprocedural::FixpointIterator& fp_iter,
-    const cfg::ControlFlowGraph& cfg,
-    cp::ConstantFieldPartition* values) {
-  if (reads.at_insn.empty()) {
-    return;
-  }
-  for (cfg::Block* b : cfg.blocks()) {
-    auto env = fp_iter.get_entry_state_at(b);
-    auto last_insn = b->get_last_insn();
-    for (const auto& mie : InstructionIterable(b)) {
-      auto* insn = mie.insn;
-      auto it = reads.at_insn.find(insn);
-      if (it != reads.at_insn.end()) {
-        for (const auto* field : it->second.elements()) {
-          values->update(field, [&](ConstantValue* value) {
-            value->join_with(env.get_field_environment().get(field));
-          });
-        }
-      }
-      fp_iter.analyze_instruction(insn, &env, insn == last_insn->insn);
-    }
   }
 }
 
@@ -212,15 +213,17 @@ cp::WholeProgramState analyze_and_simplify_clinits(
 
   auto graph =
       call_graph::Graph(cp::ClassInitStrategy(method_override_graph, scope));
-  cp::StaticFieldReadAnalysis analysis(graph, allowed_opaque_callee_names);
+  cp::StaticFieldAccessAnalysis analysis(graph, method_override_graph,
+                                         allowed_opaque_callee_names);
 
   for (DexClass* cls : clinit_order.ordered) {
     auto* clinit = cls->get_clinit();
     if (clinit != nullptr && !method::is_optimizable(clinit)) {
       continue;
     }
+    const auto written_before = analysis.analyze_writes_before_clinit(cls);
     ConstantEnvironment env;
-    cp::set_encoded_values(cls, &env);
+    cp::set_clinit_entry_values(cls, written_before, &env);
     // The values that code other than the initializer may read from the
     // fields, besides their values at its end in `env`.
     cp::ConstantFieldPartition seen;
@@ -229,11 +232,15 @@ cp::WholeProgramState analyze_and_simplify_clinits(
       {
         auto& cfg = code->cfg();
         cfg.calculate_exit_block();
+        const auto clinit_writes = analysis.analyze_clinit_writes(cls);
         constant_propagation::WholeProgramStateAccessor wps_accessor(wps);
+        // Every call of the unchanged <clinit> has an entry in
+        // `clinit_writes`, so the analysis needs no `CallsRunningNoAppCode`.
         cp::intraprocedural::FixpointIterator intra_cp(
             cfg,
-            CombinedAnalyzer(cp::ClinitFieldAnalyzerState(cls->get_type(),
-                                                          &clinit_only_fields),
+            CombinedAnalyzer(cp::ClinitFieldAnalyzerState(
+                                 cls->get_type(), &clinit_only_fields,
+                                 /* calls */ nullptr, &clinit_writes),
                              &wps_accessor, nullptr, nullptr, nullptr, nullptr),
             cp::intraprocedural::make_default_no_throw_analyzer(
                 &null_check_methods));
@@ -246,16 +253,17 @@ cp::WholeProgramState analyze_and_simplify_clinits(
         // fields in `reads.at_insn` as they are, so the values this
         // constant-propagation run computed for them are the values those
         // reads see.
-        const auto reads = analysis.analyze_clinit(cls);
-        join_values_seen_during_clinit(reads, intra_cp, cfg, &seen);
+        const auto reads = analysis.analyze_clinit_reads(cls);
+        cp::join_values_seen_during_clinit(reads, intra_cp, cfg, &seen);
 
         // Generate the new encoded_values and, if needed, re-run the analysis.
         // When what a clinit instruction runs is unknown, read_during_clinit
         // holds every field of the class, so nothing is encoded.
         encode_values(cls, env.get_field_environment(),
-                      reads.read_during_clinit.elements(), xstores);
+                      reads.read_during_clinit.elements(), written_before,
+                      xstores);
         auto fresh_env = ConstantEnvironment();
-        cp::set_encoded_values(cls, &fresh_env);
+        cp::set_clinit_entry_values(cls, written_before, &fresh_env);
         // Encoding changes nothing else the analysis reads, so from the same
         // entry state it would reach the same fixpoint on the unchanged code.
         if (!fresh_env.equals(entry_env)) {
@@ -271,7 +279,8 @@ cp::WholeProgramState analyze_and_simplify_clinits(
                 intra_cp, wps, cfg, xstores, cls->get_type());
         // Delete the instructions rendered dead by the removal of those sputs.
         LocalDce(&init_classes_with_side_effects, pure_methods)
-            .dce(cfg, /* normalize_new_instances */ true, clinit->get_class());
+            .dce(cfg, /* normalize_new_instances */ true, is_static(clinit),
+                 clinit->get_class());
       }
       // If the clinit is empty now, delete it.
       if (method::is_trivial_clinit(*code)) {
@@ -389,7 +398,8 @@ cp::WholeProgramState analyze_and_simplify_inits(
               intra_cp, wps, cfg, xstores, cls->get_type());
       // Delete the instructions rendered dead by the removal of those iputs.
       LocalDce(&init_classes_with_side_effects, pure_methods)
-          .dce(cfg, /* normalize_new_instances */ true, ctor->get_class());
+          .dce(cfg, /* normalize_new_instances */ true, is_static(ctor),
+               ctor->get_class());
     }
     return env.get_field_environment();
   };

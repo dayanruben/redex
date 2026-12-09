@@ -251,6 +251,12 @@ struct RedexContext {
   // This is for convenience.
   bool instrument_mode{false};
   bool slow_invariants_debug{false};
+  // Set by the `disable_violation_fixes` option, to measure what the
+  // source-block fixes made after D81553183 (September 5, 2025) are worth.
+  // Each such fix keeps its earlier behaviour behind a check of this flag, and
+  // `preserve_count_integrity` is cleared, since count-integrity handling came
+  // later too. Fixes made after the checks were added are not undone unless
+  // they check it as well.
   bool disable_violation_fixes{false};
 
   // Off by default while the corrected behaviour is being measured; a
@@ -271,6 +277,14 @@ struct RedexContext {
   // left half-set by a local `-J` arm override, silently measuring a
   // partially-corrected state.
   bool preserve_count_integrity{false};
+  // Whether type inference keeps a `const 0` ZERO, both the int 0 and null,
+  // after an int or reference read (see "ZERO stays both the int 0 and null"
+  // in TypeInference.h). redex-all sets it once from the config before any
+  // pass runs, and TypeInference reads it when constructed. Global, like
+  // disable_violation_fixes and preserve_count_integrity, because every pass
+  // and IRTypeChecker build TypeInference with the same rules and must agree
+  // on them.
+  bool polymorphic_zero_constants{false};
   bool insert_remarks{false};
 
   bool ordering_changes_allowed() const { return m_ordering_changes_allowed; }

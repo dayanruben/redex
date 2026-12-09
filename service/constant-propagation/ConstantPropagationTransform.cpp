@@ -60,15 +60,10 @@ std::optional<std::string> verify_areequal_semantics() {
   }
 
   // Must call Object.equals exactly once, with no other invokes.
-  const auto all_invokes =
-      m::find_insn_match(insns, m::invoke_virtual_() || m::invoke_static_() ||
-                                    m::invoke_direct_() || m::invoke_super_() ||
-                                    m::invoke_interface_());
+  const auto all_invokes = m::find_insn_match(insns, m::an_invoke());
   const auto non_equals = m::find_insn_match(
-      insns,
-      (m::invoke_virtual_() || m::invoke_static_() || m::invoke_direct_() ||
-       m::invoke_super_() || m::invoke_interface_()) &&
-          !m::invoke_virtual_(m::has_method(m::equals(object_equals))));
+      insns, m::an_invoke() &&
+                 !m::invoke_virtual_(m::has_method(m::equals(object_equals))));
   const auto equals_calls = m::find_insn_match(
       insns, m::invoke_virtual_(m::has_method(m::equals(object_equals))));
   if (equals_calls.size() != 1) {
@@ -1578,7 +1573,7 @@ void Transform::forward_targets(
       block_was_hit = last_source_sb->foreach_val_early(
           [](const auto& v) { return v && v->val > 0; });
     }
-    if (block_was_hit && !g_redex->disable_violation_fixes) {
+    if (block_was_hit) {
       // Iterate over the chain of unconditional targets
       for (const auto& [target, _] : unconditional_targets) {
         if (target == new_target) {

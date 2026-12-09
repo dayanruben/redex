@@ -51,14 +51,32 @@ const DexType* get_init_class_type_trigger(const IRInstruction* insn);
 const DexType* get_init_class_type_demand(const IRInstruction* insn);
 
 /**
+ * The classes known to have started initializing by the time a method of
+ * `declaring_type` runs (a static method if `is_static`):
+ * - in a method of a class, the class and its superclasses, not its
+ *   superinterfaces: its superclass initializer can call its methods before
+ *   the superinterfaces' turn;
+ * - in a static method of an interface, the interface;
+ * - in an instance method of an interface, none: a superclass initializer
+ *   of an implementing class can call a default method before the
+ *   interface's turn (JVMS 5.5).
+ */
+UnorderedSet<const DexClass*> get_classes_started_initializing(
+    bool is_static, const DexType* declaring_type);
+
+// Same rule for a method definition.
+UnorderedSet<const DexClass*> get_classes_started_initializing(
+    const DexMethod* method);
+
+/**
  * The class initializers that `insn` in `method` may run by initializing a
  * class: those of the class it demands and of the classes initialized with it
  * (its superclasses and its superinterfaces that declare default methods). A
  * demand of a class whose initialization has started initializes nothing, not
- * even that class's superinterfaces; whenever `method` runs, that is true of
- * its own class and that class's superclasses. A call of a method assumed to
- * have no side effects demands its class like any other static call, since the
- * call may stay.
+ * even that class's superinterfaces; whenever `method` runs, the classes that
+ * `get_classes_started_initializing` returns for it have started
+ * initializing. A call of a method assumed to have no side effects demands its
+ * class like any other static call, since the call may stay.
  *
  * The result is a set in no particular order, not the order in which they
  * run. It holds only the initializers that `insn` itself may start, and only
@@ -67,6 +85,17 @@ const DexType* get_init_class_type_demand(const IRInstruction* insn);
  */
 std::vector<DexMethod*> get_clinits_run_by(const DexMethod* method,
                                            const IRInstruction* insn);
+
+/**
+ * The classes that are part of the app (`!is_external()`) whose initialization
+ * has started once `insn` has completed normally: the class it demands and that
+ * class's superclasses, but not the superinterfaces initialized with it. When
+ * the demanded class is already being initialized, as when `insn` runs inside
+ * the initializer of one of its superclasses, the demand initializes nothing,
+ * and the superinterfaces may not have started yet: they start after the
+ * superclass initializer returns (JLS 12.4.2, step 7).
+ */
+std::vector<const DexClass*> get_classes_started_by(const IRInstruction* insn);
 
 /**
  * The class initializers that initializing `cls` runs before its own: those

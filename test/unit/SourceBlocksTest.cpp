@@ -22,6 +22,7 @@
 #include <gtest/gtest.h>
 
 #include "ControlFlow.h"
+#include "CppUtil.h"
 #include "Creators.h"
 #include "DexClass.h"
 #include "DexStore.h"
@@ -858,6 +859,43 @@ TEST_F(SourceBlocksTest, normalize_cfg_clamps_factor_at_one) {
   EXPECT_EQ(get_blocks_as_txt(bar_cfg.blocks()), before);
 }
 
+// With `disable_violation_fixes` set, the whole-CFG scale is not clamped, as
+// before the clamp was added: the entry's 1.0 becomes the dominating 1000.
+TEST_F(SourceBlocksTest, normalize_cfg_does_not_clamp_with_fixes_disabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto* bar_method = create_method("LBar");
+  bar_method->set_code(assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (if-eqz v0 :true)
+      (goto :end)
+
+      (:true)
+      (const v1 1)
+
+      (:end)
+      (return-void)
+    )
+  )"));
+  bar_method->get_code()->build_cfg();
+  auto& bar_cfg = bar_method->get_code()->cfg();
+  auto bar_profile = single_profile("(1:0.1 g(0.4:0.2) b(0.2:0.3 g))");
+  auto res = insert_source_blocks(bar_method, &bar_cfg, bar_profile,
+                                  /*serialize=*/true);
+  EXPECT_TRUE(res.profile_success);
+
+  const auto* s = DexString::make_string("dominating");
+  SourceBlock dominating(
+      s, 0, std::vector<SourceBlock::Val>{SourceBlock::Val(1000, 0.1)});
+  source_blocks::normalize::normalize(bar_cfg, &dominating,
+                                      /*interactions=*/1);
+
+  auto* entry_sb = source_blocks::get_first_source_block(bar_cfg.entry_block());
+  ASSERT_NE(entry_sb, nullptr);
+  EXPECT_FLOAT_EQ(entry_sb->get_val(0).value_or(-1.0f), 1000.0f);
+}
+
 // A zero factor must survive the floor: inlining a HOT callee into a COLD
 // caller has to leave the inlined blocks cold. `kMinPositiveCount` only lifts
 // values that are still positive after the scale, so `val * 0 == 0` is left
@@ -945,6 +983,64 @@ TEST_F(SourceBlocksTest,
   source_blocks::normalize::normalize(&sb2, 0, 1e-6f);
   ASSERT_TRUE(sb2.get_val(0).has_value());
   EXPECT_FLOAT_EQ(*sb2.get_val(0), 1e-6f);
+}
+
+// A float factor misses: 13 * float(7 / 13) is 7.0000005, a float ulp above 7,
+// and 23 * float(7 / 23) is 6.9999995, one below. Scaling gives the dominated
+// source block, and an inlined callee's entry, exactly the dominating count.
+TEST_F(SourceBlocksTest, normalize_gives_exactly_the_dominating_count) {
+  const auto* s = DexString::make_string("x");
+  SourceBlock dominating(
+      s, 0,
+      std::vector<SourceBlock::Val>{SourceBlock::Val(7.0f, 50),
+                                    SourceBlock::Val(7.0f, 50)});
+  SourceBlock dominated(
+      s, 1,
+      std::vector<SourceBlock::Val>{SourceBlock::Val(13.0f, 50),
+                                    SourceBlock::Val(23.0f, 50)});
+  source_blocks::normalize::normalize(&dominating, &dominated,
+                                      /*interactions=*/2);
+  EXPECT_EQ(*dominated.get_val(0), 7.0f);
+  EXPECT_EQ(*dominated.get_val(1), 7.0f);
+
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LCallee;.f:()V" 0 (13.0 1.0) (23.0 1.0))
+      (return-void)
+    )
+  )");
+  code->build_cfg();
+  source_blocks::normalize::normalize(code->cfg(), &dominating,
+                                      /*interactions=*/2);
+  auto* entry_sb =
+      source_blocks::get_first_source_block(code->cfg().entry_block());
+  EXPECT_EQ(*entry_sb->get_val(0), 7.0f);
+  EXPECT_EQ(*entry_sb->get_val(1), 7.0f);
+}
+
+// The callsite reads 7.0000005, a float ulp above the callee entry's 7: the
+// two count the same executions, rounded apart, so the inlined entry gets the
+// callsite's count. A callsite well above the callee entry still leaves the
+// callee's counts alone.
+TEST_F(SourceBlocksTest, normalize_cfg_scales_by_a_factor_rounded_above_one) {
+  const auto* s = DexString::make_string("x");
+  SourceBlock dominating(
+      s, 0,
+      std::vector<SourceBlock::Val>{SourceBlock::Val(7.0000005f, 50),
+                                    SourceBlock::Val(8.0f, 50)});
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LCallee;.f:()V" 0 (7.0 1.0) (7.0 1.0))
+      (return-void)
+    )
+  )");
+  code->build_cfg();
+  source_blocks::normalize::normalize(code->cfg(), &dominating,
+                                      /*interactions=*/2);
+  auto* entry_sb =
+      source_blocks::get_first_source_block(code->cfg().entry_block());
+  EXPECT_EQ(*entry_sb->get_val(0), 7.0000005f);
+  EXPECT_EQ(*entry_sb->get_val(1), 7.0f);
 }
 
 TEST_F(SourceBlocksTest, serialize_exc_injected) {

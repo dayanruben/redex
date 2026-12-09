@@ -274,6 +274,7 @@ libredex_la_SOURCES = \
 	service/class-merging/ModelMerger.cpp \
 	service/class-merging/ModelMethodMerger.cpp \
 	service/class-merging/Model.cpp \
+	service/class-merging/ModelStats.cpp \
 	service/class-merging/TypeTagUtils.cpp \
 	service/cross-dex-ref-minimizer/CrossDexRefMinimizer.cpp \
 	service/constant-propagation/ClassInitStrategy.cpp \
@@ -290,7 +291,7 @@ libredex_la_SOURCES = \
 	service/constant-propagation/ObjectDomain.cpp \
 	service/constant-propagation/SignDomain.cpp \
 	service/constant-propagation/SignedConstantDomain.cpp \
-	service/constant-propagation/StaticFieldReadAnalysis.cpp \
+	service/constant-propagation/StaticFieldAccessAnalysis.cpp \
 	service/copy-propagation/AliasedRegisters.cpp \
 	service/copy-propagation/CanonicalizeLocks.cpp \
 	service/copy-propagation/CopyPropagation.cpp \
@@ -339,6 +340,7 @@ libredex_la_SOURCES = \
 	service/regalloc/RegisterType.cpp \
 	service/regalloc/Split.cpp \
 	service/regalloc/VirtualRegistersFile.cpp \
+	service/regalloc/ZeroLiveRanges.cpp \
 	service/regalloc-fast/LinearScan.cpp \
 	service/regalloc-fast/LiveInterval.cpp \
 	service/remove_redundant_check_casts/CheckCastAnalysis.cpp \

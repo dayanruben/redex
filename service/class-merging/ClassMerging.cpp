@@ -118,25 +118,6 @@ void load_roots_subtypes_as_merging_targets(const TypeSystem& type_system,
                                merging_targets_set.end());
 }
 
-ModelStats merge_model(Scope& scope,
-                       ConfigFiles& conf,
-                       PassManager& mgr,
-                       DexStoresVector& stores,
-                       ModelSpec& spec,
-                       const bool is_intra_dex) {
-  always_assert(!spec.roots.empty());
-  TypeSystem type_system(scope);
-  if (spec.merging_targets.empty()) {
-    load_roots_subtypes_as_merging_targets(type_system, &spec);
-  }
-  if (spec.merging_targets.empty()) {
-    return ModelStats();
-  }
-  virtual_scope::VirtualScopes vscopes(scope);
-  return merge_model(type_system, vscopes, scope, conf, mgr, stores, spec,
-                     is_intra_dex);
-}
-
 ModelStats merge_model(const TypeSystem& type_system,
                        const virtual_scope::VirtualScopes& vscopes,
                        Scope& scope,
@@ -166,8 +147,9 @@ ModelStats merge_model(const TypeSystem& type_system,
     update_method_profiles_stats = false;
   }
   ModelMerger mm(is_intra_dex);
-  auto merger_classes = mm.merge_model(
-      scope, stores, conf, model, update_method_profiles_stats, *refchecker);
+  auto merger_classes =
+      mm.merge_model(scope, stores, conf, model, type_system,
+                     update_method_profiles_stats, *refchecker);
   positions::JoinStats ctor_join_stats;
   auto num_dedupped =
       method_dedup::dedup_constructors(merger_classes, scope, &ctor_join_stats);

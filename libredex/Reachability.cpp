@@ -802,7 +802,8 @@ MethodReferencesGatherer::get_returning_dependency(
     }
   } else if (opcode::is_invoke_super(op)) {
     if (refs->unknown_invoke_super_target) {
-      // The call may run a method outside the program, which may return.
+      // The call may run a method that the program does not define, and that
+      // method may return.
       return std::nullopt;
     }
     if (!refs->invoke_super_targets.empty()) {
@@ -816,7 +817,8 @@ MethodReferencesGatherer::get_returning_dependency(
     }
   } else if (opcode::is_invoke_virtual(op) || opcode::is_invoke_interface(op)) {
     if (refs->unknown_invoke_virtual_targets) {
-      // The call may run a method outside the program, which may return.
+      // The call may run a method that the program does not define, and that
+      // method may return.
       return std::nullopt;
     }
     // We cannot have both exact and base targets.
@@ -985,8 +987,9 @@ void MethodReferencesGatherer::gather_invoke_targets(
       refs->unknown_invoke_virtual_targets = true;
       // Base, not exact, targets: a possible target may be abstract. Each
       // target's base type is its own class, as the referenced class may be
-      // undefined, so every override of it is a target too, including ones in
-      // classes no receiver of the call can be: a safe superset.
+      // missing from the input, so every override of it is a target too,
+      // including ones in classes no receiver of the call can be: a safe
+      // superset.
       m_shared_state->possible_targets.for_each(
           method_ref, opcode_to_search(op), /* resolved */ nullptr,
           [&](DexMethod* target) {

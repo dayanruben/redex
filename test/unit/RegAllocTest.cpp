@@ -6,8 +6,12 @@
  */
 
 #include <cmath>
+#include <functional>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <random>
+#include <string>
+#include <vector>
 
 #include "DexAsm.h"
 #include "DexInstruction.h"
@@ -16,6 +20,7 @@
 #include "IRAssembler.h"
 #include "IRCode.h"
 #include "IRInstruction.h"
+#include "IRTypeChecker.h"
 #include "InstructionLowering.h"
 #include "Interference.h"
 #include "LiveRange.h"
@@ -28,6 +33,7 @@
 #include "Show.h"
 #include "Transform.h"
 #include "VirtualRegistersFile.h"
+#include "ZeroLiveRanges.h"
 
 using namespace regalloc;
 
@@ -1357,4 +1363,762 @@ TEST_F(RegAllocTest, NoOverwriteThis) {
 )");
   method->get_code()->clear_cfg();
   EXPECT_CODE_EQ(expected_code.get(), method->get_code());
+}
+
+// Allocates registers for `method`, checks that `IRTypeChecker` accepts the
+// result, and returns the allocator's statistics.
+static graph_coloring::Allocator::Stats allocate_and_type_check(
+    DexMethod* method) {
+  method->get_code()->build_cfg();
+  auto stats = graph_coloring::allocate({}, method);
+  IRTypeChecker checker(method);
+  checker.run();
+  EXPECT_TRUE(checker.good()) << checker.what();
+  method->get_code()->clear_cfg();
+  return stats;
+}
+
+// Splits the zero live ranges of `code` after width-aware renumbering and
+// returns the number of ranges split.
+static size_t renumber_and_split_zero_live_ranges(IRCode* code) {
+  code->build_cfg();
+  live_range::renumber_registers(code, /* width_aware */ true);
+  auto split_count = regalloc::split_zero_live_ranges(code->cfg());
+  code->clear_cfg();
+  return split_count;
+}
+
+// A `const 0` stored as null and then copied with `move`, as a pass that
+// hoists an instruction past a comparison of the zero copies it to keep it.
+TEST_F(RegAllocTest, ZeroStoredAsNullThenCopiedWithMove) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param v1)
+      (load-param-object v2)
+      (const v0 0)
+      (sput-object v0 "LFoo;.o:Ljava/lang/Object;")
+      (move v4 v0)
+      (const v0 1)
+      (if-eq v4 v2 :t)
+      (add-int v3 v0 v1)
+      (return v3)
+      (:t)
+      (mul-int v3 v0 v1)
+      (return v3)
+    ))");
+  EXPECT_EQ(renumber_and_split_zero_live_ranges(code.get()), 1);
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (load-param-object v1)
+      (const v2 0)
+      (const v7 0)
+      (sput-object v7 "LFoo;.o:Ljava/lang/Object;")
+      (move v3 v2)
+      (const v4 1)
+      (if-eq v3 v1 :t)
+      (add-int v5 v4 v0)
+      (return v5)
+      (:t)
+      (mul-int v6 v4 v0)
+      (return v6)
+    ))");
+  EXPECT_CODE_EQ(expected_code.get(), code.get());
+}
+
+// One `const 0` used as the int 0 and as null in one call, which every
+// verifier accepts.
+TEST_F(RegAllocTest, ZeroUsedAsIntAndNullInOneCall) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.zero:()V"
+      (
+        (const v0 0)
+        (invoke-static (v0 v0) "LFoo;.take:(ILjava/lang/Object;)V")
+        (return-void)
+      )
+    ))");
+  EXPECT_EQ(allocate_and_type_check(method).split_zero_live_ranges_count, 1u);
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (const v1 0)
+      (const v0 0)
+      (invoke-static (v1 v0) "LFoo;.take:(ILjava/lang/Object;)V")
+      (return-void)
+    ))");
+  EXPECT_CODE_EQ(expected_code.get(), method->get_code());
+}
+
+// One `const 0` used as the int 0 on one branch and as null on the other.
+TEST_F(RegAllocTest, ZeroUsedAsIntAndNullOnBranches) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.zero:(I)V"
+      (
+        (load-param v1)
+        (const v0 0)
+        (if-eqz v1 :a)
+        (invoke-static (v0) "LFoo;.takeInt:(I)V")
+        (return-void)
+        (:a)
+        (invoke-static (v0) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+        (return-void)
+      )
+    ))");
+  allocate_and_type_check(method);
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (load-param v2)
+      (const v1 0)
+      (const v0 0)
+      (if-eqz v2 :a)
+      (invoke-static (v1) "LFoo;.takeInt:(I)V")
+      (return-void)
+      (:a)
+      (invoke-static (v0) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+      (return-void)
+    ))");
+  EXPECT_CODE_EQ(expected_code.get(), method->get_code());
+}
+
+// A `const 0` read as an int and then stored as null.
+TEST_F(RegAllocTest, ZeroReadAsIntThenStoredAsNull) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.zero:(I)V"
+      (
+        (load-param v1)
+        (const v0 0)
+        (add-int v3 v0 v1)
+        (sput-object v0 "LFoo;.o:Ljava/lang/Object;")
+        (return-void)
+      )
+    ))");
+  method->get_code()->build_cfg();
+  graph_coloring::allocate({}, method);
+  method->get_code()->clear_cfg();
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (load-param v2)
+      (const v1 0)
+      (const v0 0)
+      (add-int v1 v1 v2)
+      (sput-object v0 "LFoo;.o:Ljava/lang/Object;")
+      (return-void)
+    ))");
+  EXPECT_CODE_EQ(expected_code.get(), method->get_code());
+}
+
+// A `const 0` read as an int on one path and joined with a reference at a
+// null test on another, as merging two blocks that test them makes.
+TEST_F(RegAllocTest, ZeroJoinedWithReferenceAtNullTest) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.zero:(II)V"
+      (
+        (load-param v2)
+        (load-param v5)
+        (if-eqz v5 :obj)
+        (const v0 0)
+        (add-int v1 v0 v2)
+        (goto :test)
+        (:obj)
+        (sget-object "LFoo;.o:Ljava/lang/Object;")
+        (move-result-pseudo-object v0)
+        (:test)
+        (if-eqz v0 :end)
+        (invoke-static () "LFoo;.f:()V")
+        (:end)
+        (return-void)
+      )
+    ))");
+  allocate_and_type_check(method);
+}
+
+// A `const 0` read as a reference in a try region and as an int in its
+// handler, with a wide value and an object parameter live across the throw.
+TEST_F(RegAllocTest, ZeroSharedWithHandler) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.zero:(Ljava/lang/Object;)V"
+      (
+        (load-param-object v3)
+        (const-wide v4 7)
+        (const v0 0)
+        (.try_start c0)
+        (invoke-static (v0) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+        (.try_end c0)
+        (return-void)
+        (.catch (c0))
+        (invoke-static (v0) "LFoo;.takeInt:(I)V")
+        (invoke-static (v4) "LFoo;.takeLong:(J)V")
+        (invoke-static (v3) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+        (return-void)
+      )
+    ))");
+  allocate_and_type_check(method);
+}
+
+// A `const 0` carried around a loop, read as an int in the loop and as null
+// after it.
+TEST_F(RegAllocTest, ZeroCarriedAroundLoop) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.zero:(I)V"
+      (
+        (load-param v1)
+        (const v0 0)
+        (:loop)
+        (invoke-static (v0) "LFoo;.takeInt:(I)V")
+        (add-int/lit v1 v1 -1)
+        (if-nez v1 :loop)
+        (invoke-static (v0) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+        (return-void)
+      )
+    ))");
+  allocate_and_type_check(method);
+}
+
+// A `const 0` that meets the int 5 at one call and a reference at another
+// joins all three definitions into one live range, which needs both kinds of
+// register.
+TEST_F(RegAllocTest, SplitZeroJoiningIntAndReference) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param v1)
+      (load-param v2)
+      (if-eqz v1 :zero)
+      (if-eqz v2 :obj)
+      (const v0 5)
+      (goto :int)
+      (:obj)
+      (sget-object "LFoo;.o:Ljava/lang/Object;")
+      (move-result-pseudo-object v0)
+      (goto :ref)
+      (:zero)
+      (const v0 0)
+      (if-eqz v2 :ref)
+      (:int)
+      (invoke-static (v0) "LFoo;.takeInt:(I)V")
+      (return-void)
+      (:ref)
+      (if-eqz v0 :end)
+      (invoke-static (v0) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+      (:end)
+      (return-void)
+    ))");
+  EXPECT_EQ(renumber_and_split_zero_live_ranges(code.get()), 1);
+  EXPECT_EQ(renumber_and_split_zero_live_ranges(code.get()), 0);
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (load-param v1)
+      (if-eqz v0 :zero)
+      (if-eqz v1 :obj)
+      (const v2 5)
+      (:int)
+      (invoke-static (v2) "LFoo;.takeInt:(I)V")
+      (return-void)
+      (:zero)
+      (const v2 0)
+      (const v3 0)
+      (if-eqz v1 :ref)
+      (goto :int)
+      (:obj)
+      (sget-object "LFoo;.o:Ljava/lang/Object;")
+      (move-result-pseudo-object v3)
+      (:ref)
+      (if-eqz v3 :end)
+      (invoke-static (v3) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+      (:end)
+      (return-void)
+    ))");
+  EXPECT_CODE_EQ(expected_code.get(), code.get());
+}
+
+// A `const 0` read as an int and as a reference and compared with an int:
+// the comparison reads the zero's int register and keeps the int it
+// compares.
+TEST_F(RegAllocTest, SplitZeroComparedWithInt) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param v1)
+      (const v0 0)
+      (invoke-static (v0) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+      (invoke-static (v0) "LFoo;.takeInt:(I)V")
+      (if-eq v1 v0 :yes)
+      (const v2 0)
+      (return v2)
+      (:yes)
+      (const v2 1)
+      (return v2)
+    ))");
+  EXPECT_EQ(renumber_and_split_zero_live_ranges(code.get()), 1);
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (const v1 0)
+      (const v4 0)
+      (invoke-static (v4) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+      (invoke-static (v1) "LFoo;.takeInt:(I)V")
+      (if-eq v0 v1 :yes)
+      (const v2 0)
+      (return v2)
+      (:yes)
+      (const v3 1)
+      (return v3)
+    ))");
+  EXPECT_CODE_EQ(expected_code.get(), code.get());
+}
+
+// A comparison operand reached by an int reads the int register, whatever
+// reaches the other operand: here the result of an `aget-object` from a null
+// array, which verifiers type as null.
+TEST_F(RegAllocTest, SplitZeroComparedWithNullArrayElement) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param v3)
+      (const v0 0)
+      (if-eqz v3 :ref)
+      (if-ltz v3 :join)
+      (const v0 5)
+      (:join)
+      (const v1 0)
+      (aget-object v1 v3)
+      (move-result-pseudo-object v2)
+      (if-eq v2 v0 :yes)
+      (const v4 1)
+      (return v4)
+      (:yes)
+      (const v4 2)
+      (return v4)
+      (:ref)
+      (invoke-static (v0) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+      (return v0)
+    ))");
+  EXPECT_EQ(renumber_and_split_zero_live_ranges(code.get()), 1);
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (const v1 0)
+      (const v6 0)
+      (if-eqz v0 :ref)
+      (if-ltz v0 :join)
+      (const v1 5)
+      (:join)
+      (const v2 0)
+      (aget-object v2 v0)
+      (move-result-pseudo-object v3)
+      (if-eq v3 v1 :yes)
+      (const v4 1)
+      (return v4)
+      (:yes)
+      (const v5 2)
+      (return v5)
+      (:ref)
+      (invoke-static (v6) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+      (return v1)
+    ))");
+  EXPECT_CODE_EQ(expected_code.get(), code.get());
+}
+
+// Live ranges that each have one type stay as they are.
+TEST_F(RegAllocTest, SplitZeroKeepsSingleTypeLiveRanges) {
+  const auto* source = R"(
+    (
+      (const v0 0)
+      (invoke-static (v0) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+      (const v1 0)
+      (move v2 v1)
+      (invoke-static (v2) "LFoo;.takeInt:(I)V")
+      (return-void)
+    ))";
+  auto code = assembler::ircode_from_string(source);
+  EXPECT_EQ(renumber_and_split_zero_live_ranges(code.get()), 0);
+  auto expected_code = assembler::ircode_from_string(source);
+  EXPECT_CODE_EQ(expected_code.get(), code.get());
+}
+
+// An int that is not a zero, read both as an int and as a reference, is code
+// no verifier accepts: its live range keeps its shape.
+TEST_F(RegAllocTest, SplitZeroLeavesNonZeroIntReadAsReference) {
+  const auto* source = R"(
+    (
+      (const v0 5)
+      (invoke-static (v0) "LFoo;.takeInt:(I)V")
+      (invoke-static (v0) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+      (return-void)
+    ))";
+  auto code = assembler::ircode_from_string(source);
+  EXPECT_EQ(renumber_and_split_zero_live_ranges(code.get()), 0);
+  auto expected_code = assembler::ircode_from_string(source);
+  EXPECT_CODE_EQ(expected_code.get(), code.get());
+}
+
+// A move that only copies a zero into a live range read as both kinds
+// becomes a `const 0`, and the zero it copied, now unused, goes away.
+TEST_F(RegAllocTest, TurnZeroCopyIntoConstant) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (move-object v1 v0)
+      (invoke-static (v1 v1) "LFoo;.take:(ILjava/lang/Object;)V")
+      (return-void)
+    ))");
+  code->build_cfg();
+  EXPECT_EQ(turn_zero_copies_into_constants(code->cfg()), 1);
+  EXPECT_EQ(turn_zero_copies_into_constants(code->cfg()), 0);
+  code->clear_cfg();
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (const v1 0)
+      (invoke-static (v1 v1) "LFoo;.take:(ILjava/lang/Object;)V")
+      (return-void)
+    ))");
+  EXPECT_CODE_EQ(expected_code.get(), code.get());
+}
+
+// A chain of copies of a zero ends in a `const 0`, and the copies and the
+// zero it started from, now unread, go away.
+TEST_F(RegAllocTest, TurnZeroCopyChainIntoConstant) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (move-object v1 v0)
+      (move-object v2 v1)
+      (invoke-static (v2 v2) "LFoo;.take:(ILjava/lang/Object;)V")
+      (return-void)
+    ))");
+  code->build_cfg();
+  EXPECT_EQ(turn_zero_copies_into_constants(code->cfg()), 1);
+  code->clear_cfg();
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (const v2 0)
+      (invoke-static (v2 v2) "LFoo;.take:(ILjava/lang/Object;)V")
+      (return-void)
+    ))");
+  EXPECT_CODE_EQ(expected_code.get(), code.get());
+}
+
+// Copies of a zero passed around a loop are zeros too: the move into the
+// live range read both ways becomes a `const 0`, and the zero and the copy
+// that fed it around the loop go away.
+TEST_F(RegAllocTest, TurnZeroCopyAroundLoopIntoConstant) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param v2)
+      (const v0 0)
+      (:loop)
+      (move-object v1 v0)
+      (move-object v0 v1)
+      (if-nez v2 :loop)
+      (invoke-static (v1 v1) "LFoo;.take:(ILjava/lang/Object;)V")
+      (return-void)
+    ))");
+  code->build_cfg();
+  EXPECT_EQ(turn_zero_copies_into_constants(code->cfg()), 1);
+  code->clear_cfg();
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (load-param v2)
+      (:loop)
+      (const v1 0)
+      (if-nez v2 :loop)
+      (invoke-static (v1 v1) "LFoo;.take:(ILjava/lang/Object;)V")
+      (return-void)
+    ))");
+  EXPECT_CODE_EQ(expected_code.get(), code.get());
+}
+
+// A move whose source may hold something other than a zero stays, even when
+// its destination's live range has no single type.
+TEST_F(RegAllocTest, TurnZeroCopyKeepsMoveOfNonZero) {
+  const auto* source = R"(
+    (
+      (load-param v2)
+      (if-eqz v2 :zero)
+      (move v1 v2)
+      (:join)
+      (invoke-static (v1) "LFoo;.takeInt:(I)V")
+      (return-void)
+      (:zero)
+      (const v1 0)
+      (invoke-static (v1) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+      (goto :join)
+    ))";
+  auto code = assembler::ircode_from_string(source);
+  code->build_cfg();
+  EXPECT_EQ(turn_zero_copies_into_constants(code->cfg()), 0);
+  code->clear_cfg();
+  auto expected_code = assembler::ircode_from_string(source);
+  EXPECT_CODE_EQ(expected_code.get(), code.get());
+}
+
+// A `const 0` read as a reference and copied with `move-object` into a
+// register that joins an int.
+TEST_F(RegAllocTest, ZeroCopiedIntoJoinWithInt) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.zero:(I)V"
+      (
+        (load-param v1)
+        (const v0 0)
+        (invoke-static (v0) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+        (if-eqz v1 :other)
+        (move-object v2 v0)
+        (goto :join)
+        (:other)
+        (move v2 v1)
+        (:join)
+        (invoke-static (v2) "LFoo;.takeInt:(I)V")
+        (return-void)
+      )
+    ))");
+  allocate_and_type_check(method);
+}
+
+namespace {
+
+/*
+ * Random methods `LFoo;.<name>:(ILjava/lang/Object;)V` over the registers
+ * v0-v3, with the int argument in v4 and the reference argument in v5, built
+ * from straight code, if-else joins on a null test or a comparison of two
+ * registers, loops and try regions with handlers. Each register holds a zero,
+ * an int, a reference, or a join of these; the generator emits only what the
+ * DEX verifiers accept: an int use reads no reference, a reference use no
+ * int, and a comparison two values of one kind.
+ */
+class ShapeGenerator {
+ public:
+  explicit ShapeGenerator(uint32_t seed) : m_rng(seed) {}
+
+  std::string method(const std::string& name) {
+    m_labels = 0;
+    m_handlers.clear();
+    m_in_try = false;
+    State state(kRegs, 0);
+    std::string body = segment(&state, 0);
+    std::string code = "(method (public static) \"LFoo;." + name +
+                       ":(ILjava/lang/Object;)V\" ((load-param v4) "
+                       "(load-param-object v5) " +
+                       body + " (return-void)";
+    for (const auto& handler : m_handlers) {
+      code += " " + handler;
+    }
+    return code + "))";
+  }
+
+ private:
+  static constexpr int kRegs = 4;
+  enum Content : uint8_t { kZero = 1, kInt = 2, kRef = 4, kUndefined = 8 };
+  using State = std::vector<uint8_t>;
+
+  static State join(const State& a, const State& b) {
+    State out(a.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+      out[i] = a[i] | b[i];
+      if ((a[i] == 0) != (b[i] == 0)) {
+        out[i] |= kUndefined;
+      }
+    }
+    return out;
+  }
+  static bool usable(uint8_t c) {
+    return c != 0 && (c & kUndefined) == 0 &&
+           (c & (kInt | kRef)) != (kInt | kRef);
+  }
+  static bool as_int(uint8_t c) { return usable(c) && (c & kRef) == 0; }
+  static bool as_ref(uint8_t c) { return usable(c) && (c & kInt) == 0; }
+  static std::string reg(int r) { return "v" + std::to_string(r); }
+  int pick(int n) {
+    return std::uniform_int_distribution<int>(0, n - 1)(m_rng);
+  }
+  int pick_reg(const State& state, const std::function<bool(uint8_t)>& ok) {
+    std::vector<int> regs;
+    for (int r = 0; r < kRegs; ++r) {
+      if (ok(state[r])) {
+        regs.push_back(r);
+      }
+    }
+    return regs.empty() ? -1 : regs[pick(static_cast<int>(regs.size()))];
+  }
+
+  std::string segment(State* state, int depth) {
+    std::string code;
+    const int length = 2 + pick(5);
+    for (int i = 0; i < length; ++i) {
+      code += " " + step(state, depth);
+      if (m_in_try) {
+        m_region = join(m_region, *state);
+      }
+    }
+    return code;
+  }
+
+  std::string step(State* state, int depth) {
+    const int r = pick(kRegs);
+    switch (pick(depth < 2 ? 14 : 11)) {
+    case 0:
+    case 1:
+      (*state)[r] = kZero;
+      return "(const " + reg(r) + " 0)";
+    case 2:
+      (*state)[r] = kInt;
+      return "(const " + reg(r) + " 7)";
+    case 3:
+      (*state)[r] = kInt;
+      return "(move " + reg(r) + " v4)";
+    case 4:
+      (*state)[r] = kRef;
+      return "(move-object " + reg(r) + " v5)";
+    case 5: {
+      const int s = pick_reg(*state, as_ref);
+      if (s < 0) {
+        return "";
+      }
+      (*state)[r] = (*state)[s];
+      return "(move-object " + reg(r) + " " + reg(s) + ")";
+    }
+    case 6: {
+      const int s = pick_reg(*state, as_int);
+      if (s < 0) {
+        return "";
+      }
+      if (pick(2) == 0) {
+        (*state)[r] = (*state)[s];
+        return "(move " + reg(r) + " " + reg(s) + ")";
+      }
+      (*state)[r] = kInt;
+      return "(add-int " + reg(r) + " " + reg(s) + " " + reg(s) + ")";
+    }
+    case 7: {
+      const int s = pick_reg(*state, as_int);
+      return s < 0 ? ""
+                   : "(invoke-static (" + reg(s) + ") \"LFoo;.useInt:(I)V\")";
+    }
+    case 8: {
+      const int s = pick_reg(*state, as_ref);
+      return s < 0 ? ""
+                   : "(invoke-static (" + reg(s) +
+                         ") \"LFoo;.useObj:(Ljava/lang/Object;)V\")";
+    }
+    case 9: {
+      const int a = pick_reg(*state, as_int);
+      const int b = pick_reg(*state, as_ref);
+      return a < 0 || b < 0 ? ""
+                            : "(invoke-static (" + reg(a) + " " + reg(b) +
+                                  ") \"LFoo;.useBoth:(ILjava/lang/Object;)V\")";
+    }
+    case 10: {
+      if (m_in_try) {
+        return "";
+      }
+      const auto id = std::to_string(m_labels++);
+      m_region = *state;
+      m_in_try = true;
+      const auto region = segment(state, depth + 1);
+      m_in_try = false;
+      State handler = m_region;
+      m_handlers.push_back("(.catch (c" + id + "))" +
+                           segment(&handler, depth + 1) + " (return-void)");
+      return "(.try_start c" + id + ")" + region + " (.try_end c" + id + ")";
+    }
+    case 11:
+    case 12: {
+      const auto id = std::to_string(m_labels++);
+      std::string condition = "(if-eqz v4 :else" + id + ")";
+      const int kind = pick(3);
+      if (kind == 1) {
+        const int s = pick_reg(*state, usable);
+        if (s >= 0) {
+          condition = "(if-nez " + reg(s) + " :else" + id + ")";
+        }
+      } else if (kind == 2) {
+        const auto ok = pick(2) == 0 ? as_int : as_ref;
+        const int a = pick_reg(*state, ok);
+        const int b = pick_reg(*state, ok);
+        if (a >= 0 && b >= 0) {
+          condition = std::string(pick(2) == 0 ? "(if-eq " : "(if-ne ") +
+                      reg(a) + " " + reg(b) + " :else" + id + ")";
+        }
+      }
+      State other = *state;
+      const auto then_code = segment(state, depth + 1);
+      const auto else_code = segment(&other, depth + 1);
+      *state = join(*state, other);
+      return condition + then_code + " (goto :end" + id + ") (:else" + id +
+             ")" + else_code + " (:end" + id + ")";
+    }
+    default: {
+      const auto id = std::to_string(m_labels++);
+      State head = *state;
+      const std::mt19937 saved = m_rng;
+      const int labels = m_labels;
+      const size_t handlers = m_handlers.size();
+      const State region = m_region;
+      // Regenerate the body from the loop head's state until that state is a
+      // fixpoint, so that the body emitted reads only what reaches it on every
+      // iteration. The join only adds facts, so this terminates.
+      std::string body;
+      for (;;) {
+        m_rng = saved;
+        m_labels = labels;
+        m_handlers.resize(handlers);
+        m_region = region;
+        State end = head;
+        body = segment(&end, depth + 1);
+        auto next = join(head, end);
+        if (next == head) {
+          break;
+        }
+        head = next;
+      }
+      *state = head;
+      return "(:top" + id + ")" + body +
+             " (add-int/lit v4 v4 -1) (if-nez v4 :top" + id + ")";
+    }
+    }
+  }
+
+  std::mt19937 m_rng;
+  int m_labels{0};
+  std::vector<std::string> m_handlers;
+  bool m_in_try{false};
+  State m_region;
+};
+
+} // namespace
+
+// Random shapes of zeros, ints and references, joined across if-else joins,
+// null tests, comparisons, loops and try regions, copied with moves and read
+// by int and reference uses: IRTypeChecker accepts every method,
+// RegAllocPass's allocator allocates it, and IRTypeChecker accepts the result.
+TEST_F(RegAllocTest, ZeroRandomShapesAllocate) {
+  // The input type check accepts a zero read both as an int and as a
+  // reference only with this option.
+  g_redex->polymorphic_zero_constants = true;
+  constexpr int kShapes = 4000;
+  ShapeGenerator generator(/* seed */ 20261205);
+  size_t split_count = 0;
+  size_t copy_count = 0;
+  for (int i = 0; i < kShapes; ++i) {
+    const auto text = generator.method("shape" + std::to_string(i));
+    auto* method = assembler::method_from_string(text);
+    method->get_code()->build_cfg();
+    IRTypeChecker input_checker(method);
+    input_checker.run();
+    ASSERT_TRUE(input_checker.good()) << input_checker.what() << "\n" << text;
+    const auto stats = graph_coloring::allocate({}, method);
+    split_count += stats.split_zero_live_ranges_count;
+    copy_count += stats.zero_copies_turned_into_constants_count;
+    IRTypeChecker checker(method);
+    checker.run();
+    ASSERT_TRUE(checker.good()) << checker.what() << "\n" << text;
+  }
+  // The generator makes live ranges that need both steps.
+  EXPECT_GT(split_count, 0u);
+  EXPECT_GT(copy_count, 0u);
 }

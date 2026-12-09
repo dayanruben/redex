@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <compare>
+
 #include <boost/functional/hash.hpp>
 
 #include "ClassHierarchy.h"
@@ -46,10 +48,11 @@ struct MergerType {
   };
 
   /**
-   * Merged types may have implementation of interfaces that need to be
-   * merged. An InterfaceMethod for a given method retaines the set
-   * of interfaces that define that method and all the implementation
-   * across the methods.
+   * Merged types may have implementations of interface methods that need to
+   * be merged. An InterfaceMethod holds the implementations of one interface
+   * method across the mergeables, and in `overridden_meth` the method the
+   * merged dispatch falls back to for the mergeables that do not implement
+   * it, or nullptr.
    * Example:
    * interface I1 { void m(); }
    * interface I2 { void m(); void f(); }
@@ -57,11 +60,10 @@ struct MergerType {
    * class A implements I1, I2 { void m() {} void f() {} }
    * class B implements I1, I2 { void m() {} void f() {} }
    * The merger will have 2 InterfaceMethod
-   * InterfaceMethod { {I1, I2}, [A.m(), B.m()]}
-   * InterfaceMethod { {I2}, [A.f(), B.f()]}
+   * InterfaceMethod { [A.m(), B.m()] }
+   * InterfaceMethod { [A.f(), B.f()] }
    */
   struct InterfaceMethod {
-    TypeSet interfaces;
     DexMethod* overridden_meth;
     std::vector<DexMethod*> methods;
   };
@@ -137,18 +139,9 @@ struct MergerType {
               float_fields >= other.float_fields);
     }
 
-    /**
-     * Comparator
-     */
-    bool operator==(const Shape& other) const {
-      return (string_fields == other.string_fields &&
-              reference_fields == other.reference_fields &&
-              bool_fields == other.bool_fields &&
-              int_fields == other.int_fields &&
-              long_fields == other.long_fields &&
-              double_fields == other.double_fields &&
-              float_fields == other.float_fields);
-    }
+    // Compares the field counts in declaration order.
+    bool operator==(const Shape& other) const = default;
+    auto operator<=>(const Shape& other) const = default;
 
     std::string to_string() const;
 
@@ -158,70 +151,26 @@ struct MergerType {
     }
   };
 
-  // std::map comparator function
-  struct ShapeComp {
-    bool operator()(const Shape& left, const Shape& right) const {
-      if (left.string_fields < right.string_fields) {
-        return true;
-      }
-      if (left.string_fields > right.string_fields) {
-        return false;
-      }
-      if (left.reference_fields < right.reference_fields) {
-        return true;
-      }
-      if (left.reference_fields > right.reference_fields) {
-        return false;
-      }
-      if (left.bool_fields < right.bool_fields) {
-        return true;
-      }
-      if (left.bool_fields > right.bool_fields) {
-        return false;
-      }
-      if (left.int_fields < right.int_fields) {
-        return true;
-      }
-      if (left.int_fields > right.int_fields) {
-        return false;
-      }
-      if (left.long_fields < right.long_fields) {
-        return true;
-      }
-      if (left.long_fields > right.long_fields) {
-        return false;
-      }
-      if (left.double_fields < right.double_fields) {
-        return true;
-      }
-      if (left.double_fields > right.double_fields) {
-        return false;
-      }
-      if (left.float_fields < right.float_fields) {
-        return true;
-      }
-      return false;
-    }
-  };
-
   using InterfaceGroups = std::map<TypeSet, TypeSet>;
   struct ShapeHierarchy {
     TypeSet types;
     InterfaceGroups groups;
   };
-  using ShapeCollector =
-      std::map<MergerType::Shape, ShapeHierarchy, MergerType::ShapeComp>;
+  using ShapeCollector = std::map<MergerType::Shape, ShapeHierarchy>;
 
   // The DexType behind this MergerType. The type may or may not be
   // backed by a DexClass already
   const DexType* type;
+  // The superclass and the interfaces of the class to create. Set on the
+  // mergers of a built Model.
+  const DexType* super_type{nullptr};
+  TypeSet interfaces;
   // Suggested dex to store the merger class.
   std::optional<size_t> dex_id;
   // The set of mergeable types. Those are effectively the types that
-  // will be erased.
-  // Notice: a merger may be defined that does not have any mergeable types
-  // and only needed to split the set of classes into a more manageable
-  // hierarchy
+  // will be erased. A merger of a built Model has at least two. While it
+  // builds the Model, ModelBuilder also keeps a merger without mergeable
+  // types (a dummy merger) for each type it builds shapes below.
   TypeSet mergeables;
   // The Shape of this merger if any
   Shape shape;
@@ -242,11 +191,6 @@ struct MergerType {
   // TODO: make order based on field position if a proper annotation is
   // defined
   FieldsMap field_map;
-  // if this was created while "shaping" the model
-  bool from_shape{false};
-  // a dummy merger is used only for analysis sake but makes no
-  // change to the underlying type
-  bool dummy{false};
   // The list of dmethods for this merger.
   // If the merger is backed by a DexClass this list will contain the
   // methods of that class too
@@ -285,12 +229,6 @@ struct MergerType {
   std::vector<InterfaceMethod> intfs_methods;
   // InterDex subgroup id, if any.
   std::optional<InterdexSubgroupIdx> interdex_subgroup;
-
-  /**
-   * Return whether this MergerType is a shape or not.
-   * Notice that s shape may have no fields.
-   */
-  bool is_shape() const { return from_shape; }
 
   /**
    * Return the number of fields for this merger.
@@ -384,6 +322,8 @@ struct MergerType {
 
   bool has_fields() const { return !field_map.empty(); }
 };
+
+using MergerToMethods = std::map<const MergerType*, std::vector<DexMethod*>>;
 
 } // namespace class_merging
 

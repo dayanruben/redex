@@ -95,8 +95,11 @@ bool is_tolerable_instrumentation_invoke(
 }
 
 // R inner classes are expected to simply set up static final fields of the
-// class. There should be no invokes, but a class might dereference fields from
-// other classes (which should be fine).
+// class. There should be no invokes. A static field access, new-instance or
+// init-class may start another class's initializer; analyze_clinit treats the
+// arrays of this class as unknown when that initializer may access a field of
+// this class that may already hold an array the class stored, and otherwise
+// forgets the fields that the initializer may read or write.
 bool valid_r_class_clinit(const DexMethod* clinit,
                           const ResourceConfig& global_resources_config) {
   const auto* const code = clinit->get_code();
@@ -357,19 +360,34 @@ ReadInitializers get_initializers_of_r_classes_read_by(
   return result;
 }
 
+// Whether the <clinit> of `cls` has an instruction that may start other class
+// initializers.
+bool may_start_other_clinits(const DexClass* cls) {
+  const auto* clinit = cls->get_clinit();
+  if (clinit == nullptr || clinit->get_code() == nullptr) {
+    return false;
+  }
+  auto iterable = cfg::ConstInstructionIterable(clinit->get_code()->cfg());
+  return std::any_of(iterable.begin(), iterable.end(), [&](const auto& mie) {
+    return !get_clinits_run_by(clinit, mie.insn).empty();
+  });
+}
+
 // For a method: the R class <clinit>s that running it may run, and whether it
 // may run unknown code, which may run any of them. Calls follow every method a
 // virtual call may run (the overrides of its callee, and its resolution on
 // each app class it may be called on) and every <clinit> an instruction
-// starts. Code outside the app, native code, a call a class created at run
-// time may serve, and dispatch that depends on types missing from the input
-// count as unknown, since they may call back into the app, and so does a
-// method excluded from optimization, whose code at run time may differ from
-// its code here. The call sites of a method are found when it is reached, and
-// summaries are shared per strongly connected group of methods.
+// starts. The following count as unknown, since they may call back into the
+// app: code in a class that is not part of the app, native code, a call that a
+// class created at run time may serve, and dispatch that depends on types
+// missing from the input. So does a method excluded from optimization, whose
+// code at run time may differ from its code here. The call sites of a method
+// are found when it is reached, and summaries are shared per strongly connected
+// group of methods.
 //
-// Deliberately more conservative than StaticFieldReadAnalysis's reach model:
-// every call into code outside the app counts as unknown here.
+// Deliberately more conservative than StaticFieldAccessAnalysis's reach
+// model: every call into a class that is not part of the app counts as
+// unknown here.
 // Unifying the two models is T300575684.
 class InitializerReach {
  public:
@@ -433,7 +451,7 @@ InitializerReach::Edges InitializerReach::compute_edges(
     const DexMethod* method) {
   Edges edges;
   if (method->is_external()) {
-    edges.unknown = show(method) + " is outside the app";
+    edges.unknown = show(method) + " is external";
     return edges;
   }
   if (method->rstate.no_optimizations()) {
@@ -617,7 +635,10 @@ using ArrayAnalyzer = InstructionAnalyzerCombiner<cp::ClinitFieldAnalyzer,
                                                   cp::PrimitiveAnalyzer>;
 
 std::optional<FieldArrayValues> RClassReader::analyze_clinit(
-    DexClass* cls, const FieldArrayValues& known_field_values) const {
+    DexClass* cls,
+    const FieldArrayValues& known_field_values,
+    const cp::StaticFieldAccessAnalysis::ClinitAccesses& started_accesses)
+    const {
   FieldArrayValues values;
   auto* clinit = cls->get_clinit();
   if (clinit == nullptr) {
@@ -636,9 +657,91 @@ std::optional<FieldArrayValues> RClassReader::analyze_clinit(
         cls, std::string(reason) + ", stored by " + show(store));
   };
 
+  // Code that an instruction starts may observe or change an array that the
+  // clinit stored before, and the arrays are rewritten at every store with the
+  // values they hold at the end. So if the started initializers may access a
+  // field of the class that holds an array and that the clinit may have stored
+  // by then, its arrays are unknown.
+  std::vector<std::pair<cfg::Block*, const IRInstruction*>> array_stores;
+  for (auto* block : cfg.blocks()) {
+    for (const auto& mie : InstructionIterable(block)) {
+      if (mie.insn->opcode() == OPCODE_SPUT_OBJECT &&
+          mie.insn->get_field()->get_class() == cls->get_type()) {
+        array_stores.emplace_back(block, mie.insn);
+      }
+    }
+  }
+  // Whether the clinit may store `field` (any field if it is nullptr) before
+  // it runs `insn` in `block`; `reaching` holds the blocks from which `block`
+  // is reachable along at least one edge.
+  auto may_be_stored_before = [&](const DexFieldRef* field, cfg::Block* block,
+                                  const IRInstruction* insn,
+                                  const UnorderedSet<cfg::Block*>& reaching) {
+    for (const auto& [store_block, store] : array_stores) {
+      if (field != nullptr && store->get_field() != field) {
+        continue;
+      }
+      if (reaching.count(store_block) != 0) {
+        return true;
+      }
+      if (store_block == block) {
+        for (const auto& mie : InstructionIterable(block)) {
+          if (mie.insn == store) {
+            return true;
+          }
+          if (mie.insn == insn) {
+            break;
+          }
+        }
+        // Otherwise the store follows insn in its block and runs before it
+        // only around a loop, which `reaching` covers.
+      }
+    }
+    return false;
+  };
+  // A call has no entry in `started_accesses`, so it counts as accessing every
+  // field; R class initializers make no calls but tolerated instrumentation
+  // calls (valid_r_class_clinit). A call that starts no initializer is not
+  // checked here, although the code it runs may read an array that the
+  // clinit stored before it: when the clinit stores the field again after
+  // the call, rewriting every store with the field's contents at the end
+  // changes what that code reads. That gap is in the rewrite, not in this
+  // check.
+  for (auto* block : cfg.blocks()) {
+    Lazy<UnorderedSet<cfg::Block*>> reaching(
+        [block] { return cfg::ControlFlowGraph::blocks_reaching({block}); });
+    for (const auto& mie : InstructionIterable(block)) {
+      if (get_clinits_run_by(clinit, mie.insn).empty()) {
+        continue;
+      }
+      auto it = started_accesses.find(mie.insn);
+      bool may_access_stored_array =
+          it == started_accesses.end() || it->second.is_top()
+              ? may_be_stored_before(nullptr, block, mie.insn, *reaching)
+              : std::any_of(it->second.elements().begin(),
+                            it->second.elements().end(),
+                            [&](const DexField* field) {
+                              // A primitive field holds no array;
+                              // ClinitFieldAnalyzer forgets its value at this
+                              // instruction.
+                              return !type::is_primitive(field->get_type()) &&
+                                     may_be_stored_before(field, block,
+                                                          mie.insn, *reaching);
+                            });
+      if (may_access_stored_array) {
+        return report_unknown_array(
+            cls, "the class initializers that " + show(mie.insn) +
+                     " starts may access an array that " + show(cls) +
+                     " stored before");
+      }
+    }
+  }
+
   cp::intraprocedural::FixpointIterator intra_cp(
-      cfg, ArrayAnalyzer(cp::ClinitFieldAnalyzerState(cls->get_type()), nullptr,
-                         nullptr, nullptr));
+      cfg,
+      ArrayAnalyzer(cp::ClinitFieldAnalyzerState(cls->get_type(), nullptr,
+                                                 nullptr, &started_accesses),
+                    nullptr, nullptr, nullptr));
   intra_cp.run(ConstantEnvironment());
 
   Lazy<live_range::UseDefChains> udchain(
@@ -799,8 +902,8 @@ std::optional<RClassArrayValues> RClassReader::analyze_r_class_arrays(
   // through a method handle, is not seen by the analysis of that <clinit>.
   // `get_static_fields_written_outside_clinit` counts only static put
   // instructions, so a field that any method handle names, even a static-get
-  // handle, counts too: code outside the app may use the handle, as through
-  // reflection.
+  // handle, counts too: code in a class that is not part of the app may use
+  // the handle, as through reflection.
   const auto written_outside_clinit =
       cp::get_static_fields_written_outside_clinit(scope);
   const auto method_handle_pins = method::gather_method_handle_pins(scope);
@@ -825,9 +928,25 @@ std::optional<RClassArrayValues> RClassReader::analyze_r_class_arrays(
   RClassArrayValues class_states;
   // State of all R class fields before remapping
   FieldArrayValues all_field_values;
+  // Only a <clinit> that may start other class initializers needs to know
+  // what they access, and the R classes that aapt generates start none, so the
+  // graph and the analysis are built on first need. The override graph is
+  // built only if the code they reach makes a call that needs it.
+  std::optional<call_graph::Graph> access_graph;
+  std::optional<cp::StaticFieldAccessAnalysis> access_analysis;
   for (auto* cls : clinit_order.ordered) {
     TRACE(OPTRES, 3, "analyze_r_class_arrays, considering class %s", SHOW(cls));
-    auto values = analyze_clinit(cls, all_field_values);
+    cp::StaticFieldAccessAnalysis::ClinitAccesses clinit_accesses;
+    if (may_start_other_clinits(cls)) {
+      if (!access_analysis) {
+        access_graph.emplace(
+            cp::ClassInitStrategy(get_override_graph, scope, r_classes));
+        access_analysis.emplace(*access_graph, get_override_graph,
+                                UnorderedSet<std::string>());
+      }
+      clinit_accesses = access_analysis->analyze_started_clinit_accesses(cls);
+    }
+    auto values = analyze_clinit(cls, all_field_values, clinit_accesses);
     if (!values) {
       return std::nullopt;
     }

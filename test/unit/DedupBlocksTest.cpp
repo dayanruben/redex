@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 #include <utility>
 
+#include "CppUtil.h"
 #include "Creators.h"
 #include "DedupBlocks.h"
 #include "DexAsm.h"
@@ -2471,6 +2472,56 @@ TEST_F(DedupBlocksTest, DedupMergesSourceBlockCountsBySum) {
   EXPECT_FLOAT_EQ(sb->get_val(0).value_or(-1.0f), 13.0f); // SUM, not MAX (10)
 }
 
+// With `disable_violation_fixes` set, the fold keeps the MAX (10) of the merged
+// duplicates, as it did before it summed them.
+TEST_F(DedupBlocksTest, DedupMergesSourceBlockCountsByMaxWithFixesDisabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto input_code = assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (if-eqz v0 :left)
+      (goto :right)
+      (:left)
+      (const v1 1)
+      (goto :middle)
+      (:right)
+      (const v1 1)
+      (:middle)
+      (return-void)
+    )
+  )");
+  auto* method = get_fresh_method("DedupMergesSourceBlockCountsByMax");
+  method->set_deobfuscated_name(show(method));
+  method->set_code(std::move(input_code));
+  auto* code = method->get_code();
+  code->build_cfg();
+  auto& cfg = code->cfg();
+
+  auto arms = v1_defining_blocks(cfg);
+  ASSERT_EQ(arms.size(), 2u);
+  std::sort(arms.begin(), arms.end(),
+            [](cfg::Block* a, cfg::Block* b) { return a->id() < b->id(); });
+  const std::array<float, 2> vals = {10.0f, 3.0f};
+  for (size_t i = 0; i < 2; i++) {
+    auto sb = std::make_unique<SourceBlock>(
+        method->get_deobfuscated_name_or_null(), arms[i]->id(),
+        std::vector<SourceBlock::Val>{SourceBlock::Val(vals[i], 100.0f)});
+    source_blocks::impl::BlockAccessor::push_source_block(arms[i],
+                                                          std::move(sb));
+  }
+
+  dedup_blocks_impl::Config config;
+  dedup_blocks_impl::DedupBlocks impl(&config, method);
+  impl.run();
+
+  auto survivors = v1_defining_blocks(cfg);
+  ASSERT_EQ(survivors.size(), 1u);
+  auto* sb = source_blocks::get_first_source_block(survivors[0]);
+  ASSERT_NE(sb, nullptr);
+  EXPECT_FLOAT_EQ(sb->get_val(0).value_or(-1.0f), 10.0f);
+}
+
 // Binary-NFC: on today's 0/1 data the same merge preserves support (`add>0` iff
 // `max>0`) -- the merged arm stays covered and no surviving SB is zeroed.
 TEST_F(DedupBlocksTest, DedupSourceBlockMergeIsBinaryNfc) {
@@ -3161,4 +3212,208 @@ TEST_F(DedupBlocksTest, invokePolymorphicWithDifferentCallSitePrototypes) {
     calls += mie.insn->opcode() == OPCODE_INVOKE_POLYMORPHIC ? 1 : 0;
   }
   EXPECT_EQ(calls, 2);
+}
+
+// One arm compares an int with zero, the other zero with a reference. Each
+// register joins to a type usable in an `if`, but the merged `if-eq` would
+// compare an int with a reference, which the verifier rejects.
+TEST_F(DedupBlocksTest, dontMergeIfEqComparingIntWithReference) {
+  DexMethod* method =
+      get_fresh_method("dontMergeIfEqComparingIntWithReference");
+
+  const auto* str = R"(
+    (
+      (sget "LFoo;.i:I")
+      (move-result-pseudo v2)
+      (sget-object "LFoo;.o:Ljava/lang/Object;")
+      (move-result-pseudo-object v3)
+      (if-eqz v2 :armB)
+      (move v0 v2)
+      (const v1 0)
+      (if-eq v0 v1 :yes)
+      (:no)
+      (return-void)
+      (:armB)
+      (const v0 0)
+      (move-object v1 v3)
+      (if-eq v0 v1 :yes)
+      (goto :no)
+      (:yes)
+      (invoke-static () "LFoo;.yes:()V")
+      (goto :no)
+    )
+  )";
+  method->set_code(assembler::ircode_from_string(str));
+
+  run_dedup_blocks();
+
+  auto expected_code = assembler::ircode_from_string(str);
+  EXPECT_CODE_EQ(expected_code.get(), method->get_code());
+}
+
+// As above, with each arm also passing its zero to a call: as an int in one
+// arm, as a reference in the other. The per-register checks keep these blocks
+// apart already, before the replay of the merged block.
+TEST_F(DedupBlocksTest, dontMergeIfEqComparingIntWithReferenceAfterUses) {
+  DexMethod* method =
+      get_fresh_method("dontMergeIfEqComparingIntWithReferenceAfterUses");
+
+  const auto* str = R"(
+    (
+      (sget "LFoo;.i:I")
+      (move-result-pseudo v2)
+      (sget-object "LFoo;.o:Ljava/lang/Object;")
+      (move-result-pseudo-object v3)
+      (if-eqz v2 :armB)
+      (move v0 v2)
+      (const v1 0)
+      (invoke-static (v1) "LFoo;.auditInt:(I)V")
+      (if-eq v0 v1 :yes)
+      (:no)
+      (return-void)
+      (:armB)
+      (const v0 0)
+      (move-object v1 v3)
+      (invoke-static (v0) "LFoo;.auditObj:(Ljava/lang/Object;)V")
+      (if-eq v0 v1 :yes)
+      (goto :no)
+      (:yes)
+      (invoke-static () "LFoo;.yes:()V")
+      (goto :no)
+    )
+  )";
+  method->set_code(assembler::ircode_from_string(str));
+
+  run_dedup_blocks();
+
+  auto expected_code = assembler::ircode_from_string(str);
+  EXPECT_CODE_EQ(expected_code.get(), method->get_code());
+}
+
+// As above, but the merged block defines v1 by `move v1, v4`, where v4 is an
+// int in one arm and zero in the other.
+TEST_F(DedupBlocksTest, dontMergeIfEqComparingIntWithReferenceDefinedInBlock) {
+  DexMethod* method =
+      get_fresh_method("dontMergeIfEqComparingIntWithReferenceDefinedInBlock");
+
+  const auto* str = R"(
+    (
+      (sget "LFoo;.i:I")
+      (move-result-pseudo v2)
+      (sget-object "LFoo;.o:Ljava/lang/Object;")
+      (move-result-pseudo-object v3)
+      (if-eqz v2 :armB)
+      (const v0 0)
+      (move v4 v2)
+      (move v1 v4)
+      (if-eq v0 v1 :yes)
+      (:no)
+      (return-void)
+      (:armB)
+      (move-object v0 v3)
+      (const v4 0)
+      (move v1 v4)
+      (if-eq v0 v1 :yes)
+      (goto :no)
+      (:yes)
+      (invoke-static () "LFoo;.yes:()V")
+      (goto :no)
+    )
+  )";
+  method->set_code(assembler::ircode_from_string(str));
+
+  run_dedup_blocks();
+
+  auto expected_code = assembler::ircode_from_string(str);
+  EXPECT_CODE_EQ(expected_code.get(), method->get_code());
+}
+
+// v4 is an int in one arm and a float in the other, and the shared tail
+// copies it with `move`. Each arm verifies; a merged `move` of the int/float
+// merge does not. The replay of the merged block does not refuse it, since it
+// reads v4 loosely; the per-register check on v4 does.
+TEST_F(DedupBlocksTest, dontMergeMoveOfIntOrFloat) {
+  DexMethod* method = get_fresh_method("dontMergeMoveOfIntOrFloat");
+
+  const auto* str = R"(
+    (
+      (sget "LFoo;.i:I")
+      (move-result-pseudo v2)
+      (if-eqz v2 :armB)
+      (sget "LFoo;.a:I")
+      (move-result-pseudo v4)
+      (move v0 v4)
+      (invoke-static () "LFoo;.c:()V")
+      (:end)
+      (return-void)
+      (:armB)
+      (sget "LFoo;.b:F")
+      (move-result-pseudo v4)
+      (move v0 v4)
+      (invoke-static () "LFoo;.c:()V")
+      (goto :end)
+    )
+  )";
+  method->set_code(assembler::ircode_from_string(str));
+
+  run_dedup_blocks();
+
+  auto expected_code = assembler::ircode_from_string(str);
+  EXPECT_CODE_EQ(expected_code.get(), method->get_code());
+}
+
+// Control: both arms compare two ints, so the `if-eq` blocks merge.
+TEST_F(DedupBlocksTest, mergeIfEqComparingInts) {
+  DexMethod* method = get_fresh_method("mergeIfEqComparingInts");
+
+  const auto* str = R"(
+    (
+      (sget "LFoo;.i:I")
+      (move-result-pseudo v2)
+      (sget "LFoo;.j:I")
+      (move-result-pseudo v3)
+      (if-eqz v2 :armB)
+      (move v0 v2)
+      (const v1 0)
+      (if-eq v0 v1 :yes)
+      (:no)
+      (return-void)
+      (:armB)
+      (const v0 0)
+      (move v1 v3)
+      (if-eq v0 v1 :yes)
+      (goto :no)
+      (:yes)
+      (invoke-static () "LFoo;.yes:()V")
+      (goto :no)
+    )
+  )";
+  method->set_code(assembler::ircode_from_string(str));
+
+  run_dedup_blocks();
+
+  const auto* expected_str = R"(
+    (
+      (sget "LFoo;.i:I")
+      (move-result-pseudo v2)
+      (sget "LFoo;.j:I")
+      (move-result-pseudo v3)
+      (if-eqz v2 :armB)
+      (move v0 v2)
+      (const v1 0)
+      (:cmp)
+      (if-eq v0 v1 :yes)
+      (:no)
+      (return-void)
+      (:yes)
+      (invoke-static () "LFoo;.yes:()V")
+      (goto :no)
+      (:armB)
+      (const v0 0)
+      (move v1 v3)
+      (goto :cmp)
+    )
+  )";
+  auto expected_code = assembler::ircode_from_string(expected_str);
+  EXPECT_CODE_EQ(expected_code.get(), method->get_code());
 }

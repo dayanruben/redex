@@ -60,6 +60,7 @@ check_PROGRAMS = \
     class_merging_default_method_test \
     class_merging_fields_test \
     class_merging_hot_cold_grouping_test \
+    class_merging_instance_of_test \
     class_merging_method_handle_test \
     class_merging_models_test \
     class_merging_relaxed_init_test \
@@ -257,6 +258,7 @@ check_PROGRAMS = \
     split_net_saving_test \
     synthetic_block_counts_test \
     split_huge_switch_test \
+    static_field_access_analysis_test \
     static_field_dependency_graph_test \
     static_relo_v2_test \
     stringbuilder_append_chain_test \
@@ -394,6 +396,9 @@ class_merging_fields_test_SOURCES = \
 
 class_merging_hot_cold_grouping_test_SOURCES = \
     ClassMergingHotColdGroupingTest.cpp ScopeHelper.cpp
+
+class_merging_instance_of_test_SOURCES = \
+    ClassMergingInstanceOfTest.cpp ScopeHelper.cpp
 
 class_merging_method_handle_test_SOURCES = \
     ClassMergingMethodHandleTest.cpp ScopeHelper.cpp \
@@ -885,6 +890,8 @@ split_net_saving_test_SOURCES = SplitNetSavingTest.cpp
 synthetic_block_counts_test_SOURCES = SyntheticBlockCountsTest.cpp
 
 split_huge_switch_test_SOURCES = SplitHugeSwitchTest.cpp
+
+static_field_access_analysis_test_SOURCES = constant-propagation/StaticFieldAccessAnalysisTest.cpp
 
 static_field_dependency_graph_test_SOURCES = StaticFieldDependencyGraphTest.cpp
 

@@ -401,13 +401,15 @@ struct References {
   // type may select are targets, and the method's own class allows them all.
   UnorderedMap<const DexMethod*, UnorderedSet<const DexType*>>
       base_invoke_virtual_targets_if_class_instantiable;
-  // Whether some virtual or interface call gathered here may run a method
-  // outside the program, which may return. The maps above hold the program
-  // methods such a call may run (type-aware RemoveUnreachable fills them only
-  // for calls that method handles make).
+  // Whether some virtual or interface call gathered here may run a method that
+  // the program does not define (of a class that is not part of the program,
+  // or of a class created at run time, such as a `Proxy`), and that method may
+  // return. The maps above hold the program methods such a call may run
+  // (type-aware RemoveUnreachable fills them only for calls that method handles
+  // make).
   bool unknown_invoke_virtual_targets{false};
   // Whether an invoke-super's target is unknown, so that it may run a method
-  // outside the program; the program methods it may run are in
+  // that the program does not define; the program methods it may run are in
   // invoke_super_targets.
   bool unknown_invoke_super_target{false};
   UnorderedSet<const DexClass*> classes_dynamically_referenced;
@@ -557,9 +559,10 @@ using TransitiveClosureMarkerWorkerState = sparta::WorkerState<ReachableObject>;
 
 /*
  * The first method with the reference's name and proto that a depth-first walk
- * of `cls`, its superclasses and its interfaces finds, skipping undefined
- * types. It can be a method the call does not run, and it never answers that
- * the target is unknown: nullptr only means the walk found nothing.
+ * of `cls`, its superclasses and its interfaces finds, skipping types missing
+ * from the input. It can be a method the call does not run, and it never
+ * answers that the target is unknown: nullptr only means the walk found
+ * nothing.
  */
 const DexMethod* resolve_without_context(const DexMethodRef* method,
                                          const DexClass* cls);

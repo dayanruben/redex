@@ -13,10 +13,12 @@
 
 #include "AnnoUtils.h"
 #include "ApproximateShapeMerging.h"
+#include "ClassHierarchy.h"
 #include "ConfigFiles.h"
 #include "ControlFlow.h"
 #include "Debug.h"
 #include "DexVersion.h"
+#include "HotColdGrouping.h"
 #include "MergeabilityCheck.h"
 #include "MergingStrategies.h"
 #include "MethodUtil.h"
@@ -24,6 +26,7 @@
 #include "RefChecker.h"
 #include "Resolver.h"
 #include "Show.h"
+#include "Trace.h"
 
 using namespace class_merging;
 
@@ -72,38 +75,6 @@ void load_generated_types(const ModelSpec& spec,
     for (auto* const type : scope) {
       if (has_any_annotation(type, spec.gen_annos)) {
         generated.insert(type->get_type());
-      }
-    }
-  }
-}
-
-/**
- * Return true if 'left' is a subset of 'right'.
- * That is every element in left is in right as well.
- */
-template <class Set>
-bool is_subset(const Set& left, const Set& right) {
-  for (const auto& el : left) {
-    if (right.count(el) == 0) {
-      return false;
-    }
-  }
-  return true;
-}
-
-void print_interface_maps(const TypeToTypeSet& intf_to_classes,
-                          const ConstTypeHashSet& types) {
-  auto intfs = unordered_to_ordered_keys(
-      intf_to_classes, [&](const DexType* first, const DexType* second) {
-        return intf_to_classes.at(first).size() <
-               intf_to_classes.at(second).size();
-      });
-  for (const auto& intf : intfs) {
-    const auto& classes = intf_to_classes.at(intf);
-    TRACE(CLMG, 8, "- interface %s -> %zu", SHOW(intf), classes.size());
-    if (classes.size() <= 5) {
-      for (const auto& cls : classes) {
-        TRACE(CLMG, 8, "\t-(%zu) %s", types.count(cls), SHOW(cls));
       }
     }
   }
@@ -221,48 +192,325 @@ std::vector<const DexMethod*> get_overridden_default_methods(
 
 } // namespace
 
-const TypeSet Model::empty_set = TypeSet();
+namespace class_merging {
 
-Model::Model(const Scope& scope,
-             const DexStoresVector& stores,
-             ConfigFiles& conf,
-             const ModelSpec& spec,
-             const TypeSystem& type_system,
-             const virtual_scope::VirtualScopes& vscopes,
-             const RefChecker& refchecker,
-             int32_t input_dex_version)
-    : m_spec(spec),
+/**
+ * Builds a Model in place. Model::build_model creates the Model with its spec
+ * and runs build(), which fills in the rest. The builder holds the inputs and
+ * the state that only the build needs.
+ */
+class ModelBuilder {
+ public:
+  ModelBuilder(Model& model,
+               const Scope& scope,
+               const DexStoresVector& stores,
+               ConfigFiles& conf,
+               const TypeSystem& type_system,
+               const virtual_scope::VirtualScopes& vscopes,
+               const RefChecker& refchecker,
+               int32_t input_dex_version);
+  ModelBuilder(const ModelBuilder&) = delete;
+  ModelBuilder& operator=(const ModelBuilder&) = delete;
+
+  void build();
+
+ private:
+  // The Model being built, and the parts of it that the phases fill in.
+  Model& m_model;
+  const ModelSpec& m_spec;
+  ModelStats& m_stats;
+  RelaxedInitsByType& m_relaxed_inits;
+
+  // the roots (base types) for the model
+  std::vector<MergerType*> m_roots;
+  // the new generated class hierarchy during analysis.
+  // Types are not changed during analysis and m_hierarchy represents
+  // the class hierarchy as known to the analysis and what the final
+  // hierarchy will be
+  ClassHierarchy m_hierarchy;
+  // child to parent relationship of types in the model.
+  // Because nothing is changed during analysis DexClass::get_super_class()
+  // may not have the correct relationship
+  UnorderedMap<const DexType*, const DexType*> m_parents;
+  // class to interfaces map as known to the analysis
+  TypeToTypeSet m_class_to_intfs;
+  // type to merger map
+  UnorderedMap<const DexType*, MergerType> m_mergers;
+
+  // Types excluded by the ModelSpec.exclude_types
+  TypeSet m_excluded;
+  // The set of non mergeables types. Those are types that are not
+  // erasable for whatever reason
+  TypeSet m_non_mergeables;
+
+  const TypeSystem& m_type_system;
+  // Built once per pass and shared across all ModelSpecs (like m_type_system),
+  // so every spec reads the same pre-merge scope.
+  const virtual_scope::VirtualScopes& m_vscopes;
+  const RefChecker& m_ref_checker;
+  // Methods the baseline profile marks hot; only built for hot/cold grouping.
+  UnorderedSet<const DexMethod*> m_hot_methods;
+
+  // Number of merger type names built for each shape in this model.
+  std::map<MergerType::Shape, size_t> m_shape_to_count;
+  // Cache of the mergeable hashes looked up by the matching Shape. We use this
+  // cache to detect potential hash collisions.
+  UnorderedMap<MergerType::Shape, UnorderedSet<size_t>> m_shape_hash_cache;
+
+  const Scope& m_scope;
+  ConfigFiles& m_conf;
+  const XDexRefs m_x_dex;
+  const int32_t m_input_dex_version;
+
+  // Cache for distribute_virtual_methods: VirtualScope* -> (class -> method),
+  // avoiding a full re-scan of a scope's methods. Keys reference the
+  // VirtualScopes owned by the collect_methods() run, so this is threaded as a
+  // local through the recursion (NOT model state) -- it must not outlive that
+  // VirtualScopes.
+  using ScopeClassMethodMap =
+      UnorderedMap<const virtual_scope::VirtualScope*,
+                   UnorderedMap<const DexType*, DexMethod*>>;
+
+  void init();
+
+  void build_hierarchy(const TypeSet& roots);
+  void build_interface_map(const DexType* type, TypeSet implemented);
+  MergerType* build_mergers(const DexType* root);
+  void exclude_types(const ConstTypeHashSet& exclude_types);
+  bool is_excluded(const DexType* type) const;
+
+  // MergerType creator helpers
+  MergerType& create_dummy_merger(const DexType* type);
+  void create_dummy_mergers_if_children(const DexType* type);
+  MergerType& create_merger_shape(const DexType* shape_type,
+                                  const MergerType::Shape& shape,
+                                  const DexType* parent,
+                                  const TypeSet& intfs,
+                                  const std::vector<const DexType*>& classes);
+  void create_merger_helper(
+      const DexType* merger_type,
+      const MergerType::Shape& shape,
+      const TypeSet& intf_set,
+      const std::optional<size_t>& dex_id,
+      const ConstTypeVector& group_values,
+      const std::optional<InterdexSubgroupIdx>& interdex_subgroup_idx,
+      const InterdexSubgroupIdx subgroup_idx);
+  void create_mergers_helper(
+      const DexType* merger_type,
+      const MergerType::Shape& shape,
+      const TypeSet& intf_set,
+      const std::optional<size_t>& dex_id,
+      const TypeSet& group_values,
+      const strategy::Strategy strategy,
+      const std::optional<InterdexSubgroupIdx>& interdex_subgroup_idx,
+      const std::optional<size_t>& max_mergeables_count,
+      size_t min_mergeables_count);
+
+  // Before dex 037, splits `types` into parts whose mergeables override the
+  // same interface default methods, and drops parts below the min count.
+  std::vector<TypeSet> split_by_overridden_default_methods(
+      const TypeSet& types);
+
+  // Hot/cold grouping layer: splits `group_values` into hot and cold
+  // mergeables when enabled, then applies the merging strategy to each part.
+  void create_hot_cold_mergers(
+      const DexType* merger_type,
+      const MergerType::Shape& shape,
+      const TypeSet& intf_set,
+      const std::optional<size_t>& dex_id,
+      const TypeSet& group_values,
+      const std::optional<InterdexSubgroupIdx>& interdex_subgroup_idx);
+
+  // make shapes out of the model classes
+  void shape_model();
+  void shape_merger(const MergerType& root, MergerType::ShapeCollector& shapes);
+  void approximate_shapes(MergerType::ShapeCollector& shapes);
+  void break_by_interface(const MergerType& merger,
+                          const MergerType::Shape& shape,
+                          MergerType::ShapeHierarchy& hier);
+  void flatten_shapes(const InterDexGrouping& interdex_grouping,
+                      const MergerType& merger,
+                      MergerType::ShapeCollector& shapes);
+  TypeGroupByDex group_per_dex(const TypeSet& types, const ModelSpec& spec);
+
+  void map_fields(MergerType& merger,
+                  const std::vector<const DexType*>& classes);
+
+  // collect and distribute methods across MergerTypes
+  void collect_methods();
+  void add_virtual_scope(MergerType& merger,
+                         const virtual_scope::VirtualScope& virt_scope);
+  void add_interface_scope(MergerType& merger,
+                           const virtual_scope::VirtualScope& intf_scope);
+  void distribute_virtual_methods(
+      const DexType* type,
+      std::vector<const virtual_scope::VirtualScope*> base_scopes,
+      const virtual_scope::VirtualScopes& vscopes,
+      ScopeClassMethodMap& scope_class_method_map);
+
+  // Moves the mergers to create into the Model, in walk_hierarchy order, with
+  // their parent and interfaces.
+  void move_mergers_to_model();
+
+  const RelaxedInits* get_relaxed_inits(const DexType* mergeable) const {
+    return m_model.get_relaxed_inits(mergeable);
+  }
+
+  // Model internal type system helpers
+  void set_parent_child(const DexType* parent, const DexType* child) {
+    m_hierarchy[parent].insert(child);
+    m_parents[child] = parent;
+  }
+
+  /**
+   * Print everything about the model.
+   * The printing has a format to allow grep to isolate specific parts.
+   * The format is the following:
+   * + TypeName type_info
+   * - ErasedTypeName type_info
+   * -* MergedType fields
+   * -# MergedType methods
+   * type_info gives info on children, interfaces and method count.
+   * '+' can be used to look at hierarchies of types
+   * (i.e. grep -e "^+* L.*;")
+   * + Base children(k), interfaces(n), Intf1, Intf2
+   * ++ Derived1
+   * +++ Derived11
+   * ++ Derived2
+   * +++ Derived21
+   * adding '-' would give the hierarchy and the merged/erasable types
+   * (i.e. grep -e "^+* L.*;\|^-* L.*;")
+   * + Base
+   * ++ Derived1
+   * +++ Derived11
+   * ++ Shape
+   * -- Erasable1
+   * -- Erasable2
+   * -- Erasable3
+   * you can view the hierarchy with the merged types and the fields
+   * and methods in the merger
+   * (i.e. grep -e "^+* L.*;\|^-.* L.*;")
+   * + Base
+   * ++ Derived1
+   * +++ Derived11
+   * ++ Shape
+   * -- Erasable1
+   * --* field
+   * --# method
+   */
+  std::string print() const;
+
+  // printers
+  std::string print(const MergerType& merger) const;
+  std::string print(const DexType* type) const;
+  std::string print(const DexType* type, int nest) const;
+
+  // Visits the mergers that have mergeable types, skipping the dummy mergers,
+  // in a pre-order walk of the hierarchy from the roots.
+  template <class HierarchyWalkerFn = void(const MergerType&)>
+  void walk_hierarchy(HierarchyWalkerFn walker) const {
+    for (auto* const root_merger : m_roots) {
+      if (root_merger->has_mergeables()) {
+        walker(*root_merger);
+      }
+      walk_hierarchy_helper(walker, root_merger->type);
+    }
+  }
+
+  // walker helper
+  template <class HierarchyWalkerFn = void(const MergerType&)>
+  void walk_hierarchy_helper(HierarchyWalkerFn walker,
+                             const DexType* type) const {
+    const auto& children = m_hierarchy.find(type);
+    if (children == m_hierarchy.end()) {
+      return;
+    }
+    for (const auto* child : children->second) {
+      const auto& merger_it = m_mergers.find(child);
+      if (merger_it != m_mergers.end()) {
+        const auto& merger = merger_it->second;
+        if (merger.has_mergeables()) {
+          walker(merger);
+        }
+      }
+      walk_hierarchy_helper(walker, child);
+    }
+  }
+};
+
+} // namespace class_merging
+
+ModelBuilder::ModelBuilder(Model& model,
+                           const Scope& scope,
+                           const DexStoresVector& stores,
+                           ConfigFiles& conf,
+                           const TypeSystem& type_system,
+                           const virtual_scope::VirtualScopes& vscopes,
+                           const RefChecker& refchecker,
+                           int32_t input_dex_version)
+    : m_model(model),
+      m_spec(model.m_spec),
+      m_stats(model.m_stats),
+      m_relaxed_inits(model.m_relaxed_inits),
       m_type_system(type_system),
       m_vscopes(vscopes),
       m_ref_checker(refchecker),
       m_scope(scope),
       m_conf(conf),
       m_x_dex(XDexRefs(stores)),
-      m_input_dex_version(input_dex_version) {
-  init(scope, spec, type_system);
+      m_input_dex_version(input_dex_version) {}
+
+void ModelBuilder::build() {
+  init();
+  TRACE(CLMG, 3, "Model:\n%s\nBuild Model done", print().c_str());
+
+  TRACE(CLMG, 3, "Shape Model");
+  shape_model();
+  TRACE(CLMG, 3, "Model:\n%s\nShape Model done", print().c_str());
+
+  TRACE(CLMG, 3, "Final Model");
+  collect_methods();
+  TRACE(CLMG, 3, "Model:\n%s\nFinal Model done", print().c_str());
+
+  move_mergers_to_model();
 }
 
-void Model::init(const Scope& scope,
-                 const ModelSpec& spec,
-                 const TypeSystem& type_system) {
-  build_hierarchy(spec.roots);
-  for (const auto* const root : spec.roots) {
+void ModelBuilder::move_mergers_to_model() {
+  std::vector<const MergerType*> mergers;
+  walk_hierarchy([&](const MergerType& merger) { mergers.push_back(&merger); });
+  m_model.m_mergers.reserve(mergers.size());
+  for (const auto* merger : mergers) {
+    auto& moved =
+        m_model.m_mergers.emplace_back(std::move(m_mergers.at(merger->type)));
+    const auto parent = m_parents.find(moved.type);
+    if (parent != m_parents.end()) {
+      moved.super_type = parent->second;
+    }
+    const auto intfs = m_class_to_intfs.find(moved.type);
+    if (intfs != m_class_to_intfs.end()) {
+      moved.interfaces = intfs->second;
+    }
+  }
+}
+
+void ModelBuilder::init() {
+  build_hierarchy(m_spec.roots);
+  for (const auto* const root : m_spec.roots) {
     build_interface_map(root, {});
   }
-  print_interface_maps(m_intf_to_classes, m_spec.merging_targets);
 
-  for (const auto* const root : spec.roots) {
+  for (const auto* const root : m_spec.roots) {
     MergerType* root_merger = build_mergers(root);
     m_roots.push_back(root_merger);
   }
 
   // load all generated types and find non mergeables
   TypeSet generated;
-  load_generated_types(spec, scope, type_system, m_spec.merging_targets,
+  load_generated_types(m_spec, m_scope, m_type_system, m_spec.merging_targets,
                        generated);
   TRACE(CLMG, 4, "Generated types %zu", generated.size());
-  exclude_types(spec.exclude_types);
-  MergeabilityChecker checker(scope, spec, m_ref_checker, generated);
+  exclude_types(m_spec.exclude_types);
+  MergeabilityChecker checker(m_scope, m_spec, m_ref_checker, generated);
   auto mergeability = checker.get_mergeability();
   m_non_mergeables = std::move(mergeability.non_mergeables);
   m_relaxed_inits = std::move(mergeability.relaxed_inits);
@@ -271,11 +519,11 @@ void Model::init(const Scope& scope,
   m_stats.m_non_mergeables = static_cast<uint32_t>(m_non_mergeables.size());
   m_stats.m_all_types = static_cast<uint32_t>(m_spec.merging_targets.size());
   if (m_spec.hot_cold_grouping) {
-    m_hot_methods = get_hot_methods(scope, m_conf);
+    m_hot_methods = get_hot_methods(m_scope, m_conf);
   }
 }
 
-void Model::build_hierarchy(const TypeSet& roots) {
+void ModelBuilder::build_hierarchy(const TypeSet& roots) {
   for (const auto& type : UnorderedIterable(m_spec.merging_targets)) {
     if (roots.count(type) > 0) {
       continue;
@@ -288,7 +536,8 @@ void Model::build_hierarchy(const TypeSet& roots) {
   }
 }
 
-void Model::build_interface_map(const DexType* type, TypeSet implemented) {
+void ModelBuilder::build_interface_map(const DexType* type,
+                                       TypeSet implemented) {
   TypeSet class_intfs = m_type_system.get_implemented_interfaces(type);
   for (const auto& impl : implemented) {
     class_intfs.erase(impl);
@@ -296,7 +545,6 @@ void Model::build_interface_map(const DexType* type, TypeSet implemented) {
   if (!class_intfs.empty()) {
     for (const auto* const intf : class_intfs) {
       m_class_to_intfs[type].insert(intf);
-      m_intf_to_classes[intf].insert(type);
     }
     implemented.insert(class_intfs.begin(), class_intfs.end());
   }
@@ -308,7 +556,7 @@ void Model::build_interface_map(const DexType* type, TypeSet implemented) {
   }
 }
 
-MergerType* Model::build_mergers(const DexType* root) {
+MergerType* ModelBuilder::build_mergers(const DexType* root) {
   auto& merger = create_dummy_merger(root);
   const auto& children = m_hierarchy.find(root);
   if (children != m_hierarchy.end()) {
@@ -319,14 +567,13 @@ MergerType* Model::build_mergers(const DexType* root) {
   return &merger;
 }
 
-MergerType& Model::create_dummy_merger(const DexType* type) {
+MergerType& ModelBuilder::create_dummy_merger(const DexType* type) {
   auto& merger = m_mergers[type];
   merger.type = type;
-  merger.dummy = true;
   return merger;
 }
 
-void Model::create_dummy_mergers_if_children(const DexType* type) {
+void ModelBuilder::create_dummy_mergers_if_children(const DexType* type) {
   if (is_excluded(type)) {
     m_excluded.insert(type);
     return;
@@ -344,7 +591,7 @@ void Model::create_dummy_mergers_if_children(const DexType* type) {
   }
 }
 
-MergerType& Model::create_merger_shape(
+MergerType& ModelBuilder::create_merger_shape(
     const DexType* shape_type,
     const MergerType::Shape& shape,
     const DexType* parent,
@@ -356,18 +603,15 @@ MergerType& Model::create_merger_shape(
   auto& merger = m_mergers[shape_type];
   merger.type = shape_type;
   merger.shape = shape;
-  merger.from_shape = true;
 
   always_assert(classes.size() > 1);
   for (const auto& cls : classes) {
     // add the class to the mergeables of this shape
     merger.mergeables.insert(cls);
 
-    // update interface<->class maps
+    // update the class to interfaces map
     for (const auto& intf : intfs) {
-      auto erased = m_intf_to_classes[intf].erase(cls);
-      always_assert(erased > 0);
-      erased = m_class_to_intfs[cls].erase(intf);
+      auto erased = m_class_to_intfs[cls].erase(intf);
       always_assert(erased > 0);
     }
     always_assert(m_class_to_intfs[cls].empty());
@@ -388,14 +632,13 @@ MergerType& Model::create_merger_shape(
   // set up type system info for the shape
   set_parent_child(parent, shape_type);
   for (const auto& intf : intfs) {
-    m_intf_to_classes[intf].insert(shape_type);
     m_class_to_intfs[shape_type].insert(intf);
   }
 
   return merger;
 }
 
-void Model::create_merger_helper(
+void ModelBuilder::create_merger_helper(
     const DexType* merger_type,
     const MergerType::Shape& shape,
     const TypeSet& intf_set,
@@ -439,7 +682,7 @@ void Model::create_merger_helper(
   m_stats.m_merging_size_counts[group_values.size()]++;
 }
 
-void Model::create_mergers_helper(
+void ModelBuilder::create_mergers_helper(
     const DexType* merger_type,
     const MergerType::Shape& shape,
     const TypeSet& intf_set,
@@ -459,7 +702,7 @@ void Model::create_mergers_helper(
                     });
 }
 
-void Model::create_hot_cold_mergers(
+void ModelBuilder::create_hot_cold_mergers(
     const DexType* merger_type,
     const MergerType::Shape& shape,
     const TypeSet& intf_set,
@@ -522,7 +765,7 @@ void Model::create_hot_cold_mergers(
  * override the default method, the dispatch has no case for it; if all do,
  * collect_methods drops the fallback (`overridden_meth`).
  */
-std::vector<TypeSet> Model::split_by_overridden_default_methods(
+std::vector<TypeSet> ModelBuilder::split_by_overridden_default_methods(
     const TypeSet& types) {
   if (m_input_dex_version >= dex_version::kDefaultMethods) {
     return {types};
@@ -569,7 +812,7 @@ std::vector<TypeSet> Model::split_by_overridden_default_methods(
  * intention of adding them as excluded types in the config, and exclude them
  * from the merging transformation.
  */
-void Model::exclude_types(const ConstTypeHashSet& exclude_types) {
+void ModelBuilder::exclude_types(const ConstTypeHashSet& exclude_types) {
   for (const auto& type : UnorderedIterable(exclude_types)) {
     const auto& cls = type_class(type);
     if (cls == nullptr) {
@@ -586,7 +829,7 @@ void Model::exclude_types(const ConstTypeHashSet& exclude_types) {
   TRACE(CLMG, 4, "Excluding types %zu", m_excluded.size());
 }
 
-bool Model::is_excluded(const DexType* type) const {
+bool ModelBuilder::is_excluded(const DexType* type) const {
   if (m_excluded.count(type) != 0u) {
     return true;
   }
@@ -613,7 +856,7 @@ bool Model::is_excluded(const DexType* type) const {
  * class D { int f1; String f2; }
  * has the shape class Shape { String field0; int field1; }
  */
-void Model::shape_model() {
+void ModelBuilder::shape_model() {
   // sort mergers before creating the shapes.
   std::vector<MergerType*> mergers;
   mergers.reserve(m_mergers.size());
@@ -630,7 +873,7 @@ void Model::shape_model() {
   for (auto* merger : mergers) {
     TRACE(CLMG, 6, "Build shapes from %s", SHOW(merger->type));
     MergerType::ShapeCollector shapes;
-    shape_merger(*merger, interdex_grouping, shapes);
+    shape_merger(*merger, shapes);
     approximate_shapes(shapes);
 
     m_stats.m_dropped += trim_shapes(shapes, m_spec.min_count);
@@ -646,9 +889,8 @@ void Model::shape_model() {
   TRACE(CLMG, 4, "Excluded types total %zu", m_excluded.size());
 }
 
-void Model::shape_merger(const MergerType& root,
-                         const InterDexGrouping& /*interdex_grouping*/,
-                         MergerType::ShapeCollector& shapes) {
+void ModelBuilder::shape_merger(const MergerType& root,
+                                MergerType::ShapeCollector& shapes) {
   // if the root has got no children there is nothing to "shape"
   const auto& children = m_hierarchy.find(root.type);
   if (children == m_hierarchy.end()) {
@@ -685,7 +927,7 @@ void Model::shape_merger(const MergerType& root,
  * Depending the spec, choosing a approximation algorithm to merge different
  * shapes together. By default, no approximation is done.
  */
-void Model::approximate_shapes(MergerType::ShapeCollector& shapes) {
+void ModelBuilder::approximate_shapes(MergerType::ShapeCollector& shapes) {
   if (m_spec.approximate_shape_merging.isNull()) {
     TRACE(CLMG, 3, "[approx] No approximate shape merging specified.");
     return;
@@ -744,9 +986,9 @@ void Model::approximate_shapes(MergerType::ShapeCollector& shapes) {
  * Break up a set of types by their interfaces implemention.
  * This step is critical to keep the type system "happy".
  */
-void Model::break_by_interface(const MergerType& merger,
-                               const MergerType::Shape& shape,
-                               MergerType::ShapeHierarchy& hier) {
+void ModelBuilder::break_by_interface(const MergerType& merger,
+                                      const MergerType::Shape& shape,
+                                      MergerType::ShapeHierarchy& hier) {
   always_assert(!hier.types.empty());
   // group classes by interfaces implemented
   TRACE(CLMG, 7, "Break up shape %s parent %s", shape.to_string().c_str(),
@@ -754,7 +996,7 @@ void Model::break_by_interface(const MergerType& merger,
   for (const auto& type : hier.types) {
     const auto& cls_intfs = m_class_to_intfs.find(type);
     if (cls_intfs == m_class_to_intfs.end()) {
-      hier.groups[Model::empty_set].insert(type);
+      hier.groups[TypeSet()].insert(type);
       continue;
     }
     auto& intfs = cls_intfs->second;
@@ -770,8 +1012,8 @@ namespace class_merging {
  * Group merging targets according to their dex ids. Return a vector of dex_id
  * and types.
  */
-TypeGroupByDex Model::group_per_dex(const TypeSet& types,
-                                    const ModelSpec& spec) {
+TypeGroupByDex ModelBuilder::group_per_dex(const TypeSet& types,
+                                           const ModelSpec& spec) {
   if (!spec.per_dex_grouping) {
     TypeSet group(types.begin(), types.end());
     return {{std::nullopt, group}};
@@ -794,9 +1036,9 @@ TypeGroupByDex Model::group_per_dex(const TypeSet& types,
   return result;
 }
 
-void Model::flatten_shapes(const InterDexGrouping& interdex_grouping,
-                           const MergerType& merger,
-                           MergerType::ShapeCollector& shapes) {
+void ModelBuilder::flatten_shapes(const InterDexGrouping& interdex_grouping,
+                                  const MergerType& merger,
+                                  MergerType::ShapeCollector& shapes) {
   size_t num_trimmed_types = trim_groups(shapes, m_spec.min_count);
   m_stats.m_dropped += num_trimmed_types;
 
@@ -869,10 +1111,10 @@ void Model::flatten_shapes(const InterDexGrouping& interdex_grouping,
   }
 }
 
-void Model::map_fields(MergerType& merger,
-                       const std::vector<const DexType*>& classes) {
+void ModelBuilder::map_fields(MergerType& merger,
+                              const std::vector<const DexType*>& classes) {
   TRACE(CLMG, 8, "Build field map for %s", SHOW(merger.type));
-  always_assert(merger.is_shape());
+  always_assert(merger.has_mergeables());
   if (merger.field_count() == 0) {
     return;
   }
@@ -921,9 +1163,9 @@ void Model::map_fields(MergerType& merger,
  * Build the method lists for a merger, collecting all methods that
  * belong to the mergeable types.
  */
-void Model::collect_methods() {
-  // Shared across all ModelSpecs (built once per pass), so specs see the same
-  // pre-merge scope -- matching legacy's single shared ClassScopes.
+void ModelBuilder::collect_methods() {
+  // Shared across all ModelSpecs (built once per pass), so every spec sees the
+  // same pre-merge scope.
   const auto& vscopes = m_vscopes;
   // distribute_virtual_methods cache; keyed by VirtualScope* from `vscopes`, so
   // it shares `vscopes`'s lifetime and is threaded through the recursion below
@@ -1053,8 +1295,8 @@ void Model::collect_methods() {
  * `virt_scope` is a VirtualScope rooted from a mergeable type of the current
  * `merger`.
  */
-void Model::add_virtual_scope(MergerType& merger,
-                              const virtual_scope::VirtualScope& virt_scope) {
+void ModelBuilder::add_virtual_scope(
+    MergerType& merger, const virtual_scope::VirtualScope& virt_scope) {
   // Add a new MergerType.vmethods entry w/o the base. This is just the
   // placeholder. VirtualMethod.base and VirtualMethod.overrides are to be
   // populated at a later point.
@@ -1077,21 +1319,16 @@ void Model::add_virtual_scope(MergerType& merger,
  * `merger`. `virt_scope` is also known to implement at least one interface
  * method.
  */
-void Model::add_interface_scope(MergerType& merger,
-                                const virtual_scope::VirtualScope& intf_scope) {
+void ModelBuilder::add_interface_scope(
+    MergerType& merger, const virtual_scope::VirtualScope& intf_scope) {
 
   const auto& insert_to =
       [&merger, &intf_scope](MergerType::InterfaceMethod& intf_meth) {
         bool inserted = false;
-        for (const auto* intf :
-             UnorderedIterable(intf_scope.implemented_interfaces())) {
-          intf_meth.interfaces.insert(intf);
-        }
         for (const auto* vmeth : intf_scope.methods()) {
           // Skip synthetic miranda placeholders (!is_def()) -- they are not
           // real methods to merge and would crash downstream consumers (e.g.
-          // ModelMethodMerger::fix_visibility). Matches legacy
-          // add_interface_scope.
+          // ModelMethodMerger::fix_visibility).
           if (!vmeth->is_def()) {
             continue;
           }
@@ -1146,7 +1383,7 @@ void Model::add_interface_scope(MergerType& merger,
   }
 }
 
-void Model::distribute_virtual_methods(
+void ModelBuilder::distribute_virtual_methods(
     const DexType* type,
     std::vector<const virtual_scope::VirtualScope*> base_scopes,
     const virtual_scope::VirtualScopes& vscopes,
@@ -1290,11 +1527,7 @@ void Model::distribute_virtual_methods(
             merger.intfs_methods.emplace_back();
             auto& intf_meth = merger.intfs_methods.back();
             intf_meth.overridden_meth = overridden_meth;
-            for (const auto* intf :
-                 UnorderedIterable(virt_scope->implemented_interfaces())) {
-              merger.intfs_methods.back().interfaces.insert(intf);
-            }
-            insert_list = &merger.intfs_methods.back().methods;
+            insert_list = &intf_meth.methods;
           }
           insert_list->emplace_back(virt_meth);
         } else {
@@ -1324,9 +1557,7 @@ void Model::distribute_virtual_methods(
   }
 }
 
-std::string Model::show_type(const DexType* type) { return show(type); }
-
-std::string Model::print() const {
+std::string ModelBuilder::print() const {
   size_t count{0};
   for (const auto& merger : UnorderedIterable(m_mergers)) {
     count += merger.second.mergeables.size();
@@ -1341,7 +1572,7 @@ std::string Model::print() const {
   return ss.str();
 }
 
-std::string Model::print(const MergerType& merger) const {
+std::string ModelBuilder::print(const MergerType& merger) const {
   std::ostringstream ss;
   ss << SHOW(merger.type) << " mergeables(" << merger.mergeables.size() << ")"
      << " shape(str: " << merger.shape.string_fields
@@ -1378,7 +1609,7 @@ std::string Model::print(const MergerType& merger) const {
   return ss.str();
 }
 
-std::string Model::print(const DexType* type) const {
+std::string ModelBuilder::print(const DexType* type) const {
   std::ostringstream ss;
   ss << SHOW(type);
   const auto& children = m_hierarchy.find(type);
@@ -1399,7 +1630,7 @@ std::string Model::print(const DexType* type) const {
   return ss.str();
 }
 
-std::string Model::print(const DexType* type, int nest) const {
+std::string ModelBuilder::print(const DexType* type, int nest) const {
   std::ostringstream ss;
 
   const auto indent = [&](char ch) {
@@ -1514,137 +1745,11 @@ Model Model::build_model(const Scope& scope,
   Timer t("build_model");
 
   TRACE(CLMG, 3, "Build Model for %s", to_string(spec).c_str());
-  Model model(scope, stores, conf, spec, type_system, vscopes, refchecker,
-              input_dex_version);
-  TRACE(CLMG, 3, "Model:\n%s\nBuild Model done", model.print().c_str());
-
-  TRACE(CLMG, 3, "Shape Model");
-  model.shape_model();
-  TRACE(CLMG, 3, "Model:\n%s\nShape Model done", model.print().c_str());
-
-  TRACE(CLMG, 3, "Final Model");
-  model.collect_methods();
-  TRACE(CLMG, 3, "Model:\n%s\nFinal Model done", model.print().c_str());
-
+  Model model(spec);
+  ModelBuilder(model, scope, stores, conf, type_system, vscopes, refchecker,
+               input_dex_version)
+      .build();
   return model;
-}
-
-ModelStats& ModelStats::operator+=(const ModelStats& stats) {
-  m_all_types += stats.m_all_types;
-  m_non_mergeables += stats.m_non_mergeables;
-  m_excluded += stats.m_excluded;
-  m_dropped += stats.m_dropped;
-
-  for (const auto& pair : stats.m_interdex_groups) {
-    m_interdex_groups[pair.first] += pair.second;
-  }
-
-  m_hot_cold_split_groups += stats.m_hot_cold_split_groups;
-  m_hot_mergeables += stats.m_hot_mergeables;
-  m_cold_mergeables += stats.m_cold_mergeables;
-  m_hot_cold_dropped += stats.m_hot_cold_dropped;
-  m_default_method_split_groups += stats.m_default_method_split_groups;
-  m_default_method_dropped += stats.m_default_method_dropped;
-
-  for (const auto& pair : stats.m_merging_size_counts) {
-    m_merging_size_counts[pair.first] += pair.second;
-  }
-
-  m_approx_stats += stats.m_approx_stats;
-
-  m_num_classes_merged += stats.m_num_classes_merged;
-  m_num_merged_volatile_fields += stats.m_num_merged_volatile_fields;
-  m_num_merged_final_fields += stats.m_num_merged_final_fields;
-  m_num_typed_merger_fields += stats.m_num_typed_merger_fields;
-  m_num_generated_classes += stats.m_num_generated_classes;
-  m_num_ctor_dedupped += stats.m_num_ctor_dedupped;
-  m_num_static_non_virt_dedupped += stats.m_num_static_non_virt_dedupped;
-  m_position_join_stats += stats.m_position_join_stats;
-  m_num_vmethods_dedupped += stats.m_num_vmethods_dedupped;
-  m_num_const_lifted_methods += stats.m_num_const_lifted_methods;
-  m_relaxed_init_exclusions += stats.m_relaxed_init_exclusions;
-  m_relaxed_init_ctors_created += stats.m_relaxed_init_ctors_created;
-  m_relaxed_init_ctors_reused += stats.m_relaxed_init_ctors_reused;
-  m_relaxed_init_sites_rewritten += stats.m_relaxed_init_sites_rewritten;
-  m_updated_profile_method += stats.m_updated_profile_method;
-  return *this;
-}
-
-void ModelStats::update_redex_stats(const std::string& prefix,
-                                    PassManager& mgr) const {
-  mgr.incr_metric(prefix + "_all_types", m_all_types);
-  mgr.incr_metric(prefix + "_non_mergeables", m_non_mergeables);
-  mgr.incr_metric(prefix + "_excluded_types", m_excluded);
-  mgr.incr_metric(prefix + "_dropped_types", m_dropped);
-
-  for (const auto& pair : m_interdex_groups) {
-    auto group_id = pair.first;
-    auto group_size = pair.second;
-    mgr.incr_metric(prefix + "_interdex_group_" + std::to_string(group_id),
-                    group_size);
-    TRACE(CLMG, 3, "InterDex Group %s_%u %zu", prefix.c_str(), group_id,
-          group_size);
-  }
-
-  // Only emitted when hot/cold grouping ran, so disabled models add no keys.
-  if (m_hot_mergeables + m_cold_mergeables > 0) {
-    mgr.incr_metric(prefix + "_hot_cold_split_groups", m_hot_cold_split_groups);
-    mgr.incr_metric(prefix + "_hot_mergeables", m_hot_mergeables);
-    mgr.incr_metric(prefix + "_cold_mergeables", m_cold_mergeables);
-    mgr.incr_metric(prefix + "_hot_cold_dropped", m_hot_cold_dropped);
-  }
-
-  // Only emitted when a split happened, so other models add no keys.
-  if (m_default_method_split_groups > 0) {
-    mgr.incr_metric(prefix + "_default_method_split_groups",
-                    m_default_method_split_groups);
-    mgr.incr_metric(prefix + "_default_method_dropped",
-                    m_default_method_dropped);
-  }
-
-  for (const auto& pair : m_merging_size_counts) {
-    auto merging_size = pair.first;
-    auto count = pair.second;
-    mgr.incr_metric(prefix + "_merging_size_" + std::to_string(merging_size),
-                    count);
-    TRACE(CLMG, 3, "Merging size %s_%zu %zu", prefix.c_str(), merging_size,
-          count);
-  }
-
-  m_approx_stats.update_redex_stats(prefix, mgr);
-
-  mgr.incr_metric(prefix + "_merger_class_generated", m_num_generated_classes);
-  mgr.incr_metric(prefix + "_class_merged", m_num_classes_merged);
-  mgr.incr_metric(prefix + "_typed_merger_fields", m_num_typed_merger_fields);
-  mgr.incr_metric(prefix + "_ctor_dedupped", m_num_ctor_dedupped);
-  mgr.incr_metric(prefix + "_static_non_virt_dedupped",
-                  m_num_static_non_virt_dedupped);
-  mgr.incr_metric(prefix + "_" + positions::metrics::kMarkedUnreliable,
-                  m_position_join_stats.marked_unreliable);
-  mgr.incr_metric(prefix + "_" + positions::metrics::kNotRecorded,
-                  m_position_join_stats.not_recorded);
-  mgr.incr_metric(
-      prefix + "_" + positions::metrics::kMergedWithoutCorrespondence,
-      m_position_join_stats.merged_without_correspondence);
-  mgr.incr_metric(prefix + "_vmethods_dedupped", m_num_vmethods_dedupped);
-  mgr.incr_metric(prefix + "_updated_profile_method", m_updated_profile_method);
-  mgr.set_metric(prefix + "_const_lifted_methods", m_num_const_lifted_methods);
-  mgr.incr_metric(prefix + "_relaxed_init_excluded_type_tag_not_generated",
-                  m_relaxed_init_exclusions.type_tag_not_generated);
-  mgr.incr_metric(prefix + "_relaxed_init_excluded_unsupported",
-                  m_relaxed_init_exclusions.unsupported);
-  mgr.incr_metric(prefix + "_relaxed_init_excluded_inaccessible",
-                  m_relaxed_init_exclusions.inaccessible);
-  mgr.incr_metric(prefix + "_relaxed_init_excluded_unsafe_refs",
-                  m_relaxed_init_exclusions.unsafe_refs);
-  mgr.incr_metric(prefix + "_relaxed_init_excluded_ctor_conflict",
-                  m_relaxed_init_exclusions.ctor_conflict);
-  mgr.incr_metric(prefix + "_relaxed_init_ctors_created",
-                  m_relaxed_init_ctors_created);
-  mgr.incr_metric(prefix + "_relaxed_init_ctors_reused",
-                  m_relaxed_init_ctors_reused);
-  mgr.incr_metric(prefix + "_relaxed_init_sites_rewritten",
-                  m_relaxed_init_sites_rewritten);
 }
 
 } // namespace class_merging

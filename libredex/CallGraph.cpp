@@ -47,8 +47,21 @@ Graph multiple_callee_graph(const mog::Graph& method_override_graph,
 
 SingleCalleeStrategy::SingleCalleeStrategy(
     const mog::Graph& method_override_graph, const Scope& scope)
+    : SingleCalleeStrategy(
+          [&method_override_graph]() -> const mog::Graph& {
+            return method_override_graph;
+          },
+          scope) {
+  // Computed now, so the getter, which refers to the caller's graph, is not
+  // called once the constructor returns.
+  get_non_virtual();
+}
+
+SingleCalleeStrategy::SingleCalleeStrategy(
+    std::function<const mog::Graph&()> method_override_graph,
+    const Scope& scope)
     : BuildStrategy(scope),
-      m_non_virtual(mog::get_non_true_virtuals(method_override_graph, scope)) {}
+      m_get_method_override_graph(std::move(method_override_graph)) {}
 
 CallSites SingleCalleeStrategy::get_callsites(const DexMethod* method) const {
   CallSites callsites;
@@ -80,8 +93,8 @@ RootAndDynamic SingleCalleeStrategy::get_roots() const {
   // which do not name the method, so the graph cannot see these calls; the
   // methods that calling a method handle may run as its resolved method
   // (`MethodHandlePins::is_callee`), whether code, a static field value or an
-  // annotation holds the handle, are roots, like methods called from outside
-  // the app.
+  // annotation holds the handle, are roots, like methods called from classes
+  // that are not part of the app.
   const auto method_handle_pins = method::gather_method_handle_pins(m_scope);
   walk::code(m_scope, [&](DexMethod* method, IRCode& /* code */) {
     if (is_definitely_virtual(method) || root(method) ||
@@ -160,7 +173,16 @@ void BuildStrategy::for_each_unresolved_call_target(
 }
 
 bool SingleCalleeStrategy::is_definitely_virtual(DexMethod* method) const {
-  return method->is_virtual() && m_non_virtual.count_unsafe(method) == 0;
+  return method->is_virtual() && get_non_virtual().count_unsafe(method) == 0;
+}
+
+const InsertOnlyConcurrentSet<DexMethod*>&
+SingleCalleeStrategy::get_non_virtual() const {
+  std::call_once(m_non_virtual_once, [this]() {
+    m_non_virtual.emplace(
+        mog::get_non_true_virtuals(m_get_method_override_graph(), m_scope));
+  });
+  return *m_non_virtual;
 }
 
 MultipleCalleeBaseStrategy::MultipleCalleeBaseStrategy(
