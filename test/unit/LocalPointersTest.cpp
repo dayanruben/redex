@@ -456,6 +456,46 @@ TEST_F(LocalPointersTest, comparisonEscapesUnlessAnOperandHoldsOnlyNull) {
   }
 }
 
+TEST_F(LocalPointersTest, externalKotlinNullAssertionKeepsItsFirstArgument) {
+  constexpr const char* CHECK =
+      "Lkotlin/jvm/internal/Intrinsics;.checkNotNullParameter:(Ljava/lang/"
+      "Object;Ljava/lang/String;)V";
+  ClassCreator ic(DexType::make_type("Lkotlin/jvm/internal/Intrinsics;"));
+  ic.set_super(type::java_lang_Object());
+  ic.set_external();
+  auto* check = dynamic_cast<DexMethod*>(DexMethod::make_method(CHECK));
+  check->set_access(ACC_PUBLIC | ACC_STATIC);
+  check->set_external();
+  ic.add_method(check);
+  ic.create();
+
+  ClassCreator fc(DexType::make_type("LFoo;"));
+  fc.set_super(type::java_lang_Object());
+  auto* foo = assembler::method_from_string(std::string(R"(
+    (method (public static) "LFoo;.foo:(Ljava/lang/Object;Ljava/lang/String;)V"
+      (
+        (load-param-object v0)
+        (load-param-object v1)
+        (invoke-static (v0 v1) ")") + CHECK +
+                                            R"(")
+        (return-void)
+      )
+    )
+  )");
+  fc.add_method(foo);
+  Scope scope{fc.create()};
+  foo->get_code()->build_cfg();
+
+  auto override_graph = method_override_graph::build_graph(scope);
+  call_graph::Graph call_graph(
+      ptrs::EscapeCallGraphStrategy(*override_graph, scope));
+  ptrs::SummaryMap summaries;
+  ptrs::analyze_scope(scope, call_graph, &summaries);
+  // The checked value stays; the message goes into the exception.
+  EXPECT_THAT(unordered_unsafe_unwrap(summaries.at(foo).escaping_parameters),
+              UnorderedElementsAre(1));
+}
+
 TEST_F(LocalPointersTest, collectExitingPointersWithThrow) {
   auto code = assembler::ircode_from_string(R"(
     (
@@ -484,6 +524,68 @@ TEST_F(LocalPointersTest, collectExitingPointersWithThrow) {
   EXPECT_EQ(summary.returned_parameters, ptrs::ParamSet());
   EXPECT_THAT(unordered_unsafe_unwrap(summary.escaping_parameters),
               UnorderedElementsAre(0));
+}
+
+// static void check(Object o) {
+//   if (o == null) { Intrinsics.throwParameterIsNullNPE("o"); }  // inlined
+// }
+// Redex follows a call that never returns with `unreachable` and a `throw` of
+// its value, which throws nothing, so `o` does not escape.
+TEST_F(LocalPointersTest, throwAfterUnreachableThrowsNoParameter) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+     (load-param-object v0)
+     (if-nez v0 :ok)
+     (const-string "o")
+     (move-result-pseudo-object v1)
+     (invoke-static (v1) "LIntrinsics;.throwParameterIsNullNPE:(Ljava/lang/String;)V")
+     (unreachable v2)
+     (throw v2)
+     (:ok)
+     (return-void)
+    )
+  )");
+
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  cfg.calculate_exit_block();
+  auto invoke_to_summary_map = mark_all_invokes_as_non_escaping(*code);
+  ptrs::FixpointIterator fp_iter(cfg, invoke_to_summary_map);
+  fp_iter.run(ptrs::Environment());
+
+  auto summary = ptrs::get_escape_summary(fp_iter, *code,
+                                          /* result_may_be_pointer */ false);
+  EXPECT_THAT(unordered_unsafe_unwrap(summary.escaping_parameters),
+              UnorderedElementsAre());
+}
+
+// The result of an `unreachable` instruction, like null, reveals nothing about
+// a parameter's identity, so comparing the parameter with it lets nothing
+// escape even when comparisons count as escapes.
+TEST_F(LocalPointersTest, comparisonWithUnreachableValueIsLikeNull) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+     (load-param-object v0)
+     (invoke-static () "LFoo;.fail:()V")
+     (unreachable v1)
+     (if-eq v0 v1 :same)
+     (:same)
+     (return-void)
+    )
+  )");
+
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  cfg.calculate_exit_block();
+  auto invoke_to_summary_map = mark_all_invokes_as_non_escaping(*code);
+  ptrs::FixpointIterator fp_iter(cfg, invoke_to_summary_map,
+                                 &ALL_TYPE_AND_IDENTITY_USES);
+  fp_iter.run(ptrs::Environment());
+
+  auto summary = ptrs::get_escape_summary(fp_iter, *code,
+                                          /* result_may_be_pointer */ false);
+  EXPECT_THAT(unordered_unsafe_unwrap(summary.escaping_parameters),
+              UnorderedElementsAre());
 }
 
 /*

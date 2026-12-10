@@ -771,6 +771,9 @@ inline void normalize(ControlFlowGraph& cfg,
   }
   std::vector<double> factors;
   factors.reserve(interactions);
+  // Per interaction, the callsite's count when the factor raises the callee
+  // (see below), else negative
+  std::vector<float> raise_caps(interactions, -1.0f);
   for (size_t i = 0; i != interactions; ++i) {
     // Whole-CFG scaling (the inlining path): `dominating` is the callsite and
     // `dominated` the callee entry, so the factor is this callsite's SHARE of
@@ -778,28 +781,43 @@ inline void normalize(ControlFlowGraph& cfg,
     // incomplete tracking, which get_factor already anticipates, and a
     // denominator sitting on a positive-magnitude floor, which turns an
     // ordinary numerator into a large multiplier on EVERY block of the inlined
-    // body. Clamp it; this also absorbs an overflow-to-inf quotient.
+    // body. Without counts, clamp it unless the difference is small enough to
+    // come from rounding the same count separately (`kRoundingRelEps`).
+    //
+    // With counts (`preserve_count_integrity`), a factor above 1 says that the
+    // callee's own count is below this one callsite's, but the inlined copy
+    // runs exactly as often as the callsite. Raise the copy by the factor, and
+    // bound every raised value by the callsite's count (a value already above
+    // it is kept), which bounds what a floored denominator can do.
     //
     // Deliberately NOT inside get_factor: the two-SourceBlock overload uses
     // that same helper for `dominated := dominating` assignment semantics,
     // where a factor above 1 is meaningful and must not be clamped.
     //
-    // NaN is passed through rather than collapsed by std::min's ordering, so
-    // an unprofiled dominating block still yields "no data" instead of 1.
-    //
-    // A factor at most `kRoundingRelEps` above 1 is neither: the callsite and
-    // the callee entry count the same executions, rounded apart. Scale by it,
-    // so the inlined entry gets exactly the callsite's count.
+    // Pass NaN through so an unprofiled dominating block still yields no data.
     const double f = get_factor(dominating, dominated, i);
-    factors.push_back(std::isnan(f) || g_redex->disable_violation_fixes ||
-                              f <= 1.0 + kRoundingRelEps
-                          ? f
-                          : 1.0);
+    if (std::isnan(f) || g_redex->disable_violation_fixes) {
+      factors.push_back(f);
+    } else if (f > 1.0 && g_redex->preserve_count_integrity) {
+      factors.push_back(f);
+      raise_caps[i] = *dominating->get_val(i);
+    } else {
+      factors.push_back(f <= 1.0 + kRoundingRelEps ? f : 1.0);
+    }
   }
   for (auto* b : cfg.blocks()) {
     source_blocks::foreach_source_block(b, [&](auto* sb) {
       for (size_t i = 0; i != interactions; ++i) {
-        normalize(sb, i, factors[i]);
+        if (raise_caps[i] < 0.0f) {
+          normalize(sb, i, factors[i]);
+          continue;
+        }
+        sb->apply_at(i, [&](auto& val) {
+          if (val && val->val > 0.0f) {
+            const double cap = std::max(val->val, raise_caps[i]);
+            val->val = static_cast<float>(std::min(val->val * factors[i], cap));
+          }
+        });
       }
     });
   }
@@ -818,21 +836,25 @@ inline void normalize(ControlFlowGraph& cfg,
 
 namespace apportion {
 
-// Count-conserving apportionment, shared by every transform that duplicates a
-// block or drops one of its predecessors.
+// Count-conserving apportionment. Most of these serve every transform that
+// duplicates a block or drops one of its predecessors; `among_paths` instead
+// splits the counts of a generated method among its paths from the entry to
+// an exit.
 //
-// Needs only PREDECESSOR counts, never edge counts: Redex does not track edge
-// hotness, and a predecessor's share of a block's inflow is the standard
-// estimate when block counts are known and edge counts are not. It is an
-// estimate -- a predecessor with branch successors does not send all its flow
-// to one successor -- but it never invents mass.
+// The former need only PREDECESSOR counts, never edge counts: Redex does not
+// track edge hotness, and a predecessor's share of a block's inflow is the
+// standard estimate when block counts are known and edge counts are not. It is
+// an estimate -- a predecessor with branch successors does not send all its
+// flow to one successor -- but it never invents mass.
 //
 // `appear100` is never scaled by any of these: it is an appearance
 // probability, MAX-unioned across copies, so a verbatim carry is right for it.
 
 // Per-interaction sum of the LAST SourceBlock val over every predecessor of
 // `b` -- the last one, because that is a predecessor's outflow, which is what
-// its successors receive.
+// its successors receive. For the entry block, the total also covers the calls
+// of the method, which reach it over no edge: it is at least the entry block's
+// own count.
 //
 // A predecessor with no SourceBlock contributes nothing, so it also does not
 // widen the denominator: the shares below describe the inflow we have evidence
@@ -861,6 +883,20 @@ void scale_val(SourceBlock* sb, size_t i, double f);
 void shrink_by_departed(cfg::Block* b,
                         const std::vector<double>& leaving_share);
 
+// For a method generated to stand for many call sites, whose every block
+// starts with the total of the calls it replaces, such as the substitute
+// methods of OptimizeEnums: each of its exclusive branches (a case of a switch,
+// one outcome of a test) then claims every call. Scales each block to its share
+// of the calls instead, taking every path from the entry to an exit through
+// distinct successors as equally likely, so that what a block sends to its
+// successors adds up to its own count. Such generated code has no loop; a
+// method with a cycle is left alone.
+//
+// Only GOTO and BRANCH edges carry flow: a block reached only over a THROW
+// edge is scaled to 0. The values must be execution counts, so callers apply
+// it only under `preserve_count_integrity`.
+void among_paths(DexMethod* method);
+
 } // namespace apportion
 
 class SourceBlockConsistencyCheck;
@@ -874,6 +910,13 @@ SourceBlock* get_any_first_source_block_of_methods(
 void insert_synthetic_source_blocks_in_method(
     DexMethod* method,
     const std::function<std::unique_ptr<SourceBlock>()>& source_block_creator);
+
+// Like the overload above, but the creator gets the block that the source
+// block goes into, so each block can get its own values.
+void insert_synthetic_source_blocks_in_method(
+    DexMethod* method,
+    const std::function<std::unique_ptr<SourceBlock>(cfg::Block*)>&
+        source_block_creator);
 
 void adjust_block_hits_with_appear100_threshold(
     ControlFlowGraph* cfg, int32_t block_appear100_threshold);

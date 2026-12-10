@@ -18,6 +18,7 @@
 
 #include "BaseIRAnalyzer.h"
 #include "CallGraph.h"
+#include "ClassUtil.h"
 #include "ConcurrentContainers.h"
 #include "ControlFlow.h"
 #include "DexClass.h"
@@ -369,8 +370,9 @@ struct AnalyzeScopeResult {
  * root may call, and a call gets edges only when they reach every method that
  * can run for it. A call that may reach a native method, a method of a class
  * created at runtime, an overridable or unsummarized external method, an
- * abstract method, or one of more than `big_override_threshold` overrides gets
- * none, so `analyze_scope` treats it as a call to unknown code.
+ * abstract method, one of more than `big_override_threshold` overrides, or a
+ * method that a class of the app inherits from a type missing from the input
+ * gets none, so `analyze_scope` treats it as a call to unknown code.
  */
 class EscapeCallGraphStrategy : public call_graph::MultipleCalleeStrategy {
  public:
@@ -388,8 +390,8 @@ class EscapeCallGraphStrategy : public call_graph::MultipleCalleeStrategy {
 
  protected:
   // Whether the external method `callee`, which cannot be overridden, has a
-  // summary that `analyze_scope` can use. `analyze_scope` itself provides only
-  // the one of `Object.<init>`.
+  // summary that `analyze_scope` can use. `analyze_scope` itself provides the
+  // summaries that `get_external_summaries` returns.
   virtual bool has_external_summary(const DexMethod* callee) const;
 
   // Whether `insn`, a call to `callee`, neither lets an object escape nor
@@ -401,7 +403,25 @@ class EscapeCallGraphStrategy : public call_graph::MultipleCalleeStrategy {
 
  private:
   call_graph::RootAndDynamic m_root_and_dynamic;
+  SummaryMap m_external_summaries;
+  klass::MissingInheritance m_missing_inheritance;
 };
+
+/*
+ * The summaries of methods whose code is not in scope that `analyze_scope`
+ * provides: `Object.<init>`, and the external Kotlin null assertions (see
+ * `kotlin_nullcheck_wrapper::get_external_kotlin_null_assertions`), modeled by
+ * their contract. Their first argument does not escape; the others go into the
+ * exception they throw.
+ *
+ * `side_effects::analyze_scope` gives the same null assertions, from the same
+ * list, a side-effect summary saying that they may throw, and the two must
+ * cover the same methods: ObjectSensitiveDce's call graph links a call to every
+ * method that `has_external_summary` accepts, and counts a linked callee
+ * without a side-effect summary as having no effect, so it would delete a null
+ * check that had only an escape summary.
+ */
+SummaryMap get_external_summaries();
 
 /*
  * Analyze all methods in scope, making sure to analyze the callees before
@@ -422,6 +442,8 @@ class EscapeCallGraphStrategy : public call_graph::MultipleCalleeStrategy {
  * call graph are analyzed. Every callee of such a method has a node too, so
  * their summaries are the same as when analyzing the whole scope; the other
  * methods get neither a summary nor a FixpointIterator.
+ *
+ * The exit block of every analyzed method is computed first.
  */
 AnalyzeScopeResult analyze_scope(
     const Scope&,

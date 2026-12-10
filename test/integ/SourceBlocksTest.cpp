@@ -13,16 +13,21 @@
 #include <cinttypes>
 #include <cstdio>
 #include <fstream>
+#include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <json/reader.h>
 
 #include "DeterministicContainers.h"
 #include "DexClass.h"
 #include "DexUtil.h"
 #include "Inliner.h"
 #include "InlinerConfig.h"
+#include "Macros.h"
 #include "RedexContext.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
@@ -1773,4 +1778,170 @@ TEST_F(SourceBlocksTest, violations_tracking_is_off_by_default) {
   ASSERT_EQ(pass_info.size(), 1u);
   const auto& metrics = pass_info.front().metrics;
   EXPECT_EQ(metrics.find("~violation~tracking.new_violations"), metrics.end());
+}
+
+namespace {
+
+// The row the pass wrote for `method_name` to its source-block-to-lines
+// mapping, or null if there is none.
+Json::Value read_lines_mapping_row(const std::string& out_dir,
+                                   std::string_view method_name) {
+  std::ifstream ifs(out_dir + "/meta/redex-isb-sb-to-lines-mapping.jsonl");
+  std::string line;
+  while (std::getline(ifs, line)) {
+    Json::Value row;
+    Json::Reader reader;
+    if (reader.parse(line, row) && row["name"].asString() == method_name) {
+      return row;
+    }
+  }
+  return Json::nullValue;
+}
+
+std::set<uint32_t> lines_of_block(const Json::Value& block) {
+  std::set<uint32_t> lines;
+  for (const auto& line : block) {
+    lines.insert(line.asUInt());
+  }
+  return lines;
+}
+
+// The lines of the row's file that any of its source blocks covers.
+std::set<uint32_t> lines_of_all_blocks(const Json::Value& row) {
+  std::set<uint32_t> lines;
+  for (const auto& block : row["block_list"]) {
+    lines.merge(lines_of_block(block));
+  }
+  return lines;
+}
+
+} // namespace
+
+// kotlinc copies the body of an inline function into each caller and maps its
+// lines to the inline function's file with SourceDebugExtension, which Redex
+// decodes at load into positions in that file whose parent is the call site.
+// Apart from its parameter check and its call on line 12, `total` is code
+// inlined from SourceBlocksLinesMappingInline.kt, yet its source blocks run
+// lines of its own file: the code under an inlined frame runs the call-site
+// line.
+TEST_F(SourceBlocksTest, lines_mapping_uses_own_file_of_kotlin_inline_caller) {
+  InsertSourceBlocksPass isbp{};
+  run_passes({&isbp}, nullptr, Json::nullValue, [&](const auto&) {
+    enable_pass(isbp);
+    enable_always_inject(isbp);
+  });
+
+  auto row = read_lines_mapping_row(
+      get_configfiles_out_dir(),
+      "Lcom/facebook/redextest/SourceBlocksLinesMapping;.total:([I)I");
+  ASSERT_TRUE(row.isObject());
+  EXPECT_EQ(row["default_file"].asString(), "SourceBlocksLinesMapping.kt");
+  // The first two blocks run the parameter check before the first line entry,
+  // and the ninth runs no instruction, so they cover no line.
+  std::vector<std::set<uint32_t>> block_lines;
+  for (const auto& block : row["block_list"]) {
+    block_lines.push_back(lines_of_block(block));
+  }
+  EXPECT_EQ(block_lines,
+            std::vector<std::set<uint32_t>>({{},
+                                             {},
+                                             {12},
+                                             {12},
+                                             {12},
+                                             {12},
+                                             {12},
+                                             {12},
+                                             {},
+                                             {12},
+                                             {12},
+                                             {12},
+                                             {12}}));
+}
+
+// An inline function declared in the method's own file: the lines of its
+// inlined body are lines of that file too, and so is the call site.
+TEST_F(SourceBlocksTest, lines_mapping_keeps_same_file_inlined_lines) {
+  InsertSourceBlocksPass isbp{};
+  run_passes({&isbp}, nullptr, Json::nullValue, [&](const auto&) {
+    enable_pass(isbp);
+    enable_always_inject(isbp);
+  });
+
+  auto row = read_lines_mapping_row(
+      get_configfiles_out_dir(),
+      "Lcom/facebook/redextest/SourceBlocksLinesMapping;.totalSameFile:([I)I");
+  ASSERT_TRUE(row.isObject());
+  EXPECT_EQ(row["default_file"].asString(), "SourceBlocksLinesMapping.kt");
+  EXPECT_EQ(lines_of_all_blocks(row), std::set<uint32_t>({16, 21, 22, 23}));
+}
+
+namespace {
+
+constexpr char kProfileFilesSeparator = IS_WINDOWS ? ';' : ':';
+
+Json::Value profile_files_config(const std::string& profile_files) {
+  Json::Value pass_conf = Json::objectValue;
+  pass_conf["profile_files"] = profile_files;
+  pass_conf["force_run"] = true;
+  Json::Value conf_val = Json::objectValue;
+  conf_val["InsertSourceBlocksPass"] = pass_conf;
+  return conf_val;
+}
+
+} // namespace
+
+// A profile list such as "a.csv::b.csv" or "a.csv:" has an entry that names
+// no file. Reading the configuration rejects it before the loader looks for
+// a profile under that name.
+TEST_F(SourceBlocksTest, empty_profile_files_entry_is_rejected) {
+  auto write_profile = [&](const std::string& name,
+                           const std::string& interaction) {
+    auto path = get_configfiles_out_dir() + "/" + name;
+    std::ofstream out(path);
+    out << "interaction,appear#\n"
+        << interaction << ",4\n"
+        << "name,profiled_srcblks_exprs\n";
+    return path;
+  };
+  auto cold_start = write_profile("cold_start.csv", "ColdStart");
+  auto other = write_profile("other.csv", "Other");
+
+  for (const auto& profile_files :
+       {cold_start + kProfileFilesSeparator + kProfileFilesSeparator + other,
+        cold_start + kProfileFilesSeparator}) {
+    InsertSourceBlocksPass isbp{};
+    EXPECT_THAT(
+        [&] {
+          run_passes({&isbp}, nullptr, profile_files_config(profile_files));
+        },
+        ::testing::ThrowsMessage<RedexException>(
+            ::testing::HasSubstr("empty entry")))
+        << profile_files;
+  }
+}
+
+// Each profile file contributes the values of the interaction its header
+// names, and interactions are looked up by name. Two files for the same
+// interaction would leave one of them unreachable by name, so the pass
+// rejects them and names the interaction.
+TEST_F(SourceBlocksTest, duplicate_profile_interaction_is_rejected) {
+  auto write_profile = [&](const std::string& name) {
+    auto path = get_configfiles_out_dir() + "/" + name;
+    std::ofstream out(path);
+    out << "interaction,appear#\n"
+        << "ColdStart,4\n"
+        << "name,profiled_srcblks_exprs\n"
+        << "Lcom/facebook/redextest/SourceBlocksTest;.bar:()V,(0.1:0.2)\n";
+    return path;
+  };
+  auto profile_files = write_profile("first.csv") + kProfileFilesSeparator +
+                       write_profile("second.csv");
+
+  InsertSourceBlocksPass isbp{};
+  EXPECT_THAT(
+      [&] {
+        run_passes({&isbp}, nullptr, profile_files_config(profile_files));
+      },
+      ::testing::ThrowsMessage<RedexException>(::testing::HasSubstr(
+          "More than one profile declares interaction ColdStart")));
 }

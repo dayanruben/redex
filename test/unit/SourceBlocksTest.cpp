@@ -9,7 +9,9 @@
 #include "Debug.h"
 #include "SourceBlocksViolations.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -33,6 +35,7 @@
 #include "RedexContext.h"
 #include "RedexTest.h"
 #include "Show.h"
+#include "SourceBlockConsistencyCheck.h"
 
 using namespace cfg;
 using namespace source_blocks;
@@ -476,11 +479,137 @@ TEST_F(SourceBlocksTest, complex_deserialize_global_default) {
   EXPECT_EQ(res.serialized, "(0 g(1 g(2) t(3 g)) b(4 g))");
   EXPECT_TRUE(res.profile_success);
   EXPECT_EQ(get_blocks_as_txt({b, b1, b2, b3, b4}),
-            R"(B0: LFoo;.bar:()V@0(1:1)
-B1: LFoo;.bar:()V@1(1:1)
-B2: LFoo;.bar:()V@4(1:1)
-B3: LFoo;.bar:()V@2(1:1)
-B4: LFoo;.bar:()V@3(1:1))");
+            R"(B0: LFoo;.bar:()V@0(1:100)
+B1: LFoo;.bar:()V@1(1:100)
+B2: LFoo;.bar:()V@4(1:100)
+B3: LFoo;.bar:()V@2(1:100)
+B4: LFoo;.bar:()V@3(1:100))");
+}
+
+// `appear100` is a percentage of runs, so the global default must read as hot
+// under every `block_appear100_threshold` (0-100), not only those up to 1.
+TEST_F(SourceBlocksTest, global_default_is_hot_under_any_appear100_threshold) {
+  auto* method = create_method();
+  method->get_code()->build_cfg();
+  auto& cfg = method->get_code()->cfg();
+
+  ASSERT_EQ(cfg.num_blocks(), 1u);
+  auto* b = cfg.blocks()[0];
+  auto* b1 = cfg.create_block();
+  auto* b2 = cfg.create_block();
+  auto* b3 = cfg.create_block();
+  cfg.add_edge(b, b1, EDGE_GOTO);
+  cfg.add_edge(b, b2, EDGE_BRANCH);
+  cfg.add_edge(b1, b3, EDGE_GOTO);
+  cfg.add_edge(b2, b3, EDGE_GOTO);
+
+  auto profile = single_profile("(0:0 g(0:0 g(0:0)) b(0:0 g))");
+  insert_custom_source_blocks(&method->get_deobfuscated_name(), &cfg, profile,
+                              /*serialize=*/false,
+                              /*insert_after_excs=*/false,
+                              /*enable_fuzzing=*/false);
+  adjust_block_hits_with_appear100_threshold(&cfg, 100);
+
+  for (auto* block : {b, b1, b2, b3}) {
+    EXPECT_TRUE(is_hot(block, 100)) << get_blocks_as_txt({block});
+  }
+}
+
+// With `disable_violation_fixes` set, the global default keeps `appear100` 1,
+// so a `block_appear100_threshold` of 50 zeroes every block, as before the fix.
+TEST_F(SourceBlocksTest, global_default_with_disable_violation_fixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto* method = create_method();
+  method->get_code()->build_cfg();
+  auto& cfg = method->get_code()->cfg();
+
+  ASSERT_EQ(cfg.num_blocks(), 1u);
+  auto* b = cfg.blocks()[0];
+  auto* b1 = cfg.create_block();
+  cfg.add_edge(b, b1, EDGE_GOTO);
+
+  auto profile = single_profile("(0:0 g(0:0))");
+  insert_custom_source_blocks(&method->get_deobfuscated_name(), &cfg, profile,
+                              /*serialize=*/false,
+                              /*insert_after_excs=*/false,
+                              /*enable_fuzzing=*/false);
+  EXPECT_EQ(get_blocks_as_txt({b, b1}), R"(B0: LFoo;.bar:()V@0(1:1)
+B1: LFoo;.bar:()V@1(1:1))");
+  adjust_block_hits_with_appear100_threshold(&cfg, 50);
+  EXPECT_EQ(get_blocks_as_txt({b, b1}), R"(B0: LFoo;.bar:()V@0(0:1)
+B1: LFoo;.bar:()V@1(0:1))");
+}
+
+// Fuzzing visits every block of the method and gives each one a value.
+TEST_F(SourceBlocksTest, fuzzing_fills_every_block) {
+  auto* method = create_method();
+  method->get_code()->build_cfg();
+  auto& cfg = method->get_code()->cfg();
+
+  auto* b = cfg.blocks()[0];
+  auto* b1 = cfg.create_block();
+  auto* b2 = cfg.create_block();
+  auto* b3 = cfg.create_block();
+  cfg.add_edge(b, b1, EDGE_GOTO);
+  cfg.add_edge(b, b2, EDGE_BRANCH);
+  cfg.add_edge(b1, b3, EDGE_GOTO);
+  cfg.add_edge(b2, b3, EDGE_GOTO);
+
+  insert_custom_source_blocks(&method->get_deobfuscated_name(), &cfg,
+                              {SourceBlock::Val::none()},
+                              /*serialize=*/false,
+                              /*insert_after_excs=*/false,
+                              /*enable_fuzzing=*/true);
+
+  for (auto* block : {b, b1, b2, b3}) {
+    auto* sb = get_first_source_block(block);
+    ASSERT_NE(sb, nullptr);
+    auto val = sb->get_val(0);
+    ASSERT_TRUE(val);
+    EXPECT_TRUE(*val == 0.0f || *val == 1.0f) << "B" << block->id();
+  }
+}
+
+// Fuzzed hot methods get an appear100 drawn from the whole percentage range
+// [0, 100], so an appear100 threshold such as InsertSourceBlocks'
+// `block_appear100_threshold` keeps some of them hot.
+TEST_F(SourceBlocksTest, fuzzing_appear100_is_a_percentage) {
+  constexpr size_t kMethods = 50;
+  constexpr int32_t kThreshold = 50;
+  size_t hot_methods = 0;
+  size_t hot_at_threshold = 0;
+  for (size_t i = 0; i < kMethods; ++i) {
+    auto* method = create_method();
+    method->get_code()->build_cfg();
+    auto& cfg = method->get_code()->cfg();
+
+    insert_custom_source_blocks(&method->get_deobfuscated_name(), &cfg,
+                                {SourceBlock::Val::none()},
+                                /*serialize=*/false,
+                                /*insert_after_excs=*/false,
+                                /*enable_fuzzing=*/true);
+
+    auto* sb = get_first_source_block(cfg.entry_block());
+    ASSERT_NE(sb, nullptr);
+    auto appear100 = sb->get_appear100(0);
+    ASSERT_TRUE(appear100);
+    EXPECT_GE(*appear100, 0.0f);
+    EXPECT_LE(*appear100, 100.0f);
+    if (!is_hot(cfg.entry_block())) {
+      continue;
+    }
+    ++hot_methods;
+
+    adjust_block_hits_with_appear100_threshold(&cfg, kThreshold);
+    if (is_hot(cfg.entry_block())) {
+      EXPECT_GE(*appear100, static_cast<float>(kThreshold));
+      ++hot_at_threshold;
+    }
+  }
+  ASSERT_GT(hot_methods, 0u);
+  EXPECT_GT(hot_at_threshold, 0u);
+  EXPECT_LT(hot_at_threshold, hot_methods);
 }
 
 TEST_F(SourceBlocksTest, complex_deserialize_default) {
@@ -787,6 +916,69 @@ TEST_F(SourceBlocksTest, chain_and_dom_magnitude_fires_below_entry_block) {
   EXPECT_EQ(violations, 1u);
 }
 
+// Counts are floats, so two source blocks of one block that both say "ran 3
+// times" can differ in the last bit: 3.0000002f is the float right above 3.0f.
+// Within a block, that is no violation in either order. A real difference is
+// one.
+TEST_F(SourceBlocksTest, chain_and_dom_ignores_float_noise_within_block) {
+  auto count = [&](const std::string& first, const std::string& second) {
+    auto* method = create_method("LChainNoise");
+    method->set_code(assembler::ircode_from_string(R"(
+      (
+        (load-param v0)
+        (.src_block "LChainNoise;.bar:()V" 0 ()" + first +
+                                                   R"( 1.0))
+        (const v1 0)
+        (.src_block "LChainNoise;.bar:()V" 1 ()" + second +
+                                                   R"( 1.0))
+        (return-void)
+      )
+    )"));
+    method->get_code()->build_cfg();
+    return source_blocks::compute(
+        source_blocks::ViolationsHelper::Violation::kChainAndDom,
+        method->get_code()->cfg());
+  };
+  EXPECT_EQ(count("3.0", "3.0000002"), 0u);
+  EXPECT_EQ(count("3.0000002", "3.0"), 0u);
+  EXPECT_EQ(count("3.0", "3.1"), 1u);
+  EXPECT_EQ(count("3.1", "3.0"), 1u);
+  EXPECT_EQ(count("0.0", "3.0"), 1u);
+}
+
+// The successors of a block that ran 3 times ran 1 + 2 times in exact
+// arithmetic, but the block's count can come out a float ulp above their sum.
+// That is no violation. Successors that ran fewer times than the block are
+// one.
+TEST_F(SourceBlocksTest, hot_all_children_cold_ignores_float_noise) {
+  auto count = [&](const std::string& head, const std::string& second) {
+    auto* method = create_method("LChildrenNoise");
+    method->set_code(assembler::ircode_from_string(R"(
+      (
+        (load-param v0)
+        (.src_block "LChildrenNoise;.bar:()V" 0 ()" +
+                                                   head + R"( 1.0))
+        (if-eqz v0 :second)
+
+        (.src_block "LChildrenNoise;.bar:()V" 1 (1.0 1.0))
+        (return-void)
+
+        (:second)
+        (.src_block "LChildrenNoise;.bar:()V" 2 ()" +
+                                                   second + R"( 1.0))
+        (return-void)
+      )
+    )"));
+    method->get_code()->build_cfg();
+    return source_blocks::compute(
+        source_blocks::ViolationsHelper::Violation::KHotAllChildrenCold,
+        method->get_code()->cfg());
+  };
+  EXPECT_EQ(count("3.0000002", "2.0"), 0u);
+  EXPECT_EQ(count("3.0", "2.0"), 0u);
+  EXPECT_EQ(count("3.0", "1.5"), 1u);
+}
+
 // The call can throw, so the source block before it does not cover the
 // `return-void` after it. A source block between the two covers it.
 TEST_F(SourceBlocksTest, uncovered_throw_delineated_blocks_counts_segments) {
@@ -815,6 +1007,50 @@ TEST_F(SourceBlocksTest, uncovered_throw_delineated_blocks_counts_segments) {
     )
   )"),
             0u);
+}
+
+// Instrumented builds chain consecutive source blocks. The invoke may throw,
+// so SB1 may run less often than SB0, but nothing separates SB2 from SB1: hot
+// SB1 followed by cold SB2 is a violation inside the chain, and the only one
+// here. The violation printout must mark what the counter counts.
+TEST_F(SourceBlocksTest, chain_and_dom_printout_marks_chain_after_throw) {
+  ScopedConsecutiveStyle style(IRList::ConsecutiveStyle::kChain);
+
+  auto* method = create_method("LChainThrow");
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (.src_block "LChainThrow;.bar:()V" 0 (2.0 1.0))
+      (invoke-static () "LChainThrow;.callee:()V")
+      (.src_block "LChainThrow;.bar:()V" 1 (1.0 1.0))
+      (.src_block "LChainThrow;.bar:()V" 2 (0.0 1.0))
+      (return-void)
+    )
+  )"));
+  auto* code = method->get_code();
+  code->build_cfg();
+
+  const SourceBlock* chain_head = nullptr;
+  for (const auto& mie : *code->cfg().entry_block()) {
+    if (mie.type == MFLOW_SOURCE_BLOCK && mie.src_block->id == 1) {
+      chain_head = mie.src_block.get();
+    }
+  }
+  ASSERT_NE(chain_head, nullptr);
+  ASSERT_NE(chain_head->next, nullptr);
+  EXPECT_EQ(compute(ViolationsHelper::Violation::kChainAndDom, code->cfg()),
+            1u);
+  code->clear_cfg();
+
+  ::Scope scope{type_class(method->get_class())};
+  ViolationsHelper::Params params;
+  params.kinds = {ViolationsHelper::Violation::kChainAndDom};
+  params.to_vis = {show(method)};
+  ViolationsHelper vh(params, scope);
+
+  testing::internal::CaptureStderr();
+  vh.process(nullptr);
+  auto printout = testing::internal::GetCapturedStderr();
+  EXPECT_NE(printout.find(" !!! IN_CHAIN 1\n"), std::string::npos) << printout;
 }
 
 // The whole-CFG scale is a SHARE of the dominated block's executions, so it is
@@ -857,6 +1093,119 @@ TEST_F(SourceBlocksTest, normalize_cfg_clamps_factor_at_one) {
                                       /*interactions=*/1);
 
   EXPECT_EQ(get_blocks_as_txt(bar_cfg.blocks()), before);
+}
+
+// With counts, a callee whose entry count is below the callsite's is raised by
+// the factor, but no block above the callsite's count. Here the entry reads
+// 0.001 against a callsite of 5, a factor of 5000: the block at 1.0 stops at 5
+TEST_F(SourceBlocksTest, normalize_cfg_raises_to_the_callsite_with_counts) {
+  g_redex->preserve_count_integrity = true;
+  ScopeGuard restore{[]() { g_redex->preserve_count_integrity = false; }};
+  auto* bar_method = create_method("LBar");
+  bar_method->set_code(assembler::ircode_from_string(R"(
+    (
+      (.src_block "LBar;.bar:()V" 0 (0.001 1.0))
+      (const v0 0)
+      (if-eqz v0 :true)
+      (.src_block "LBar;.bar:()V" 1 (0.0005 1.0))
+      (const v1 2)
+      (goto :end)
+
+      (:true)
+      (.src_block "LBar;.bar:()V" 2 (1.0 1.0))
+      (const v1 1)
+
+      (:end)
+      (.src_block "LBar;.bar:()V" 3 (0.001 1.0))
+      (return-void)
+    )
+  )"));
+  bar_method->get_code()->build_cfg();
+  auto& bar_cfg = bar_method->get_code()->cfg();
+
+  const auto* s = DexString::make_string("dominating");
+  SourceBlock dominating(s, 0,
+                         std::vector<SourceBlock::Val>{SourceBlock::Val(5, 1)});
+  source_blocks::normalize::normalize(bar_cfg, &dominating,
+                                      /*interactions=*/1);
+
+  std::map<uint32_t, float> vals;
+  for (auto* b : bar_cfg.blocks()) {
+    for (auto* sb : source_blocks::gather_source_blocks(b)) {
+      vals[sb->id] = sb->get_val(0).value_or(-1.0f);
+    }
+  }
+  EXPECT_FLOAT_EQ(vals.at(0), 5.0f);
+  EXPECT_FLOAT_EQ(vals.at(1), 2.5f);
+  EXPECT_FLOAT_EQ(vals.at(2), 5.0f);
+  EXPECT_FLOAT_EQ(vals.at(3), 5.0f);
+}
+
+namespace {
+
+// The value of a join at (4 80) after `scale_source_blocks`, when its four
+// predecessors ran once each, with the given appearances, in this order.
+SourceBlock::Val scaled_join_after_arms(
+    const std::vector<std::string>& appearances) {
+  std::string arms;
+  for (size_t i = 0; i < appearances.size(); ++i) {
+    arms += "(:arm" + std::to_string(i) + " " + std::to_string(i) + ")\n" +
+            "(.src_block \"LFoo;.bar:(I)V\" " + std::to_string(i + 2) + " (1 " +
+            appearances[i] + "))\n" +
+            "(invoke-static () \"LFoo;.f:()V\")\n(goto :join)\n";
+  }
+  auto code = assembler::ircode_from_string(
+      R"((
+        (load-param v0)
+        (.src_block "LFoo;.bar:(I)V" 0 (4 100))
+        (switch v0 (:arm0 :arm1 :arm2 :arm3))
+        (.src_block "LFoo;.bar:(I)V" 1 (0 0))
+        (return-void)
+      )" +
+      arms + R"(
+        (:join)
+        (.src_block "LFoo;.bar:(I)V" 6 (4 80))
+        (return-void)
+      ))");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  for (auto* b : cfg.blocks()) {
+    auto* sb = source_blocks::get_first_source_block(b);
+    if (sb != nullptr && sb->id == 6) {
+      always_assert(b->preds().size() == appearances.size());
+      source_blocks::scale_source_blocks(b);
+      return sb->get_at(0);
+    }
+  }
+  not_reached();
+}
+
+} // namespace
+
+// A join's appearance bound is the sum of its predecessors' appearances,
+// summed in ascending order, so it does not depend on the order of the
+// predecessors. Summed in their order in float, 79.5 + 0.1 + 0.2 + 0.2 reads
+// 79.999992 when 79.5 comes first and 80 otherwise, and 80 is a hotness
+// threshold. The second set sums, in ascending order in double, to the float
+// just below 80, whichever order its predecessors come in.
+TEST_F(SourceBlocksTest, scale_source_blocks_sum_ignores_predecessor_order) {
+  auto value = scaled_join_after_arms({"79.5", "0.1", "0.2", "0.2"});
+  ASSERT_TRUE(value);
+  EXPECT_EQ(value->val, 4);
+  EXPECT_EQ(value->appear100, 80);
+  auto reversed = scaled_join_after_arms({"0.2", "0.2", "0.1", "79.5"});
+  ASSERT_TRUE(reversed);
+  EXPECT_EQ(reversed->appear100, 80);
+
+  const std::vector<std::string> tiny{"79.999992370605", "3.6954879760742e-6",
+                                      "5.9604637669963e-8",
+                                      "5.9604637669963e-8"};
+  auto forward = scaled_join_after_arms(tiny);
+  auto backward = scaled_join_after_arms({tiny.rbegin(), tiny.rend()});
+  ASSERT_TRUE(forward);
+  ASSERT_TRUE(backward);
+  EXPECT_EQ(forward->appear100, std::nextafter(80.0f, 0.0f));
+  EXPECT_EQ(backward->appear100, forward->appear100);
 }
 
 // With `disable_violation_fixes` set, the whole-CFG scale is not clamped, as
@@ -2049,6 +2398,43 @@ TEST_F(SourceBlocksTest, insert_source_blocks_summing_call_sites) {
   EXPECT_FLOAT_EQ(*sb->get_val(0), 30.0f);
   EXPECT_FLOAT_EQ(*sb->get_appear100(0), 90.0f);
 }
+
+// A call that never ran does not make the method created for it appear, even
+// in a caller that appears in most runs.
+TEST_F(SourceBlocksTest,
+       summing_call_sites_takes_appear100_only_from_calls_that_ran) {
+  const auto* s = DexString::make_string("x");
+  // Never ran in either interaction, in a caller that appears in most runs
+  SourceBlock cold(s, 7,
+                   std::vector<SourceBlock::Val>{SourceBlock::Val(0, 90),
+                                                 SourceBlock::Val(0, 50)});
+  // Ran twice in the first interaction only
+  SourceBlock hot(s, 8,
+                  std::vector<SourceBlock::Val>{SourceBlock::Val(2, 30),
+                                                SourceBlock::Val(0, 20)});
+  auto insert = [&]() {
+    auto* method = create_method("LBar");
+    method->set_code(assembler::ircode_from_string("((return-void))"));
+    method->get_code()->build_cfg();
+    source_blocks::insert_source_blocks_summing_call_sites(method,
+                                                           {&cold, &hot});
+    return source_blocks::get_first_source_block_of_method(method);
+  };
+
+  auto* sb = insert();
+  ASSERT_NE(sb, nullptr);
+  EXPECT_FLOAT_EQ(*sb->get_val(0), 2.0f);
+  EXPECT_FLOAT_EQ(*sb->get_appear100(0), 30.0f);
+  EXPECT_FLOAT_EQ(*sb->get_val(1), 0.0f);
+  EXPECT_FLOAT_EQ(*sb->get_appear100(1), 0.0f);
+
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  sb = insert();
+  ASSERT_NE(sb, nullptr);
+  EXPECT_FLOAT_EQ(*sb->get_appear100(0), 90.0f);
+  EXPECT_FLOAT_EQ(*sb->get_appear100(1), 50.0f);
+}
 TEST_F(SourceBlocksTest, violation_name_round_trip) {
   for (size_t i = 0;
        i != static_cast<size_t>(ViolationsHelper::Violation::ViolationSize);
@@ -2830,4 +3216,228 @@ TEST_F(SourceBlocksTest, add_source_blocks_pairwise) {
       have_same_source_block_counts(block, other->cfg().entry_block()));
   EXPECT_FALSE(add_source_blocks_pairwise(block, other->cfg().entry_block()));
   EXPECT_FLOAT_EQ(sbs[0]->get_val(0).value(), 4);
+}
+
+namespace {
+
+// Logs `method` the way `methods_to_vis` asks for, with the
+// `print_all_violations` listing when `print_all` is set, and returns the log.
+std::string log_hot_no_hot_pred(DexMethod* method,
+                                bool ignore_undefined = false,
+                                bool print_all = false) {
+  ::Scope scope{type_class(method->get_class())};
+  ViolationsHelper::Params params;
+  params.kinds = {ViolationsHelper::Violation::kHotNoHotPred};
+  params.to_vis = {show(method)};
+  params.ignore_undefined = ignore_undefined;
+  params.print_all_violations = print_all;
+  testing::internal::CaptureStderr();
+  ViolationsHelper vh(std::move(params), scope);
+  auto log = testing::internal::GetCapturedStderr();
+  vh.silence();
+  return log;
+}
+
+// The ids of the source blocks the HotNoHotPred printout in `log` marks as
+// violations. A marker sits on the line right after the source block it marks.
+std::vector<uint32_t> marked_hot_no_hot_pred(const std::string& log) {
+  static const std::regex kSourceBlockLine(R"(SOURCE-BLOCKS: \S+@(\d+)\()");
+  std::vector<uint32_t> marked;
+  std::string previous;
+  std::istringstream lines(log);
+  for (std::string line; std::getline(lines, line); previous = line) {
+    if (line.find("!!! HOT BLOCK NO HOT PRED") == std::string::npos) {
+      continue;
+    }
+    std::smatch match;
+    if (std::regex_search(previous, match, kSourceBlockLine)) {
+      marked.push_back(static_cast<uint32_t>(std::stoul(match[1].str())));
+    } else {
+      ADD_FAILURE() << "marker after a line without a source block:\n" << log;
+    }
+  }
+  return marked;
+}
+
+std::vector<uint32_t> marked_hot_no_hot_pred(DexMethod* method,
+                                             bool ignore_undefined = false) {
+  return marked_hot_no_hot_pred(log_hot_no_hot_pred(method, ignore_undefined));
+}
+
+size_t count_hot_no_hot_pred(DexMethod* method, bool ignore_undefined = false) {
+  auto* code = method->get_code();
+  code->build_cfg();
+  auto count = compute(ViolationsHelper::Violation::kHotNoHotPred, code->cfg(),
+                       ignore_undefined);
+  code->clear_cfg();
+  return count;
+}
+
+} // namespace
+
+// The `then` block runs in the second interaction, where its only predecessor
+// never ran. The printout must mark the block the count counts, rather than
+// accept it because the predecessor ran in some other interaction.
+TEST_F(SourceBlocksTest, hot_no_hot_pred_printout_compares_each_interaction) {
+  auto* method = create_method("LNoHotPredInteraction");
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:()V" 0 (1.0 1.0) (0.0 1.0))
+      (if-eqz v0 :end)
+
+      (.src_block "LFoo;.bar:()V" 1 (0.0 1.0) (1.0 1.0))
+      (const v1 0)
+
+      (:end)
+      (.src_block "LFoo;.bar:()V" 2 (1.0 1.0) (1.0 1.0))
+      (return-void)
+    )
+  )"));
+
+  EXPECT_EQ(count_hot_no_hot_pred(method), 1u);
+  EXPECT_EQ(marked_hot_no_hot_pred(method), std::vector<uint32_t>{1});
+
+  // The `print_all_violations` listing names the block's predecessor.
+  auto log = log_hot_no_hot_pred(method, /*ignore_undefined=*/false,
+                                 /*print_all=*/true);
+  EXPECT_NE(log.find("HotNoHotPred: B0, "), std::string::npos) << log;
+}
+
+// The `then` block runs twice as often as its only predecessor.
+TEST_F(SourceBlocksTest, hot_no_hot_pred_printout_compares_counts) {
+  auto* method = create_method("LNoHotPredCounts");
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:()V" 0 (1.0 1.0))
+      (if-eqz v0 :end)
+
+      (.src_block "LFoo;.bar:()V" 1 (2.0 1.0))
+      (const v1 0)
+
+      (:end)
+      (.src_block "LFoo;.bar:()V" 2 (2.0 1.0))
+      (return-void)
+    )
+  )"));
+
+  EXPECT_EQ(count_hot_no_hot_pred(method), 1u);
+  EXPECT_EQ(marked_hot_no_hot_pred(method), std::vector<uint32_t>{1});
+}
+
+// A block is judged by its first source block. Source block 2 is hot after a
+// cold source block in the same block, which is a chain problem, not a block
+// without hot predecessors.
+TEST_F(SourceBlocksTest, hot_no_hot_pred_printout_checks_first_source_block) {
+  auto* method = create_method("LNoHotPredFirst");
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:()V" 0 (0.0 0.0))
+      (if-eqz v0 :end)
+
+      (.src_block "LFoo;.bar:()V" 1 (0.0 0.0))
+      (invoke-static () "LFoo;.baz:()V")
+      (.src_block "LFoo;.bar:()V" 2 (1.0 1.0))
+
+      (:end)
+      (.src_block "LFoo;.bar:()V" 3 (0.0 0.0))
+      (return-void)
+    )
+  )"));
+
+  EXPECT_EQ(count_hot_no_hot_pred(method), 0u);
+  EXPECT_EQ(marked_hot_no_hot_pred(method), std::vector<uint32_t>{});
+}
+
+// With `ignore_undefined`, the `then` block's missing second value must not
+// hide the violation in its first interaction from the printout when the count
+// counts it.
+TEST_F(SourceBlocksTest,
+       hot_no_hot_pred_printout_handles_undefined_like_count) {
+  auto* method = create_method("LNoHotPredUndefined");
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:()V" 0 (0.0 1.0) (1.0 1.0))
+      (if-eqz v0 :end)
+
+      (.src_block "LFoo;.bar:()V" 1 (1.0 1.0) ())
+      (const v1 0)
+
+      (:end)
+      (.src_block "LFoo;.bar:()V" 2 (1.0 1.0) (1.0 1.0))
+      (return-void)
+    )
+  )"));
+
+  EXPECT_EQ(count_hot_no_hot_pred(method, /*ignore_undefined=*/true), 1u);
+  EXPECT_EQ(marked_hot_no_hot_pred(method, /*ignore_undefined=*/true),
+            std::vector<uint32_t>{1});
+}
+
+namespace {
+
+void remove_source_blocks_with_ids(ControlFlowGraph& cfg,
+                                   const std::vector<uint32_t>& ids) {
+  for (auto* b : cfg.blocks()) {
+    for (auto it = b->begin(); it != b->end();) {
+      if (it->type == MFLOW_SOURCE_BLOCK &&
+          std::find(ids.begin(), ids.end(), it->src_block->id) != ids.end()) {
+        always_assert(!it->src_block->next);
+        it = b->remove_mie(it);
+        continue;
+      }
+      ++it;
+    }
+  }
+}
+
+} // namespace
+
+TEST_F(SourceBlocksTest, consistency_check_no_false_report_after_violation) {
+  // Dominator tree of the source blocks: 0 -> {1, 2}, 2 -> {3, 4} and
+  // 4 -> {5, 6}. Removing a source block models a pass that drops it.
+  auto* method = create_method("LSbcc");
+  method->set_code(assembler::ircode_from_string(R"((
+    (.src_block "LSbcc;.bar:()V" 0 (1.0 1.0))
+    (const v0 0)
+    (if-eqz v0 :a)
+    (.src_block "LSbcc;.bar:()V" 1 (1.0 1.0))
+    (return-void)
+    (:a)
+    (.src_block "LSbcc;.bar:()V" 2 (1.0 1.0))
+    (if-eqz v0 :b)
+    (.src_block "LSbcc;.bar:()V" 3 (1.0 1.0))
+    (return-void)
+    (:b)
+    (.src_block "LSbcc;.bar:()V" 4 (1.0 1.0))
+    (if-eqz v0 :c)
+    (.src_block "LSbcc;.bar:()V" 5 (1.0 1.0))
+    (return-void)
+    (:c)
+    (.src_block "LSbcc;.bar:()V" 6 (1.0 1.0))
+    (return-void)
+  ))"));
+  method->get_code()->build_cfg();
+  auto& cfg = method->get_code()->cfg();
+  Scope scope{type_class(method->get_class())};
+
+  SourceBlockConsistencyCheck sbcc;
+  sbcc.initialize(scope);
+  EXPECT_EQ(sbcc.run(scope), 0u);
+
+  // 4 goes while 5 and 6, which it dominates, stay: inconsistent.
+  remove_source_blocks_with_ids(cfg, {4});
+  EXPECT_EQ(sbcc.run(scope), 1u);
+
+  // The rest of 4's subtree goes: consistent.
+  remove_source_blocks_with_ids(cfg, {5, 6});
+  EXPECT_EQ(sbcc.run(scope), 0u);
+
+  // The rest of 2's subtree goes. Nothing 2 dominates survives, so this is
+  // consistent; the removal of 4 was reported when it happened.
+  remove_source_blocks_with_ids(cfg, {2, 3});
+  EXPECT_EQ(sbcc.run(scope), 0u);
 }

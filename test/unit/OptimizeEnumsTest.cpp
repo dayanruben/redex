@@ -24,6 +24,7 @@
 #include "EnumAnalyzeGeneratedMethods.h"
 #include "EnumClinitAnalysis.h"
 #include "EnumConfig.h"
+#include "EnumTransformer.h"
 #include "EnumUpcastAnalysis.h"
 #include "IRAssembler.h"
 #include "IRTypeChecker.h"
@@ -37,6 +38,7 @@
 #include "RemoveNullcheckStringArg.h"
 #include "ScopedCFG.h"
 #include "Show.h"
+#include "SourceBlocks.h"
 #include "TypeUtil.h"
 #include "Walkers.h"
 
@@ -44,11 +46,57 @@ using namespace testing;
 
 class OptimizeEnumsTest : public RedexTest {};
 
-optimize_enums::ParamSummary get_summary(const std::string& s_expr) {
-  auto* method = assembler::method_from_string(s_expr);
-  method->get_code()->build_cfg();
-  return optimize_enums::calculate_param_summary(method,
-                                                 type::java_lang_Object());
+// The parameter summaries of the methods of class `LFoo;`, given as s-exprs,
+// computed by `calculate_param_summaries` as the pass computes them. Each call
+// creates the class `LFoo<suffix>;`, so calls with different suffixes do not
+// collide.
+optimize_enums::SummaryMap foo_summaries(
+    std::vector<std::string> methods,
+    const std::function<void(DexMethod*)>& prepare = {},
+    const std::string& suffix = "") {
+  const std::string name = "LFoo" + suffix + ";";
+  for (auto& s_expr : methods) {
+    boost::replace_all(s_expr, "LFoo;", name);
+  }
+  ClassCreator creator(DexType::make_type(name));
+  creator.set_super(type::java_lang_Object());
+  creator.set_access(ACC_PUBLIC);
+  for (const auto& s_expr : methods) {
+    auto* method = assembler::method_from_string(s_expr);
+    if (prepare) {
+      prepare(method);
+    }
+    if (method->get_code() != nullptr) {
+      method->get_code()->build_cfg();
+    }
+    creator.add_method(method);
+  }
+  Scope scope{creator.create()};
+  auto override_graph = method_override_graph::build_graph(scope);
+  optimize_enums::SummaryMap summaries;
+  optimize_enums::calculate_param_summaries(scope, *override_graph, &summaries);
+  return summaries;
+}
+
+// The summary of the one method `s_expr` of `LFoo;`, or an empty summary.
+optimize_enums::ParamSummary get_summary(
+    const std::string& s_expr,
+    const std::function<void(DexMethod*)>& prepare = {}) {
+  // Each method gets a class of its own, so a test may summarize another body
+  // under the same name.
+  static size_t count = 0;
+  const DexMethod* summarized = nullptr;
+  auto summaries = foo_summaries(
+      {s_expr},
+      [&](DexMethod* method) {
+        summarized = method;
+        if (prepare) {
+          prepare(method);
+        }
+      },
+      "Single" + std::to_string(count++));
+  const auto* summary = summaries.get(summarized);
+  return summary == nullptr ? optimize_enums::ParamSummary() : *summary;
 }
 
 TEST_F(OptimizeEnumsTest, test_param_summary_generating) {
@@ -431,6 +479,30 @@ DexStore create_enum_store(const std::string& values_name = "$VALUES") {
   return store;
 }
 
+// Read summaries over every class the test created, for the analyses that
+// take them. `TestReadSummaries().get()` may be passed straight to a call: the
+// temporary outlives the call.
+class TestReadSummaries {
+ public:
+  TestReadSummaries()
+      : m_override_graph(method_override_graph::build_graph(all_classes())),
+        m_reads(*m_override_graph) {}
+
+  optimize_enums::ConstantReadSummaries* get() { return &m_reads; }
+
+ private:
+  static Scope all_classes() {
+    Scope scope;
+    g_redex->walk_type_class([&](const DexType*, const DexClass* cls) {
+      scope.push_back(const_cast<DexClass*>(cls));
+    });
+    return scope;
+  }
+
+  std::unique_ptr<const method_override_graph::Graph> m_override_graph;
+  optimize_enums::ConstantReadSummaries m_reads;
+};
+
 // Analyzes `cls`'s <clinit> with summaries built over every class the test
 // created.
 optimize_enums::EnumAttributes analyze_clinit(const DexClass* cls,
@@ -506,6 +578,107 @@ TEST_F(OptimizeEnumsTest, analyzeRConstMembers) {
   EXPECT_EQ(rconst_count, 2);
 }
 
+// With counts, the substitute for `Enum.name()` gets the calls' total at its
+// entry, and its switch's cases share it instead of each claiming every call.
+TEST_F(OptimizeEnumsTest, nameSubstituteSharesCountsAmongCases) {
+  g_redex->set_sb_interaction_index({{"Fake", 0}});
+  g_redex->preserve_count_integrity = true;
+  DexStoresVector stores({create_enum_store()});
+  auto scope = build_class_scope(stores);
+  auto* bar = scope[0];
+  auto* name_z = assembler::method_from_string(R"(
+    (method (public static) "LBar;.nameZ:()Ljava/lang/String;"
+     (
+      (.src_block "LBar;.nameZ:()Ljava/lang/String;" 0 (12.0 1.0))
+      (sget-object "LBar;.Z:LBar;")
+      (move-result-pseudo-object v0)
+      (invoke-virtual (v0) "LBar;.name:()Ljava/lang/String;")
+      (move-result-object v0)
+      (return-object v0)
+     )
+    )
+  )");
+  name_z->get_code()->build_cfg();
+  bar->add_method(name_z);
+
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  Json::Value conf_obj = Json::nullValue;
+  ConfigFiles dummy_config(conf_obj);
+  dummy_config.parse_global_config();
+  manager.run_passes(stores, dummy_config);
+  g_redex->preserve_count_integrity = false;
+
+  auto* name = bar->find_method_from_simple_deobfuscated_name("redex$OE$name");
+  ASSERT_NE(name, nullptr);
+  cfg::ScopedCFG cfg(name->get_code());
+  std::vector<float> cases;
+  for (auto* b : cfg->blocks()) {
+    auto* sb = source_blocks::get_first_source_block(b);
+    ASSERT_NE(sb, nullptr);
+    if (b == cfg->entry_block()) {
+      EXPECT_FLOAT_EQ(sb->get_val(0).value_or(-1), 12.0f);
+    } else {
+      cases.push_back(sb->get_val(0).value_or(-1));
+    }
+  }
+  EXPECT_THAT(cases, ::testing::ElementsAre(6.0f, 6.0f));
+}
+
+// The substitute for `Enum.name()` appears only in the runs of its calls that
+// ran: `nameZ`'s call never runs, though `nameZ` appears in most runs.
+TEST_F(OptimizeEnumsTest, nameSubstituteAppearsOnlyWhereACallRan) {
+  g_redex->set_sb_interaction_index({{"A", 0}, {"B", 1}});
+  DexStoresVector stores({create_enum_store()});
+  auto scope = build_class_scope(stores);
+  auto* bar = scope[0];
+  for (const auto* code : {R"(
+    (method (public static) "LBar;.nameZ:()Ljava/lang/String;"
+     (
+      (.src_block "LBar;.nameZ:()Ljava/lang/String;" 0 (0.0 80.0) (0.0 50.0))
+      (sget-object "LBar;.Z:LBar;")
+      (move-result-pseudo-object v0)
+      (invoke-virtual (v0) "LBar;.name:()Ljava/lang/String;")
+      (move-result-object v0)
+      (return-object v0)
+     )
+    )
+  )",
+                           R"(
+    (method (public static) "LBar;.nameY:()Ljava/lang/String;"
+     (
+      (.src_block "LBar;.nameY:()Ljava/lang/String;" 0 (1.0 40.0) (0.0 20.0))
+      (sget-object "LBar;.Y:LBar;")
+      (move-result-pseudo-object v0)
+      (invoke-virtual (v0) "LBar;.name:()Ljava/lang/String;")
+      (move-result-object v0)
+      (return-object v0)
+     )
+    )
+  )"}) {
+    auto* method = assembler::method_from_string(code);
+    method->get_code()->build_cfg();
+    bar->add_method(method);
+  }
+
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  Json::Value conf_obj = Json::nullValue;
+  ConfigFiles dummy_config(conf_obj);
+  dummy_config.parse_global_config();
+  manager.run_passes(stores, dummy_config);
+
+  auto* name = bar->find_method_from_simple_deobfuscated_name("redex$OE$name");
+  ASSERT_NE(name, nullptr);
+  cfg::ScopedCFG cfg(name->get_code());
+  auto* sb = source_blocks::get_first_source_block(cfg->entry_block());
+  ASSERT_NE(sb, nullptr);
+  EXPECT_FLOAT_EQ(sb->get_val(0).value_or(-1), 1.0f);
+  EXPECT_FLOAT_EQ(sb->get_appear100(0).value_or(-1), 40.0f);
+  EXPECT_FLOAT_EQ(sb->get_val(1).value_or(-1), 0.0f);
+  EXPECT_FLOAT_EQ(sb->get_appear100(1).value_or(-1), 0.0f);
+}
+
 // The substitute for `Enum.hashCode()` multiplies the ordinal by an odd
 // constant, adds a seed derived from the enum's name ("LBar;" gives 8261) and
 // xors the result with its upper half.
@@ -567,7 +740,53 @@ std::string read_unsafe_enums(const ConfigFiles& conf) {
   return contents.str();
 }
 
-// An enum with an instance kept only in its values array is not boxed.
+// With the `chain` style, the two consecutive source blocks before the
+// `name()` call form one chain, and its last one (count 3) governs the call,
+// as `source_blocks::get_last_source_block_before` reads it. The substitute
+// `redex$OE$name` takes that count, not the head's (11).
+TEST_F(OptimizeEnumsTest, substituteTakesLastSourceBlockOfChain) {
+  ScopedConsecutiveStyle style(IRList::ConsecutiveStyle::kChain);
+  DexStoresVector stores({create_enum_store()});
+  auto scope = build_class_scope(stores);
+  auto* bar = scope[0];
+  auto* name_y = assembler::method_from_string(R"(
+    (method (public static) "LBar;.nameY:()Ljava/lang/String;"
+     (
+      (.src_block "LBar;.nameY:()Ljava/lang/String;" 0 (11 1))
+      (.src_block "LBar;.nameY:()Ljava/lang/String;" 1 (3 1))
+      (sget-object "LBar;.Y:LBar;")
+      (move-result-pseudo-object v0)
+      (invoke-virtual (v0) "LBar;.name:()Ljava/lang/String;")
+      (move-result-object v0)
+      (return-object v0)
+     )
+    )
+  )");
+  name_y->get_code()->build_cfg();
+  auto* head = source_blocks::get_first_source_block(
+      name_y->get_code()->cfg().entry_block());
+  ASSERT_NE(head, nullptr);
+  ASSERT_NE(head->next, nullptr);
+  bar->add_method(name_y);
+
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  Json::Value conf_obj = Json::nullValue;
+  ConfigFiles dummy_config(conf_obj);
+  dummy_config.parse_global_config();
+  manager.run_passes(stores, dummy_config);
+
+  auto* name = bar->find_method_from_simple_deobfuscated_name("redex$OE$name");
+  ASSERT_NE(name, nullptr);
+  auto* sb = source_blocks::get_first_source_block(name->get_code());
+  ASSERT_NE(sb, nullptr);
+  ASSERT_EQ(sb->vals_size, 1u);
+  ASSERT_TRUE(sb->get_val(0).has_value());
+  EXPECT_EQ(*sb->get_val(0), 3.0f);
+}
+
+// An enum with an instance kept only in its values array is not boxed, and the
+// pass records why.
 TEST_F(OptimizeEnumsTest, unstoredConstantKeepsEnum) {
   DexStoresVector stores({create_enum_store()});
   ClassCreator cc(DexType::make_type("LBaz;"));
@@ -627,15 +846,49 @@ TEST_F(OptimizeEnumsTest, unstoredConstantKeepsEnum) {
 
   optimize_enums::OptimizeEnumsPass pass;
   PassManager manager({&pass});
+  auto dir = redex::make_tmp_dir("OptimizeEnumsTest%%%%%%%%");
   ConfigFiles conf(Json::nullValue);
   conf.parse_global_config();
+  conf.set_outdir(dir.path);
   manager.run_passes(stores, conf);
 
   EXPECT_EQ(baz->get_super_class(), type::java_lang_Enum());
+  EXPECT_THAT(read_unsafe_enums(conf), HasSubstr("LBaz;: UnknownConstants\n"));
+}
+
+namespace {
+
+void build_cfgs(const DexClass* cls) {
+  for (auto* m : cls->get_all_methods()) {
+    if (m->get_code() != nullptr && !m->get_code()->cfg_built()) {
+      m->get_code()->build_cfg();
+    }
+  }
+}
+
+} // namespace
+
+// An enum with more constants than `max_enum_size` allows is kept, for that
+// reason.
+TEST_F(OptimizeEnumsTest, enumWithTooManyConstantsIsKeptWithReason) {
+  auto store = create_enum_store();
+  const auto* bar = type_class(DexType::get_type("LBar;"));
+  build_cfgs(bar);
+  optimize_enums::Config roomy(100);
+  auto attributes = std::get<optimize_enums::EnumAttributes>(
+      optimize_enums::check_transformable(bar, roomy,
+                                          TestReadSummaries().get()));
+  optimize_enums::Config tight(
+      static_cast<uint32_t>(attributes.m_constants_map.size() - 1));
+  EXPECT_EQ(
+      std::get<optimize_enums::UnsafeType>(optimize_enums::check_transformable(
+          bar, tight, TestReadSummaries().get())),
+      optimize_enums::UnsafeType::kTooManyConstants);
 }
 
 // An enum without <clinit>, as an enum without constants is left once passes
-// delete its empty values array and then the empty <clinit>, is kept.
+// delete its empty values array and then the empty <clinit>, is kept, and the
+// pass records why.
 TEST_F(OptimizeEnumsTest, enumWithoutClinitIsKept) {
   DexStoresVector stores({create_enum_store()});
   ClassCreator cc(DexType::make_type("LNoInit;"));
@@ -660,12 +913,16 @@ TEST_F(OptimizeEnumsTest, enumWithoutClinitIsKept) {
   Json::Value conf_obj;
   conf_obj["OptimizeEnumsPass"] =
       pass_option("box_enums_without_values_array", true);
+  auto dir = redex::make_tmp_dir("OptimizeEnumsTest%%%%%%%%");
   ConfigFiles conf(conf_obj);
   conf.parse_global_config();
+  conf.set_outdir(dir.path);
   PassManager manager({&pass}, conf, RedexOptions{});
   manager.run_passes(stores, conf);
 
   EXPECT_EQ(no_init->get_super_class(), type::java_lang_Enum());
+  EXPECT_THAT(read_unsafe_enums(conf),
+              HasSubstr("LNoInit;: UnknownConstants\n"));
 }
 
 // One allocation instruction inside a loop can create both a named constant
@@ -4296,7 +4553,7 @@ TEST_F(OptimizeEnumsTest, inlineEnumValuesKeepsValuesCalledTwiceByClinit) {
 //
 //   static void print(Object value) throws Throwable { PRINT.invoke(value); }
 TEST_F(OptimizeEnumsTest, objectParamPassedToMethodHandleCallIsNotSafe) {
-  auto* method = assembler::method_from_string(R"(
+  auto summary = get_summary(R"(
     (method (public static) "LFoo;.call:(Ljava/lang/invoke/MethodHandle;Ljava/lang/Object;)V"
      (
       (load-param-object v0)
@@ -4306,16 +4563,14 @@ TEST_F(OptimizeEnumsTest, objectParamPassedToMethodHandleCallIsNotSafe) {
      )
     )
   )");
-  method->get_code()->build_cfg();
-  auto summary =
-      optimize_enums::calculate_param_summary(method, type::java_lang_Object());
   EXPECT_FALSE(summary.safe_params.contains(1));
 }
 
 // The same for an Object parameter passed to a call site.
 TEST_F(OptimizeEnumsTest, objectParamPassedToCallSiteIsNotSafe) {
   // The `invoke-static` becomes an `invoke-custom`.
-  auto* method = assembler::method_from_string(R"(
+  auto summary = get_summary(
+      R"(
     (method (public static) "LFoo;.link:(Ljava/lang/Object;)V"
      (
       (load-param-object v0)
@@ -4323,11 +4578,11 @@ TEST_F(OptimizeEnumsTest, objectParamPassedToCallSiteIsNotSafe) {
       (return-void)
      )
     )
-  )");
-  redex::make_invoke_custom(method->get_code(), "run", "(Ljava/lang/Object;)V");
-  method->get_code()->build_cfg();
-  auto summary =
-      optimize_enums::calculate_param_summary(method, type::java_lang_Object());
+  )",
+      [](DexMethod* method) {
+        redex::make_invoke_custom(method->get_code(), "run",
+                                  "(Ljava/lang/Object;)V");
+      });
   EXPECT_FALSE(summary.safe_params.contains(0));
 }
 
@@ -7803,6 +8058,20 @@ TEST_F(OptimizeEnumsTest, storedFieldHoldsConstantCopiedBeforeItsAssignment) {
             type::java_lang_Object());
   EXPECT_THAT(outer_method_opcodes("<clinit>"),
               ::testing::Not(::testing::Contains(OPCODE_NEW_INSTANCE)));
+}
+
+// An enum whose instance field holds values of a class missing from the input
+// is kept, because no array type is known to hold them.
+TEST_F(OptimizeEnumsTest, enumWithUnstorableFieldIsKeptWithReason) {
+  auto store = create_enum_store();
+  build_outer_storing(store, "LUnknown;", "LUnknown;");
+  const auto* outer = type_class(DexType::get_type("LOuter;"));
+  build_cfgs(outer);
+  optimize_enums::Config config(100);
+  EXPECT_EQ(
+      std::get<optimize_enums::UnsafeType>(optimize_enums::check_transformable(
+          outer, config, TestReadSummaries().get())),
+      optimize_enums::UnsafeType::kUnstorableInstanceFields);
 }
 
 // Like `enumUpcastByConstructorStoreStaysEnum`, through a delegating

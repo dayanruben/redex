@@ -7,8 +7,11 @@
 
 #include "SourceBlocks.h"
 
+#include <algorithm>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -20,6 +23,7 @@
 #include "Debug.h"
 #include "DexClass.h"
 #include "Dominators.h"
+#include "GraphUtil.h"
 #include "IRList.h"
 #include "IROpcode.h"
 #include "RedexContext.h"
@@ -40,8 +44,6 @@ constexpr SourceBlock::Val kFailVal = SourceBlock::Val::none();
 constexpr SourceBlock::Val kXVal = SourceBlock::Val::none();
 
 static SourceBlockConsistencyCheck s_sbcc;
-
-const SourceBlock::Val global_default_val = SourceBlock::Val(1, 1);
 
 // Helper function to insert source blocks after throwing instructions
 template <typename ProfileFn>
@@ -489,11 +491,15 @@ struct CustomValueInsertHelper {
       fuzzing_values = generate_default_data_for_fuzzing(cur);
     }
     ret.reserve(interaction_size);
+    // What InsertSourceBlocksPass's `default_value` option gives every block:
+    // hit, in 100% of runs (`appear100` is a percentage, 0-100).
+    // `disable_violation_fixes` keeps the 1% of runs this replaced.
+    const auto default_val = g_redex->disable_violation_fixes
+                                 ? SourceBlock::Val(1, 1)
+                                 : SourceBlock::Val(1, 100);
 
     for (size_t i = 0; i < interaction_size; ++i) {
-      const auto& value_to_insert =
-          use_fuzzing ? fuzzing_values.at(i) : global_default_val;
-      ret.emplace_back(value_to_insert);
+      ret.emplace_back(use_fuzzing ? fuzzing_values.at(i) : default_val);
     }
     return ret;
   }
@@ -560,8 +566,10 @@ struct RandomGenerator {
         cold_to_hot_generation_ratio(cold_to_hot_generation_ratio),
         hot_throw_cold_generation_ratio(hot_throw_cold_generation_ratio) {}
 
+  // appear100 is a percentage, in [0, 100].
   float generate_appear100() {
-    return static_cast<float>(uniform_distribution(random_number_generator));
+    return 100.0f *
+           static_cast<float>(uniform_distribution(random_number_generator));
   }
 
   float generate_block_hit() {
@@ -982,12 +990,12 @@ void topo_traverse(CustomValueInsertHelper& helper,
   ++insertion_order_id;
 
   while (!process_queue.empty()) {
-    auto current = process_queue.begin();
+    Block* current = *process_queue.begin();
     process_queue.erase(process_queue.begin());
 
-    block_fn(*current);
+    block_fn(current);
 
-    for (const auto& edge : (*current)->succs()) {
+    for (const auto& edge : current->succs()) {
       auto* neighbor = edge->target();
       bool re_add_neighbor = false;
 
@@ -1137,7 +1145,14 @@ void scale_source_blocks(cfg::Block* block) {
   // After duplicating hot successors, some originally hot blocks may no
   // longer be reachable from hot blocks. We'll mark them as cold here.
 
-  // Note that while the currently implemented "scaling" approach via min/max
+  // A block runs only when one of its predecessors hands control to it. So it
+  // runs at most as often as all of them together, and it appears in at most
+  // the sum of their appearances (capped at 100). The largest predecessor is no
+  // bound: predecessors that run in different traces add up. With
+  // `disable_violation_fixes` set, the largest predecessor bounds the block, as
+  // before.
+
+  // Note that while the currently implemented "scaling" approach via min/sum
   // works well when we only consider binary hit-count state values (0 = cold,
   // >0 = hot), and that it doesn't do actual proper scaling yet. A practical
   // problem for that is that we don't know the hotness of edges, and thus
@@ -1150,11 +1165,29 @@ void scale_source_blocks(cfg::Block* block) {
   // iterating from the front, and have filtered out back-edges.
   auto* template_sb = source_blocks::get_first_source_block(block);
   always_assert(template_sb);
+
+  // The entry block also runs once per invocation of the method, an inflow that
+  // no predecessor edge carries. So its predecessors do not bound it, even when
+  // it has none left. With `disable_violation_fixes` set, they bound it like
+  // any other block, as before.
+  if (block == block->cfg().entry_block() &&
+      !g_redex->disable_violation_fixes) {
+    return;
+  }
+
   SourceBlock limit_sb(*template_sb);
   limit_sb.fill(SourceBlock::Val(0, 0));
 
+  // Per interaction, the predecessors' values and appearances, summed below in
+  // ascending order, so that the bound does not depend on the order of the
+  // predecessors.
+  std::vector<std::vector<float>> vals(limit_sb.vals_size);
+  std::vector<std::vector<float>> appear100s(limit_sb.vals_size);
+  // A predecessor with several edges into `block` (switch cases sharing a
+  // target) still hands control to it at most once per execution.
+  UnorderedSet<cfg::Block*> counted_preds;
   for (auto* pred : block->preds()) {
-    if (pred->src() == nullptr) {
+    if (pred->src() == nullptr || !counted_preds.emplace(pred->src()).second) {
       continue;
     }
 
@@ -1164,9 +1197,32 @@ void scale_source_blocks(cfg::Block* block) {
       return;
     }
 
-    // `SourceBlock::max` is a bit dubious, as the appear100 values really
-    // represent a set
-    limit_sb.max(*pred_sb);
+    if (g_redex->disable_violation_fixes) {
+      limit_sb.max(*pred_sb);
+      continue;
+    }
+    const size_t len = std::min(limit_sb.vals_size, pred_sb->vals_size);
+    for (size_t i = 0; i != len; ++i) {
+      const auto& pred_val = pred_sb->get_at(i);
+      if (!pred_val) {
+        continue;
+      }
+      vals[i].push_back(pred_val->val);
+      appear100s[i].push_back(pred_val->appear100);
+    }
+  }
+  if (!g_redex->disable_violation_fixes) {
+    auto sum_ascending = [](std::vector<float>& xs) {
+      std::sort(xs.begin(), xs.end());
+      return std::accumulate(xs.begin(), xs.end(), 0.0);
+    };
+    for (size_t i = 0; i != limit_sb.vals_size; ++i) {
+      const double val_sum = sum_ascending(vals[i]);
+      const double appear100_sum = sum_ascending(appear100s[i]);
+      limit_sb.set_at(i, SourceBlock::Val(static_cast<float>(val_sum),
+                                          static_cast<float>(
+                                              std::min(100.0, appear100_sum))));
+    }
   }
   source_blocks::foreach_source_block(block,
                                       [&](auto* sb) { sb->min(limit_sb); });
@@ -1249,6 +1305,17 @@ std::vector<double> predecessor_totals(const cfg::Block* b, size_t n_slots) {
       pred_total[i] += psb->get_val(i).value_or(0.0f);
     }
   }
+  // The entry block also runs once per call of the method, an inflow that no
+  // edge carries: the part of its own count that its predecessors do not
+  // deliver. It belongs in the total like a predecessor's count. Taking the
+  // larger of the two adds nothing when the predecessors deliver it all.
+  if (b == b->cfg().entry_block()) {
+    const auto* sb = source_blocks::get_first_source_block(b);
+    for (size_t i = 0; sb != nullptr && i < n_slots; ++i) {
+      pred_total[i] = std::max(
+          pred_total[i], static_cast<double>(sb->get_val(i).value_or(0.0f)));
+    }
+  }
   return pred_total;
 }
 
@@ -1282,6 +1349,74 @@ void shrink_by_departed(cfg::Block* b,
   });
 }
 
+void among_paths(DexMethod* method) {
+  cfg::ScopedCFG cfg(method->get_code());
+  // A block's distinct successors over GOTO and BRANCH edges: a block reached
+  // over several edges, such as both a switch's goto (its default) and one of
+  // its cases, counts once. The switch of OptimizeEnums' `name` substitute has
+  // such a goto, never taken, to its first case
+  auto succs_of = [](cfg::Block* b) {
+    std::vector<cfg::Block*> succs;
+    for (auto* e : b->succs()) {
+      if ((e->type() == cfg::EDGE_GOTO || e->type() == cfg::EDGE_BRANCH) &&
+          std::find(succs.begin(), succs.end(), e->target()) == succs.end()) {
+        succs.push_back(e->target());
+      }
+    }
+    return succs;
+  };
+  // Paths from each block to an exit
+  UnorderedMap<cfg::Block*, double> paths;
+  UnorderedSet<cfg::Block*> on_stack;
+  bool cyclic = false;
+  std::function<double(cfg::Block*)> count_paths =
+      [&](cfg::Block* b) -> double {
+    auto it = paths.find(b);
+    if (it != paths.end()) {
+      return it->second;
+    }
+    if (!on_stack.insert(b).second) {
+      cyclic = true;
+      return 0.0;
+    }
+    const auto succs = succs_of(b);
+    double n = succs.empty() ? 1.0 : 0.0;
+    for (auto* s : succs) {
+      n += count_paths(s);
+    }
+    on_stack.erase(b);
+    return paths[b] = n;
+  };
+  auto* entry = cfg->entry_block();
+  if (count_paths(entry) <= 0.0 || cyclic) {
+    return;
+  }
+  // Share of the entry's flow, split at each block in proportion to the paths
+  // through each edge; reverse post-order visits every predecessor first
+  UnorderedMap<cfg::Block*, double> share;
+  share[entry] = 1.0;
+  auto rpo = graph::postorder_sort<cfg::GraphInterface>(*cfg);
+  std::reverse(rpo.begin(), rpo.end());
+  for (auto* b : rpo) {
+    const double from = share[b];
+    const double through = paths[b];
+    if (from <= 0.0 || through <= 0.0) {
+      continue;
+    }
+    for (auto* s : succs_of(b)) {
+      share[s] += from * paths[s] / through;
+    }
+  }
+  for (auto* b : cfg->blocks()) {
+    const double f = std::min(share[b], 1.0);
+    foreach_source_block(b, [&](auto* sb) {
+      for (size_t i = 0; i < sb->vals_size; ++i) {
+        scale_val(sb, i, f);
+      }
+    });
+  }
+}
+
 } // namespace apportion
 
 SourceBlock* get_first_source_block_of_method(const DexMethod* m) {
@@ -1312,6 +1447,14 @@ SourceBlock* get_any_first_source_block_of_methods(
 void insert_synthetic_source_blocks_in_method(
     DexMethod* method,
     const std::function<std::unique_ptr<SourceBlock>()>& source_block_creator) {
+  insert_synthetic_source_blocks_in_method(
+      method, [&](cfg::Block*) { return source_block_creator(); });
+}
+
+void insert_synthetic_source_blocks_in_method(
+    DexMethod* method,
+    const std::function<std::unique_ptr<SourceBlock>(cfg::Block*)>&
+        source_block_creator) {
   auto* code = method->get_code();
   cfg::ScopedCFG cfg(code);
 
@@ -1320,7 +1463,7 @@ void insert_synthetic_source_blocks_in_method(
       // Special handling.
       continue;
     }
-    auto new_sb = source_block_creator();
+    auto new_sb = source_block_creator(block);
     auto it = block->get_first_insn();
     if (it != block->end() && opcode::is_move_result_any(it->insn->opcode())) {
       block->insert_after(it, std::move(new_sb));
@@ -1330,7 +1473,7 @@ void insert_synthetic_source_blocks_in_method(
   }
 
   auto* block = cfg->entry_block();
-  auto new_sb = source_block_creator();
+  auto new_sb = source_block_creator(block);
   auto it = block->get_first_non_param_loading_insn();
   block->insert_before(it, std::move(new_sb));
 }
@@ -1428,6 +1571,26 @@ std::unique_ptr<SourceBlock> clone_as_synthetic_summing(
   return new_sb;
 }
 
+void add_call_site_source_block(SourceBlock& into,
+                                const SourceBlock& call_site) {
+  const size_t len = std::min(into.vals_size, call_site.vals_size);
+  for (size_t i = 0; i != len; ++i) {
+    const auto& other = call_site.get_at(i);
+    if (!other) {
+      continue;
+    }
+    const float appear100 = other->val > 0 ? other->appear100 : 0;
+    into.apply_at(i, [&](auto& val) {
+      if (!val) {
+        val = SourceBlock::Val(other->val, appear100);
+      } else {
+        val->val += other->val;
+        val->appear100 = std::max(val->appear100, appear100);
+      }
+    });
+  }
+}
+
 void insert_source_blocks_summing_call_sites(
     DexMethod* method,
     const std::vector<SourceBlock*>& call_site_source_blocks) {
@@ -1436,10 +1599,19 @@ void insert_source_blocks_summing_call_sites(
   }
   always_assert_log(method->get_code() != nullptr, "%s has no code",
                     SHOW(method));
-  insert_synthetic_source_blocks_in_method(method, [&]() {
-    return clone_as_synthetic_summing(call_site_source_blocks.front(), method,
-                                      call_site_source_blocks);
-  });
+  std::unique_ptr<SourceBlock> summed;
+  if (g_redex->disable_violation_fixes) {
+    summed = clone_as_synthetic_summing(call_site_source_blocks.front(), method,
+                                        call_site_source_blocks);
+  } else {
+    summed = clone_as_synthetic(call_site_source_blocks.front(), method,
+                                SourceBlock::Val::none());
+    for (const auto* call_site : call_site_source_blocks) {
+      add_call_site_source_block(*summed, *call_site);
+    }
+  }
+  insert_synthetic_source_blocks_in_method(
+      method, [&]() { return std::make_unique<SourceBlock>(*summed); });
 }
 
 void adjust_block_hits_with_appear100_threshold(

@@ -301,7 +301,8 @@ class Graph final {
   // Methods that might have unknown inputs/outputs that we need special handle.
   // Like external methods with internal overrides, they might have external
   // implementation that we don't know about. Or methods that might have
-  // dynamically added implementations, created via Proxy.newProxyInstance.
+  // implementations created at run time, such as classes from
+  // Proxy.newProxyInstance (`method::may_have_runtime_implementations`).
   // Or methods with native implementation.
   // We are only collecting those for multiple callee callgraph because we
   // need to avoid propagating method return values for those true virtual
@@ -470,10 +471,13 @@ const MethodSet& resolve_callees_in_graph(const Graph& graph,
 const MethodBag& get_callee_to_callers(const Graph& graph,
                                        const DexMethod* callee);
 
+// Whether `insn` is a virtual or interface call of one of the graph's dynamic
+// methods (`Graph::get_dynamic_methods`).
+bool invoke_calls_dynamic_method(const Graph& graph, const IRInstruction* insn);
+
 // Whether the graph cannot name the one method `insn` runs: its target is
-// unknown, it is a virtual or interface call of one of the graph's dynamic
-// methods, or its callee is marked DoNotInline. It resolves an invoke-super
-// without its caller.
+// unknown, `invoke_calls_dynamic_method` holds, or its callee is marked
+// DoNotInline. It resolves an invoke-super without its caller.
 bool invoke_is_dynamic(const Graph& graph, const IRInstruction* insn);
 
 struct CallgraphStats {

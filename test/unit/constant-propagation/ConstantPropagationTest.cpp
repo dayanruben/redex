@@ -8,14 +8,19 @@
 #include "ConstantPropagationAnalysis.h"
 #include "SignedConstantDomain.h"
 
+#include <map>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "ConstantPropagationTestUtil.h"
+#include "CppUtil.h"
 #include "Creators.h"
 #include "DexStore.h"
 #include "IRAssembler.h"
+#include "RedexContext.h"
 #include "RedexTestUtils.h"
+#include "Show.h"
 #include "SourceBlocks.h"
 
 using ::testing::AnyNumber;
@@ -64,6 +69,373 @@ TEST_F(ConstantPropagationTest, SourceBlockTargetMutating) {
       }
     }
   }
+}
+
+// Runs constant propagation on `code_str` and returns each remaining source
+// block's first value by id
+std::map<uint32_t, float> dead_branch_counts(const std::string& code_str,
+                                             bool counts) {
+  g_redex->preserve_count_integrity = counts;
+  ScopeGuard restore{[]() { g_redex->preserve_count_integrity = false; }};
+  auto code = assembler::ircode_from_string(code_str);
+  ConstantPropagationTest::do_const_prop(code.get());
+  code->build_cfg();
+  std::map<uint32_t, float> res;
+  for (auto* block : code->cfg().blocks()) {
+    for (auto* sb : source_blocks::gather_source_blocks(block)) {
+      res[sb->id] = sb->get_val(0).value_or(-1.0f);
+    }
+  }
+  return res;
+}
+
+// The profile has 2 of the branch's 10 executions take the edge constant
+// propagation proves dead. All 10 now take the other edge, so its block gets
+// all of them; the join already counted the 2.
+TEST_F(ConstantPropagationTest, DeadBranchCountMovesToKeptSuccessor) {
+  const std::string code = R"(
+    (
+     (load-param v0)
+     (.src_block "LDead;.f:(I)V" 0 (10.0 1.0))
+     (const v1 1)
+     (if-eqz v1 :dead)
+     (.src_block "LDead;.f:(I)V" 1 (8.0 1.0))
+     (invoke-static (v0) "LDead;.kept:(I)V")
+     (:join)
+     (.src_block "LDead;.f:(I)V" 2 (10.0 1.0))
+     (return-void)
+     (:dead)
+     (.src_block "LDead;.f:(I)V" 3 (2.0 1.0))
+     (invoke-static (v0) "LDead;.dead:(I)V")
+     (goto :join)
+    )
+  )";
+  auto counts = dead_branch_counts(code, /* counts */ true);
+  EXPECT_EQ(counts.at(1), 10.0f);
+  EXPECT_EQ(counts.at(2), 10.0f);
+  EXPECT_EQ(counts.count(3), 0u);
+  // Coverage values are left alone
+  EXPECT_EQ(dead_branch_counts(code, /* counts */ false).at(1), 8.0f);
+}
+
+// The deleted edge leads out of the method, so the paths never rejoin, and
+// the block after the kept one already reads the branch's 10 although only
+// the kept block's 4 reach it. It already counts the executions that move, so
+// it stays at 10 rather than growing to 25.
+TEST_F(ConstantPropagationTest, DeadBranchCountRaisesNoBlockAboveTheBranch) {
+  auto counts = dead_branch_counts(R"(
+    (
+     (load-param v0)
+     (.src_block "LDead;.h:(I)V" 0 (10.0 1.0))
+     (const v1 1)
+     (if-eqz v1 :dead)
+     (.src_block "LDead;.h:(I)V" 1 (4.0 1.0))
+     (invoke-static (v0) "LDead;.kept:(I)V")
+     (.src_block "LDead;.h:(I)V" 2 (10.0 1.0))
+     (return-void)
+     (:dead)
+     (.src_block "LDead;.h:(I)V" 3 (6.0 1.0))
+     (const v2 0)
+     (throw v2)
+    )
+  )",
+                                   /* counts */ true);
+  EXPECT_EQ(counts.at(1), 10.0f);
+  EXPECT_EQ(counts.at(2), 10.0f);
+}
+
+// The kept block also runs from elsewhere, so which share of its count came
+// from the branch is unknown, and it is left alone.
+TEST_F(ConstantPropagationTest, DeadBranchCountStaysWhenKeptHasOtherInflow) {
+  auto counts = dead_branch_counts(R"(
+    (
+     (load-param v0)
+     (const v1 1)
+     (.src_block "LDead;.g:(I)V" 0 (10.0 1.0))
+     (if-eqz v0 :other)
+     (.src_block "LDead;.g:(I)V" 1 (6.0 1.0))
+     (if-eqz v1 :dead)
+     (:kept)
+     (.src_block "LDead;.g:(I)V" 2 (8.0 1.0))
+     (return-void)
+     (:other)
+     (.src_block "LDead;.g:(I)V" 3 (4.0 1.0))
+     (invoke-static (v0) "LDead;.other:(I)V")
+     (goto :kept)
+     (:dead)
+     (.src_block "LDead;.g:(I)V" 4 (2.0 1.0))
+     (return-void)
+    )
+  )",
+                                   /* counts */ true);
+  EXPECT_EQ(counts.at(2), 8.0f);
+}
+
+// With count-preserving source blocks, forwarding a branch past a block takes
+// from that block only the executions the moved edge brought. The entry block
+// `:head` also runs once per call, which no edge carries: of its 5
+// executions, 2 are calls and 3 come back over the loop's back edge from
+// `:latch`. Forwarding that back edge past `:head` (it re-sets `v0`, so the
+// `if-nez` in `:loop` is decided) must leave the 2 calls on `:head`.
+//
+// This is what d8, keeping local variables, makes of
+//
+//   static void bar() {
+//     while (true) {
+//       boolean started = false;
+//       while (!started) {
+//         a();
+//         started = true;
+//       }
+//       if (b()) {
+//         return;
+//       }
+//       c();
+//     }
+//   }
+//
+// minus the leading `nop` that Redex drops on load.
+TEST_F(ConstantPropagationTest, ForwardingKeepsEntryBlockCallCount) {
+  g_redex->preserve_count_integrity = true;
+  ScopeGuard restore_count_integrity{
+      []() { g_redex->preserve_count_integrity = false; }};
+
+  auto code = assembler::ircode_from_string(R"(
+    (
+     (:head)
+     (.src_block "LFoo;.bar:()V" 0 (5 100))
+     (const v0 0)
+     (:loop)
+     (.src_block "LFoo;.bar:()V" 1 (10 100))
+     (if-nez v0 :tail)
+     (.src_block "LFoo;.bar:()V" 2 (5 100))
+     (invoke-static () "LFoo;.a:()V")
+     (const v0 1)
+     (goto :loop)
+     (:tail)
+     (.src_block "LFoo;.bar:()V" 3 (5 100))
+     (invoke-static () "LFoo;.b:()Z")
+     (move-result v0)
+     (if-eqz v0 :latch)
+     (.src_block "LFoo;.bar:()V" 4 (2 100))
+     (return-void)
+     (:latch)
+     (.src_block "LFoo;.bar:()V" 5 (3 100))
+     (invoke-static () "LFoo;.c:()V")
+     (goto :head)
+    )
+  )");
+
+  do_const_prop(code.get(), cp::ConstantPrimitiveAnalyzer(),
+                cp::Transform::Config(), ConstPropMode::OnlyForwardTargets);
+
+  code->build_cfg();
+  const auto& cfg = code->cfg();
+  ASSERT_TRUE(cfg.entry_block()->preds().empty()) << SHOW(cfg);
+  const auto* head = source_blocks::get_first_source_block(cfg.entry_block());
+  ASSERT_NE(head, nullptr);
+  EXPECT_EQ(head->id, 0);
+  auto value = head->get_at(0);
+  ASSERT_TRUE(value);
+  EXPECT_EQ(value->val, 2) << SHOW(cfg);
+}
+
+namespace {
+
+const SourceBlock* find_source_block(cfg::ControlFlowGraph& cfg, uint32_t id) {
+  for (auto* block : cfg.blocks()) {
+    for (auto* sb : source_blocks::gather_source_blocks(block)) {
+      if (sb->id == id) {
+        return sb;
+      }
+    }
+  }
+  return nullptr;
+}
+
+// `:p1` always sets v2 to 1, so its edge into `:join` is forwarded past the
+// branch to `:nz`. `:join` keeps the inflow of `:p2` (15 runs in 40% of the
+// traces) and `:p3` (10 runs in 30%). Returns `:join`'s value afterwards.
+SourceBlock::Val join_after_forwarding_one_of_three_preds() {
+  auto code = assembler::ircode_from_string(R"(
+    (
+     (load-param v0)
+     (load-param v1)
+     (.src_block "LFoo;.bar:(II)V" 0 (40 90))
+     (if-eqz v0 :p1)
+     (.src_block "LFoo;.bar:(II)V" 1 (25 70))
+     (if-eqz v1 :p2)
+     (.src_block "LFoo;.bar:(II)V" 2 (10 30))
+     (invoke-static () "LFoo;.c:()I")
+     (move-result v2)
+     (goto :join)
+     (:p2)
+     (.src_block "LFoo;.bar:(II)V" 3 (15 40))
+     (invoke-static () "LFoo;.d:()I")
+     (move-result v2)
+     (goto :join)
+     (:p1)
+     (.src_block "LFoo;.bar:(II)V" 4 (15 40))
+     (invoke-static () "LFoo;.f:()V")
+     (const v2 1)
+     (:join)
+     (.src_block "LFoo;.bar:(II)V" 5 (40 90))
+     (if-eqz v2 :z)
+     (:nz)
+     (.src_block "LFoo;.bar:(II)V" 6 (30 80))
+     (invoke-static () "LFoo;.e:()V")
+     (return-void)
+     (:z)
+     (.src_block "LFoo;.bar:(II)V" 7 (10 30))
+     (return-void)
+    )
+  )");
+
+  ConstantPropagationTest::do_const_prop(
+      code.get(), cp::ConstantPrimitiveAnalyzer(), cp::Transform::Config(),
+      ConstPropMode::OnlyForwardTargets);
+
+  code->build_cfg();
+  const auto* join = find_source_block(code->cfg(), 5);
+  always_assert(join != nullptr);
+  return join->get_at(0);
+}
+
+} // namespace
+
+// `:join` can run as often as its two remaining predecessors together, and
+// appear in as many runs as both together (capped at 100), so it is bounded by
+// their sum, not by the larger of the two.
+TEST_F(ConstantPropagationTest, SourceBlockBoundedBySumOfRemainingPreds) {
+  auto value = join_after_forwarding_one_of_three_preds();
+  ASSERT_TRUE(value);
+  EXPECT_EQ(value->val, 25);
+  EXPECT_EQ(value->appear100, 70);
+}
+
+// With `disable_violation_fixes` set, the larger remaining predecessor bounds
+// `:join`, as before the sum.
+TEST_F(ConstantPropagationTest,
+       SourceBlockBoundedByLargestRemainingPredWithFixesDisabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto value = join_after_forwarding_one_of_three_preds();
+  ASSERT_TRUE(value);
+  EXPECT_EQ(value->val, 15);
+  EXPECT_EQ(value->appear100, 40);
+}
+
+// `:sw` reaches `:join` over two switch cases, and `:p1` always sets v2 to 1,
+// so its edge into `:join` is forwarded past the branch to `:nz`. `:join` then
+// runs at most once per run of `:sw`: a block hands control to one successor
+// per execution, however many of its edges lead to the same block.
+TEST_F(ConstantPropagationTest, SourceBlockCountsEachPredecessorOnce) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+     (load-param v0)
+     (load-param v1)
+     (.src_block "LFoo;.bar:(II)V" 0 (20 100))
+     (if-eqz v0 :p1)
+     (:sw)
+     (.src_block "LFoo;.bar:(II)V" 1 (10 50))
+     (invoke-static () "LFoo;.c:()I")
+     (move-result v2)
+     (switch v1 (:a :b))
+     (.src_block "LFoo;.bar:(II)V" 2 (0 0))
+     (return-void)
+     (:p1)
+     (.src_block "LFoo;.bar:(II)V" 3 (10 50))
+     (const v2 1)
+     (goto :join)
+     (:a 0)
+     (:b 1)
+     (:join)
+     (.src_block "LFoo;.bar:(II)V" 4 (20 100))
+     (if-eqz v2 :z)
+     (:nz)
+     (.src_block "LFoo;.bar:(II)V" 5 (20 100))
+     (return-void)
+     (:z)
+     (.src_block "LFoo;.bar:(II)V" 6 (0 0))
+     (return-void)
+    )
+  )");
+
+  do_const_prop(code.get(), cp::ConstantPrimitiveAnalyzer(),
+                cp::Transform::Config(), ConstPropMode::OnlyForwardTargets);
+
+  code->build_cfg();
+  const auto* join = find_source_block(code->cfg(), 4);
+  ASSERT_NE(join, nullptr);
+  auto value = join->get_at(0);
+  ASSERT_TRUE(value);
+  EXPECT_EQ(value->val, 10);
+  EXPECT_EQ(value->appear100, 50);
+}
+
+namespace {
+
+// The entry block `:head` is also the head of a loop. Its back edge from
+// `:tail` is forwarded to `:body`, which leaves the entry block with no
+// predecessors. Returns the entry block's value afterwards.
+SourceBlock::Val entry_after_forwarding_its_back_edge() {
+  auto code = assembler::ircode_from_string(R"(
+    (
+     (:head)
+     (.src_block "LFoo;.bar:()V" 0 (3 100))
+     (const v0 0)
+     (:loop)
+     (.src_block "LFoo;.bar:()V" 1 (6 100))
+     (if-nez v0 :tail)
+     (:body)
+     (.src_block "LFoo;.bar:()V" 2 (3 100))
+     (invoke-static () "LFoo;.a:()V")
+     (const v0 1)
+     (goto :loop)
+     (:tail)
+     (.src_block "LFoo;.bar:()V" 3 (3 100))
+     (invoke-static () "LFoo;.b:()Z")
+     (move-result v1)
+     (if-eqz v1 :head)
+     (.src_block "LFoo;.bar:()V" 4 (1 100))
+     (return-void)
+    )
+  )");
+
+  ConstantPropagationTest::do_const_prop(
+      code.get(), cp::ConstantPrimitiveAnalyzer(), cp::Transform::Config(),
+      ConstPropMode::OnlyForwardTargets);
+
+  code->build_cfg();
+  always_assert(code->cfg().entry_block()->preds().empty());
+  const auto* head =
+      source_blocks::get_first_source_block(code->cfg().entry_block());
+  always_assert(head != nullptr && head->id == 0);
+  return head->get_at(0);
+}
+
+} // namespace
+
+// The entry block still runs once per invocation, an inflow that no
+// predecessor edge carries, so its values must not be bounded by those edges.
+TEST_F(ConstantPropagationTest, SourceBlockEntryNotBoundedByPreds) {
+  auto value = entry_after_forwarding_its_back_edge();
+  ASSERT_TRUE(value);
+  EXPECT_EQ(value->val, 3);
+  EXPECT_EQ(value->appear100, 100);
+}
+
+// With `disable_violation_fixes` set, the entry block is bounded by its
+// predecessors like any other block, as before: with none left, it reads as
+// never run.
+TEST_F(ConstantPropagationTest,
+       SourceBlockEntryBoundedByPredsWithFixesDisabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto value = entry_after_forwarding_its_back_edge();
+  ASSERT_TRUE(value);
+  EXPECT_EQ(value->val, 0);
+  EXPECT_EQ(value->appear100, 0);
 }
 
 // A method handle call has no callee to resolve. The analyzers that model

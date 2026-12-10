@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include "ControlFlow.h"
+#include "CppUtil.h"
 #include "Creators.h"
 #include "DeterministicContainers.h"
 #include "DexClass.h"
@@ -121,6 +122,68 @@ class SyntheticBlockCountsTest : public RedexTest {
     cc.create();
     m->get_code()->build_cfg();
     return m;
+  }
+
+  // The external virtual method `g:()V` of the external class `cls_name`, as a
+  // library class outside the app declares it.
+  static DexMethod* make_external_vmethod(const std::string& cls_name) {
+    ClassCreator cc{DexType::make_type(cls_name)};
+    cc.set_super(type::java_lang_Object());
+    cc.set_access(ACC_PUBLIC);
+    cc.set_external();
+    auto* m =
+        dynamic_cast<DexMethod*>(DexMethod::make_method(cls_name + ".g:()V"));
+    m->set_access(ACC_PUBLIC);
+    m->set_virtual(true);
+    m->set_external();
+    cc.add_method(m);
+    cc.create();
+    return m;
+  }
+
+  // Runs the inter-method mode on a profiled caller that calls the external
+  // virtual method `LExt;.g` 90 times, where `LWrap;.g` is the only override
+  // in the app. Returns `LWrap;.g`.
+  DexMethod* run_on_call_of_external_method() {
+    auto* ext = make_external_vmethod("LExt;");
+    auto* wrap = make_vmethod("LWrap;", ext->get_class(), R"((
+      (.src_block "LX;.g:()V" 0 (1.0 1.0))
+      (const v0 0)
+      (return-void)
+    ))");
+    auto* caller = make(R"((
+      (.src_block "LC;.f:()V" 0 (1.0 1.0))
+      (const v0 0)
+      (invoke-virtual (v0) "LExt;.g:()V")
+      (return-void)
+    ))");
+    caller->rstate.set_root();
+    auto profiles = profile_with(caller, 90.0);
+    run_inter(scope_of({caller, wrap}), profiles);
+    return wrap;
+  }
+
+  // Runs the inter-method mode on `mid`, which calls the external virtual
+  // method `LExt;.g` on each of the 100 entries its profiled caller gives it,
+  // while `LWrap;.g`, the only override in the app, is profiled at 0 runs.
+  // Returns `mid`.
+  DexMethod* run_on_caller_of_external_method() {
+    auto* ext = make_external_vmethod("LExt;");
+    auto* wrap = make_vmethod("LWrap;", ext->get_class(), R"((
+      (.src_block "LX;.g:()V" 0 (1.0 1.0))
+      (const v0 0)
+      (return-void)
+    ))");
+    auto* mid = make(R"((
+      (.src_block "LM;.f:()V" 0 (1.0 1.0))
+      (const v0 0)
+      (invoke-virtual (v0) "LExt;.g:()V")
+      (return-void)
+    ))");
+    auto* caller = make_caller(mid);
+    auto profiles = profiles_of({{caller, 100.0}, {wrap, 0.0}});
+    run_inter(scope_of({caller, mid, wrap}), profiles);
+    return mid;
   }
 
   SyntheticBlockCountsPass::InterStats run_inter(
@@ -347,15 +410,11 @@ TEST_F(SyntheticBlockCountsTest, LoopHeaderExitCorrectMultiplier) {
   EXPECT_FLOAT_EQ(fv(head), 200.0f); // 100 * 1/(1-0.5); NOT the ~1000 (x10) bug
 }
 
-// A covered loop header whose back-edge was never measured: the body/latch is
-// cold (val 0) for this interaction, so the header->body edge is
-// coverage-pinned to 0 and freq_local(latch) collapses to 0, giving p_back ==
-// 0. Because the header itself is still covered_hot, loop_geometric_mult falls
-// back to `default_backedge_prob` (0.9) -> 1/(1-0.9) == 10 (the iteration cap),
-// NOT the x2 a measured 0.5 back-edge would give. This fallback is the only
-// structural source of a non-x2 trip count.
-TEST_F(SyntheticBlockCountsTest,
-       DefaultBackedgeProbFallbackWhenBackEdgeUnmeasured) {
+// A covered loop header whose body is cold (val 0) for this interaction: the
+// loop never iterated, so coverage pins p_back to 0 and the header gets no loop
+// multiplier. Every run enters the header once and leaves through the exit, so
+// neither may count more than the entry.
+TEST_F(SyntheticBlockCountsTest, LoopWithColdBodyIsNotAmplified) {
   auto* m = make(R"((
       (.src_block "LD;.f:()V" 0 (1.0 1.0))
       (const v0 0)
@@ -374,7 +433,46 @@ TEST_F(SyntheticBlockCountsTest,
   auto& cfg = m->get_code()->cfg();
   auto* head = single_succ(cfg.entry_block());
   ASSERT_NE(head, nullptr);
-  // 100 * 1/(1-0.9) ~= 1000 (fallback), NOT 200 (a measured 0.5 back-edge).
+  EXPECT_FLOAT_EQ(fv(head), 100.0f);
+  for (auto* e : head->succs()) {
+    if (e->type() != cfg::EDGE_GHOST && e->target() != head) {
+      auto* sb = source_blocks::get_first_source_block(e->target());
+      if (sb != nullptr && sb->get_val(0).value_or(0) > 0) {
+        EXPECT_FLOAT_EQ(fv(e->target()), 100.0f); // the exit
+      }
+    }
+  }
+}
+
+// The latch is covered although the only way to it from the header is cold, so
+// coverage does not settle whether the back-edge ran. With p_back 0 and the
+// header covered, loop_geometric_mult falls back to `default_backedge_prob`
+// (0.9) -> 1/(1-0.9) == 10 (the iteration cap).
+TEST_F(SyntheticBlockCountsTest,
+       DefaultBackedgeProbFallbackWhenCoverageDoesNotPinBackEdge) {
+  auto* m = make(R"((
+      (.src_block "LD;.f:()V" 0 (1.0 1.0))
+      (const v0 0)
+      (const v1 0)
+      (:head)
+      (.src_block "LD;.f:()V" 1 (1.0 1.0))
+      (if-eqz v0 :exit)
+      (.src_block "LD;.f:()V" 2 (0.0 1.0))
+      (if-eqz v1 :latch)
+      (const v2 2)
+      (:latch)
+      (.src_block "LD;.f:()V" 3 (1.0 1.0))
+      (goto :head)
+      (:exit)
+      (.src_block "LD;.f:()V" 4 (1.0 1.0))
+      (return-void)
+    ))");
+  auto profiles = profile_with(m, 100.0);
+  run(m, profiles);
+  auto& cfg = m->get_code()->cfg();
+  auto* head = single_succ(cfg.entry_block());
+  ASSERT_NE(head, nullptr);
+  // 100 * 1/(1-0.9) ~= 1000 (fallback)
   EXPECT_NEAR(fv(head), 1000.0f, 1.0f);
 }
 
@@ -953,6 +1051,44 @@ TEST_F(SyntheticBlockCountsTest, InterMethodTrueVirtualUniformSplit) {
   EXPECT_FLOAT_EQ(fv(s2->get_code()->cfg().entry_block()), 30.0f);
 }
 
+// A virtual call of an external method may run methods outside the app, which
+// the call graph does not list; they count as one more target, so the app's
+// only override gets half of the caller's 90 calls, not all of them.
+TEST_F(SyntheticBlockCountsTest, InterMethodUnlistedTargetsTakeAShare) {
+  auto* wrap = run_on_call_of_external_method();
+  EXPECT_FLOAT_EQ(fv(wrap->get_code()->cfg().entry_block()), 45.0f);
+}
+
+// With `disable_violation_fixes`, only the listed targets count, as before
+// the methods the call graph does not list counted as one: the app's only
+// override gets all 90 of the caller's calls.
+TEST_F(SyntheticBlockCountsTest,
+       InterMethodUnlistedTargetsDisableViolationFixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto* wrap = run_on_call_of_external_method();
+  EXPECT_FLOAT_EQ(fv(wrap->get_code()->cfg().entry_block()), 90.0f);
+}
+
+// A call that may run a method outside the app is not exact, so the
+// call_count of its one in-app target bounds nothing: `mid` keeps the 100
+// entries its profiled caller gives it.
+TEST_F(SyntheticBlockCountsTest, InterMethodUnlistedTargetsGiveNoExactBound) {
+  auto* mid = run_on_caller_of_external_method();
+  EXPECT_FLOAT_EQ(fv(mid->get_code()->cfg().entry_block()), 100.0f);
+}
+
+// With `disable_violation_fixes`, the call counts as exact, as before, so the
+// override's call_count of 0 caps `mid` at 0: the pass writes no count for
+// it, and it keeps its mark 1.
+TEST_F(SyntheticBlockCountsTest,
+       InterMethodUnlistedTargetsExactBoundDisableViolationFixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto* mid = run_on_caller_of_external_method();
+  EXPECT_FLOAT_EQ(fv(mid->get_code()->cfg().entry_block()), 1.0f);
+}
+
 // Recursion / SCC: a self-recursive unprofiled method called by a hot profiled
 // caller stays BOUNDED (no divergence), converges to the geometric fixpoint,
 // and is deterministic. Its self-invoke sits on a taken-half branch
@@ -980,7 +1116,7 @@ TEST_F(SyntheticBlockCountsTest, InterMethodRecursionBoundedAndConverges) {
   // factor(default 10.0) * max(usable call_count)(100) = 1000; the p_back=0.5
   // fixpoint (200) is well under it, so the ceiling does not bite here.
   EXPECT_LT(e, 1000.0f);
-  EXPECT_NEAR(e, 200.0f, 1.0f); // geometric fixpoint 100/(1-0.5)
+  EXPECT_EQ(e, 200.0f); // solved, not approached
 
   auto v1 = all_vals(rc);
   run_inter(scope, profiles);
@@ -1016,9 +1152,174 @@ TEST_F(SyntheticBlockCountsTest,
   EXPECT_GE(st.pairs_hit_ceiling, 1u);
 }
 
-// A deep call chain: BFS order is non-recursive (no stack overflow on depth),
-// and callers-before-callees propagates the whole chain in a single sweep.
-TEST_F(SyntheticBlockCountsTest, InterMethodDeepChainOneSweepNoCrash) {
+// A recursion of gain exactly 1 (every entry recurses once, as its shape
+// estimates it) passes on all it receives, so the 1 call its caller makes
+// accumulates without limit: the result is the ceiling, 10 x the largest
+// call_count (1000, of an unrelated method), not a value that depends on how
+// long a solve iterates.
+TEST_F(SyntheticBlockCountsTest, InterMethodUnitGainRecursionReachesCeiling) {
+  auto* rec = make_named("LUNIT;", R"((
+      (.src_block "LUNIT;.f:()V" 0 (1.0 1.0))
+      (invoke-static () "LUNIT;.f:()V")
+      (return-void)
+    ))");
+  auto* caller = make_caller(rec);
+  auto* big = make(R"((
+      (.src_block "LBIG;.f:()V" 0 (1.0 1.0))
+      (return-void)
+    ))");
+  auto profiles = profiles_of({{caller, 1.0}, {big, 1000.0}});
+
+  auto st = run_inter(scope_of({caller, rec, big}), profiles);
+
+  EXPECT_EQ(fv(rec->get_code()->cfg().entry_block()), 10000.0f);
+  EXPECT_EQ(st.pairs_hit_ceiling, 1u);
+}
+
+// A cycle of gain 1 whose member `b` is bounded by its exact profiled callee
+// `t` (30 calls): `b` stays at 30, and `a` solves its equation below the
+// ceiling, 100 from the caller plus 30 from `b`.
+TEST_F(SyntheticBlockCountsTest, InterMethodUnitGainCycleSolvesBelowBound) {
+  auto* t = make(R"((
+      (.src_block "LT;.f:()V" 0 (1.0 1.0))
+      (return-void)
+    ))");
+  auto* a = make_named("LCYA;", R"((
+      (.src_block "LCYA;.f:()V" 0 (1.0 1.0))
+      (invoke-static () "LCYB;.f:()V")
+      (return-void)
+    ))");
+  auto* b = make_named("LCYB;", R"((
+      (.src_block "LCYB;.f:()V" 0 (1.0 1.0))
+      (invoke-static () "LCYA;.f:()V")
+      (invoke-static () ")" + show(t) +
+                                    R"(")
+      (return-void)
+    ))");
+  auto* caller = make_caller(a);
+  auto profiles = profiles_of({{caller, 100.0}, {t, 30.0}});
+
+  auto st = run_inter(scope_of({caller, a, b, t}), profiles);
+
+  EXPECT_EQ(fv(a->get_code()->cfg().entry_block()), 130.0f);
+  EXPECT_EQ(fv(b->get_code()->cfg().entry_block()), 30.0f);
+  EXPECT_EQ(st.pairs_hit_ceiling, 0u);
+}
+
+// A cycle that no inflow reaches keeps its boolean values: its caller ran
+// 0 times, and the least solution is 0 even though the cycle's gain is 1.
+TEST_F(SyntheticBlockCountsTest, InterMethodCycleWithoutInflowStaysUntouched) {
+  auto* rec = make_named("LNOIN;", R"((
+      (.src_block "LNOIN;.f:()V" 0 (1.0 1.0))
+      (invoke-static () "LNOIN;.f:()V")
+      (return-void)
+    ))");
+  auto* caller = make_caller(rec);
+  auto* big = make(R"((
+      (.src_block "LBIG2;.f:()V" 0 (1.0 1.0))
+      (return-void)
+    ))");
+  auto profiles = profiles_of({{caller, 0.0}, {big, 1000.0}});
+
+  run_inter(scope_of({caller, rec, big}), profiles);
+
+  EXPECT_FLOAT_EQ(fv(rec->get_code()->cfg().entry_block()), 1.0f);
+}
+
+// A cycle whose solve releases its members from their bounds in two rounds:
+// `a` (bounded at 250 by its exact profiled callee `t`) and `b` (bounded by
+// the ceiling, 10 x 250) start at their bounds; `b`, whose raw value is `a`'s
+// 250, is released first, which lowers `a`'s raw value to 100 + 0.5 * 250 =
+// 225, below its bound. Solved together, a = 100 + 0.5 * b and b = a give 200
+// for both.
+TEST_F(SyntheticBlockCountsTest, InterMethodCycleReleasesBoundsInRounds) {
+  auto* t = make(R"((
+      (.src_block "LT2;.f:()V" 0 (1.0 1.0))
+      (return-void)
+    ))");
+  auto* a = make_named("LRNA;", R"((
+      (.src_block "LRNA;.f:()V" 0 (1.0 1.0))
+      (invoke-static () "LRNB;.f:()V")
+      (invoke-static () ")" + show(t) +
+                                    R"(")
+      (return-void)
+    ))");
+  auto* b = make_named("LRNB;", R"((
+      (.src_block "LRNB;.f:()V" 0 (1.0 1.0))
+      (const v0 0)
+      (if-eqz v0 :done)
+      (.src_block "LRNB;.f:()V" 1 (1.0 1.0))
+      (invoke-static () "LRNA;.f:()V")
+      (:done)
+      (.src_block "LRNB;.f:()V" 2 (1.0 1.0))
+      (return-void)
+    ))");
+  auto* caller = make_caller(a);
+  auto profiles = profiles_of({{caller, 100.0}, {t, 250.0}});
+
+  auto st = run_inter(scope_of({caller, a, b, t}), profiles);
+
+  EXPECT_EQ(fv(a->get_code()->cfg().entry_block()), 200.0f);
+  EXPECT_EQ(fv(b->get_code()->cfg().entry_block()), 200.0f);
+  EXPECT_EQ(st.component_rounds_max, 2u);
+}
+
+// A method whose bound is 0 (its exact profiled callee `t` never ran) is 0
+// and cuts the cycle through it: `a` keeps only its caller's 100, and `b`
+// keeps its boolean values.
+TEST_F(SyntheticBlockCountsTest, InterMethodZeroBoundCutsCycle) {
+  auto* t = make(R"((
+      (.src_block "LT3;.f:()V" 0 (1.0 1.0))
+      (return-void)
+    ))");
+  auto* a = make_named("LZBA;", R"((
+      (.src_block "LZBA;.f:()V" 0 (1.0 1.0))
+      (invoke-static () "LZBB;.f:()V")
+      (return-void)
+    ))");
+  auto* b = make_named("LZBB;", R"((
+      (.src_block "LZBB;.f:()V" 0 (1.0 1.0))
+      (invoke-static () "LZBA;.f:()V")
+      (invoke-static () ")" + show(t) +
+                                    R"(")
+      (return-void)
+    ))");
+  auto* caller = make_caller(a);
+  auto profiles = profiles_of({{caller, 100.0}, {t, 0.0}});
+
+  run_inter(scope_of({caller, a, b, t}), profiles);
+
+  EXPECT_EQ(fv(a->get_code()->cfg().entry_block()), 100.0f);
+  EXPECT_EQ(fv(b->get_code()->cfg().entry_block()), 1.0f);
+}
+
+// A method whose raw value equals the ceiling is not counted as having hit
+// it: 10 calls from a caller that runs 100 times give exactly 1000, which is
+// 10 x 100.
+TEST_F(SyntheticBlockCountsTest, InterMethodValueAtCeilingIsNotClipped) {
+  auto* leaf = make(R"((
+      (.src_block "LX;.f:()V" 0 (1.0 1.0))
+      (return-void)
+    ))");
+  std::string body = "(\n  (.src_block \"LC;.f:()V\" 0 (1.0 1.0))\n";
+  for (int c = 0; c < 10; ++c) {
+    body += "  (invoke-static () \"" + show(leaf) + "\")\n";
+  }
+  body += "  (return-void)\n)";
+  auto* caller = make(body);
+  caller->rstate.set_root();
+  auto profiles = profile_with(caller, 100.0);
+
+  auto st = run_inter(scope_of({caller, leaf}), profiles);
+
+  EXPECT_EQ(fv(leaf->get_code()->cfg().entry_block()), 1000.0f);
+  EXPECT_EQ(st.pairs_hit_ceiling, 0u);
+}
+
+// A deep call chain: the component order is built without recursing over the
+// chain's depth (no stack overflow), and callers-before-callees propagates the
+// whole chain.
+TEST_F(SyntheticBlockCountsTest, InterMethodDeepChainNoCrash) {
   const size_t N = 2000;
   std::vector<DexMethod*> chain(N);
   for (size_t j = N; j-- > 0;) {
@@ -1039,6 +1340,40 @@ TEST_F(SyntheticBlockCountsTest, InterMethodDeepChainOneSweepNoCrash) {
   run_inter(scope_of(chain), profiles);
   EXPECT_FLOAT_EQ(fv(chain[0]->get_code()->cfg().entry_block()), 100.0f);
   EXPECT_FLOAT_EQ(fv(chain[N - 1]->get_code()->cfg().entry_block()), 100.0f);
+}
+
+// A deep bidirectional call chain, each method calling both its neighbors:
+// the chain is one SCC whose weak topological ordering nests one component
+// per method, and its members are collected without recursing over that
+// nesting (no stack overflow). Every call has gain 1, so the least solution
+// puts every method at the ceiling, 10 x 100.
+TEST_F(SyntheticBlockCountsTest, InterMethodDeepBidirectionalChainNoCrash) {
+  const size_t N = 2000;
+  auto cls_of = [](size_t j) { return "LBICHAIN" + std::to_string(j) + ";"; };
+  std::vector<DexMethod*> chain(N);
+  for (size_t j = 0; j < N; ++j) {
+    std::string body =
+        "(\n  (.src_block \"" + cls_of(j) + ".f:()V\" 0 (1.0 1.0))\n";
+    if (j > 0) {
+      body += "  (invoke-static () \"" + cls_of(j - 1) + ".f:()V\")\n";
+    }
+    if (j + 1 < N) {
+      body += "  (invoke-static () \"" + cls_of(j + 1) + ".f:()V\")\n";
+    }
+    body += "  (return-void)\n)";
+    chain[j] = make_named(cls_of(j), body);
+  }
+  auto* caller = make_caller(chain[0]);
+  auto profiles = profile_with(caller, 100.0);
+  std::vector<DexMethod*> methods{caller};
+  methods.insert(methods.end(), chain.begin(), chain.end());
+
+  auto st = run_inter(scope_of(methods), profiles);
+
+  for (auto* m : chain) {
+    EXPECT_EQ(fv(m->get_code()->cfg().entry_block()), 1000.0f) << show(m);
+  }
+  EXPECT_EQ(st.component_size_max, N);
 }
 
 // The result is independent of the order methods are handed to the pass (the

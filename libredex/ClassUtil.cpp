@@ -9,9 +9,12 @@
 #include "Debug.h"
 #include "DexAsm.h"
 #include "IRCode.h"
+#include "MethodUtil.h"
 #include "ReachableClasses.h"
+#include "Resolver.h"
 #include "Show.h"
 #include "TypeUtil.h"
+#include "Walkers.h"
 
 namespace {
 bool contains_digits_only(std::string_view str) {
@@ -83,6 +86,78 @@ bool has_hierarchy_in_scope(DexClass* cls) {
   return super == type::java_lang_Object();
 }
 
+bool add_supertypes(const DexClass* cls,
+                    UnorderedSet<const DexType*>* supertypes) {
+  bool defined = true;
+  std::vector<const DexClass*> work{cls};
+  // Separate from `supertypes`, which may hold types from earlier calls whose
+  // own supertypes this call must still check.
+  UnorderedSet<const DexType*> visited;
+  auto visit = [&](const DexType* type) {
+    if (!visited.insert(type).second) {
+      return;
+    }
+    supertypes->insert(type);
+    const auto* type_cls = type_class(type);
+    if (type_cls == nullptr) {
+      defined = false;
+    } else {
+      work.push_back(type_cls);
+    }
+  };
+  while (!work.empty()) {
+    const auto* current = work.back();
+    work.pop_back();
+    if (current->get_super_class() != nullptr) {
+      visit(current->get_super_class());
+    }
+    for (const auto* intf : *current->get_interfaces()) {
+      visit(intf);
+    }
+  }
+  return defined;
+}
+
+MissingInheritance::MissingInheritance(const Scope& scope) {
+  // Each class whose hierarchy the input does not define, with its own type and
+  // supertypes.
+  InsertOnlyConcurrentMap<const DexClass*, UnorderedSet<const DexType*>>
+      missing;
+  walk::parallel::classes(scope, [&](const DexClass* cls) {
+    if (is_interface(cls)) {
+      return;
+    }
+    UnorderedSet<const DexType*> types{cls->get_type()};
+    if (!add_supertypes(cls, &types)) {
+      missing.emplace(cls, std::move(types));
+    }
+  });
+  for (const auto& [cls, types] : UnorderedIterable(missing)) {
+    for (const auto* type : UnorderedIterable(types)) {
+      m_missing_classes[type].push_back(cls);
+    }
+  }
+}
+
+bool MissingInheritance::may_run_missing_method(const DexMethodRef* ref) const {
+  auto it = m_missing_classes.find(ref->get_class());
+  if (it == m_missing_classes.end()) {
+    return false;
+  }
+  return *m_runs_missing_method
+              .get_or_create_and_assert_equal(
+                  ref,
+                  [&](const DexMethodRef*) {
+                    return std::any_of(
+                        it->second.begin(), it->second.end(),
+                        [ref](const DexClass* cls) {
+                          return resolve_virtual(cls, ref->get_name(),
+                                                 ref->get_proto()) == nullptr;
+                        });
+                  })
+              .first;
+}
+
 bool may_be_instantiated_at_runtime(const DexClass* intf) {
   always_assert(is_interface(intf));
   if (is_annotation(intf) || root(intf) || !can_rename(intf)) {
@@ -90,7 +165,7 @@ bool may_be_instantiated_at_runtime(const DexClass* intf) {
   }
   return std::any_of(intf->get_vmethods().begin(), intf->get_vmethods().end(),
                      [](const DexMethod* method) {
-                       return root(method) || !can_rename(method);
+                       return method::may_have_runtime_implementations(method);
                      });
 }
 

@@ -52,8 +52,8 @@ namespace {
 // splits a duplicated block's count across its predecessors by share -- so a
 // compare that should be an equality at the boundary can land a ulp the wrong
 // way. Covers FLOAT NOISE ONLY: it is orders of magnitude below any real count
-// difference, and is shared with the backward conservation check so the two
-// magnitude checks in this file agree on what counts as noise.
+// difference, and every magnitude compare between counts in this file uses it,
+// so they all agree on what counts as noise. NFC on 0/1 coverage data.
 constexpr float kCountMagnitudeRelEps = 1e-3f;
 
 // The single source of truth for violation kind names, in both directions.
@@ -580,8 +580,10 @@ ViolationsAndPotentialViolations hot_all_children_cold(Block* block,
     }
     // This means that for this current hot block (with respect to the last
     // source block of the hot block), the sum of the hit values of its children
-    // must be greater or equal to its hit values
-    if (summed_values[i] < last_sb_before_throw->get_val(i).value_or(0)) {
+    // must be greater or equal to its hit values. The sum is a float sum, so,
+    // as in `hot_no_hot_pred`, it is compared with `kCountMagnitudeRelEps`
+    if (summed_values[i] * (1.0f + kCountMagnitudeRelEps) <
+        last_sb_before_throw->get_val(i).value_or(0)) {
       return {1, 1};
     }
   }
@@ -752,19 +754,29 @@ ViolationsAndPotentialViolations hot_no_hot_pred_violations(
 struct ChainAndDomState {
   const SourceBlock* last{nullptr};
   cfg::Block* dom_block{nullptr};
+  // True until the first source block of the current basic block is checked.
+  bool first_in_block{true};
+  // True if any instruction that we've encountered since the last source
+  // block can throw.
+  bool prev_insn_can_throw{false};
   size_t violations{0};
   size_t possible_violations{0};
 };
 
+// Checks `sb`, a chain head or a later member, against the previous source
+// block, then records `sb` as the previous one and clears both flags. For the
+// first source block of a basic block, the previous one is the last source
+// block entry of the nearest dominator that has one (the entry's head, if it
+// is a chain). Members of a chain are adjacent, so a throwing instruction can
+// only sit before the head.
 template <uint32_t kMaxInteraction>
 void chain_and_dom_update(
     cfg::Block* block,
     const SourceBlock* sb,
-    bool first_in_block,
-    bool prev_insn_can_throw,
     ChainAndDomState& state,
     const dominators::SimpleFastDominators<cfg::GraphInterface>& dom,
     bool ignore_undefined) {
+  const bool first_in_block = state.first_in_block;
   if (first_in_block) {
     state.last = nullptr;
     // Reset alongside `last`: the two must describe the same block, and a walk
@@ -802,8 +814,9 @@ void chain_and_dom_update(
     // header it dominates, so a magnitude `<` compare would false-positive on
     // every hot loop once vals are execution counts. Within-block compares
     // (state.last = previous SB in this block) stay magnitude -- they are
-    // count-correct. Thread kMaxInteraction through so the `.cold_start`
-    // (impl<1>) variant still restricts to slot 0.
+    // count-correct -- with the same float tolerance as every other magnitude
+    // compare. Thread kMaxInteraction through so the `.cold_start` (impl<1>)
+    // variant still restricts to slot 0.
     bool cold_precedes_hot =
         first_in_block
             ? (dom_cold_block_hot(state.last, sb, kMaxInteraction,
@@ -813,11 +826,12 @@ void chain_and_dom_update(
                                            ignore_undefined,
                                            kCountMagnitudeRelEps)))
             : is_less_than_for_any_value(state.last, sb, kMaxInteraction,
-                                         ignore_undefined);
+                                         ignore_undefined,
+                                         kCountMagnitudeRelEps);
     bool hot_precedes_cold =
         is_less_than_for_any_value(sb, state.last, kMaxInteraction,
-                                   ignore_undefined) &&
-        !first_in_block && !prev_insn_can_throw;
+                                   ignore_undefined, kCountMagnitudeRelEps) &&
+        !first_in_block && !state.prev_insn_can_throw;
     if (cold_precedes_hot || hot_precedes_cold) {
       state.violations++;
     }
@@ -825,6 +839,8 @@ void chain_and_dom_update(
   }
 
   state.last = sb;
+  state.first_in_block = false;
+  state.prev_insn_can_throw = false;
 }
 
 template <uint32_t kMaxInteraction>
@@ -833,23 +849,16 @@ ViolationsAndPotentialViolations chain_and_dom_violations_impl(
     const dominators::SimpleFastDominators<cfg::GraphInterface>& dom,
     bool ignore_undefined) {
   ChainAndDomState state{};
-  bool first = true;
-  // True if any instruction that we've encountered since the last source
-  // block can throw
-  bool prev_insn_can_throw = false;
   for (const auto& mie : *block) {
     switch (mie.type) {
     case MFLOW_OPCODE:
-      prev_insn_can_throw =
-          prev_insn_can_throw || opcode::can_throw(mie.insn->opcode());
+      state.prev_insn_can_throw =
+          state.prev_insn_can_throw || opcode::can_throw(mie.insn->opcode());
       break;
     case MFLOW_SOURCE_BLOCK:
       for (auto* sb = mie.src_block.get(); sb != nullptr; sb = sb->next.get()) {
-        chain_and_dom_update<kMaxInteraction>(block, sb, first,
-                                              prev_insn_can_throw, state, dom,
+        chain_and_dom_update<kMaxInteraction>(block, sb, state, dom,
                                               ignore_undefined);
-        first = false;
-        prev_insn_can_throw = false;
       }
       break;
     default:
@@ -1992,8 +2001,6 @@ struct ViolationsHelper::ViolationsHelperImpl {
     case Violation::kChainAndDom: {
       struct ChainAndDom : ViolationVisitorBase<ChainAndDom> {
         ChainAndDomState state{};
-        bool first_in_block{false};
-        bool prev_insn_can_throw{false};
         dominators::SimpleFastDominators<cfg::GraphInterface> dom;
 
         using Base = ViolationVisitorBase<ChainAndDom>;
@@ -2008,16 +2015,16 @@ struct ViolationsHelper::ViolationsHelperImpl {
 
         void start_block(std::ostream& os, cfg::Block* b) {
           Base::start_block(os, b);
-          first_in_block = true;
+          state = ChainAndDomState{};
         }
 
         void mie_after_impl(std::ostream& os,
                             const MethodItemEntry& mie,
                             bool ignore_undefined) {
           if (mie.type != MFLOW_SOURCE_BLOCK) {
-            prev_insn_can_throw =
-                prev_insn_can_throw || (mie.type == MFLOW_OPCODE &&
-                                        opcode::can_throw(mie.insn->opcode()));
+            state.prev_insn_can_throw = state.prev_insn_can_throw ||
+                                        (mie.type == MFLOW_OPCODE &&
+                                         opcode::can_throw(mie.insn->opcode()));
             return;
           }
 
@@ -2026,22 +2033,16 @@ struct ViolationsHelper::ViolationsHelperImpl {
           auto* sb = mie.src_block.get();
 
           chain_and_dom_update<std::numeric_limits<uint32_t>::max()>(
-              cur, sb, first_in_block, prev_insn_can_throw, state, dom,
-              ignore_undefined);
+              cur, sb, state, dom, ignore_undefined);
 
           const bool head_error = state.violations > old_count;
           const auto* dom_block = state.dom_block;
 
-          first_in_block = false;
-
           for (auto* cur_sb = sb->next.get(); cur_sb != nullptr;
                cur_sb = cur_sb->next.get()) {
             chain_and_dom_update<std::numeric_limits<uint32_t>::max()>(
-                cur, cur_sb, first_in_block, prev_insn_can_throw, state, dom,
-                ignore_undefined);
+                cur, cur_sb, state, dom, ignore_undefined);
           }
-
-          prev_insn_can_throw = false;
 
           if (state.violations > old_count) {
             os << " !!!";
@@ -2186,70 +2187,38 @@ struct ViolationsHelper::ViolationsHelperImpl {
     }
     case Violation::kHotNoHotPred: {
       struct HotNoHotPred : ViolationVisitorBase<HotNoHotPred> {
-        dominators::SimpleFastDominators<cfg::GraphInterface> dom;
-
         using Base = ViolationVisitorBase<HotNoHotPred>;
 
         explicit HotNoHotPred(cfg::ControlFlowGraph& cfg, bool ignore_undefined)
-            : Base(cfg, ignore_undefined), dom(cfg) {}
+            : Base(cfg, ignore_undefined) {}
 
         explicit HotNoHotPred(cfg::ControlFlowGraph& cfg,
                               ViolationBlockMap* violating_blocks,
                               bool ignore_undefined)
-            : Base(cfg, violating_blocks, ignore_undefined), dom(cfg) {}
+            : Base(cfg, violating_blocks, ignore_undefined) {}
 
         void mie_after_impl(std::ostream& os,
                             const MethodItemEntry& mie,
                             bool ignore_undefined) {
-          if (mie.type != MFLOW_SOURCE_BLOCK) {
+          if (mie.type != MFLOW_SOURCE_BLOCK ||
+              mie.src_block.get() != get_first_source_block(cur)) {
             return;
           }
 
-          if (source_blocks::has_source_block_undefined_val(
-                  mie.src_block.get()) &&
-              ignore_undefined) {
-            os << " IGNORE UNDEFINED\n";
+          if (hot_no_hot_pred(cur, ignore_undefined).violations == 0) {
             return;
           }
 
-          if (!source_blocks::has_source_block_positive_val(
-                  mie.src_block.get())) {
-            os << " NOT HOT\n";
-            return;
-          }
-
-          bool violation_found = true;
-
-          if (cur->preds().empty()) {
-            violation_found = false;
-          }
-
-          std::vector<std::string> cold_preds;
-          for (auto* predecessor : cur->preds()) {
-            auto* first_sb_pred =
-                source_blocks::get_first_source_block(predecessor->src());
-            if (source_blocks::has_source_block_positive_val(first_sb_pred) ||
-                (ignore_undefined &&
-                 source_blocks::has_source_block_undefined_val(
-                     first_sb_pred))) {
-              violation_found = false;
-              break;
-            } else {
-              if (predecessor->src() != nullptr &&
-                  violating_blocks != nullptr) {
-                cold_preds.emplace_back(
-                    "B" + std::to_string(predecessor->src()->id()));
-              }
+          if (violating_blocks != nullptr) {
+            std::vector<std::string> preds;
+            for (auto* predecessor : cur->preds()) {
+              preds.emplace_back("B" +
+                                 std::to_string(predecessor->src()->id()));
             }
+            auto& map = (*violating_blocks)[mie.src_block.get()];
+            map[Violation::kHotNoHotPred] = std::move(preds);
           }
-
-          if (violation_found) {
-            if (violating_blocks != nullptr) {
-              auto& map = (*violating_blocks)[mie.src_block.get()];
-              map[Violation::kHotNoHotPred] = cold_preds;
-            }
-            os << " !!! HOT BLOCK NO HOT PRED\n";
-          }
+          os << " !!! HOT BLOCK NO HOT PRED\n";
         }
       };
       return handle_violation<HotNoHotPred>(m, print_violations,

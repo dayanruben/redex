@@ -65,6 +65,7 @@ check_PROGRAMS = \
     class_merging_models_test \
     class_merging_relaxed_init_test \
     class_order_sample_test \
+    class_util_test \
     check_breadcrumbs_test \
     check_cast_analysis_test \
     clinit_batching_pass_test \
@@ -86,6 +87,7 @@ check_PROGRAMS = \
     debug_info_test \
     debug_test \
     dedup_blocks_test \
+    dedup_strings_test \
     del_super_test \
     deobfuscated_alias_test \
     deterministic_containers_test \
@@ -195,6 +197,7 @@ check_PROGRAMS = \
     obfuscate_method_handle_test \
     object_inliner_test \
     object_propagation_test \
+    object_sensitive_dce_test \
     optimize_enums_test \
     outliner_type_analysis_test \
     package_private_preprocessor_method_handle_test \
@@ -382,6 +385,8 @@ check_cast_analysis_test_SOURCES = CheckCastAnalysisTest.cpp $(top_srcdir)/test/
 
 class_order_sample_test_SOURCES = ClassOrderSampleTest.cpp
 
+class_util_test_SOURCES = ClassUtilTest.cpp
+
 clinit_batching_pass_test_SOURCES = ClinitBatchingPassTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 EXTRA_clinit_batching_pass_test_DEPENDENCIES = clinit_batching_pass_test.env
 $(eval $(call make_env,clinit_batching_pass_test,manifest=$(srcdir)/../integ/ClinitBatchingTestManifest.xml))
@@ -461,6 +466,8 @@ debug_info_test_SOURCES = DebugInfoTest.cpp
 debug_test_SOURCES = DebugTest.cpp
 
 dedup_blocks_test_SOURCES = DedupBlocksTest.cpp VirtScopeHelper.cpp ScopeHelper.cpp
+
+dedup_strings_test_SOURCES = DedupStringsTest.cpp
 
 del_super_test_SOURCES = DelSuperTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 
@@ -751,6 +758,9 @@ object_inliner_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 object_propagation_test_SOURCES = constant-propagation/ObjectPropagationTest.cpp
 object_propagation_test_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/sparta/test
+
+object_sensitive_dce_test_SOURCES = object-sensitive-dce/ObjectSensitiveDceTest.cpp
+object_sensitive_dce_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 optimize_enums_test_SOURCES = OptimizeEnumsTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 optimize_enums_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
