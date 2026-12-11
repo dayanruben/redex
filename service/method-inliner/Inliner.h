@@ -116,6 +116,9 @@ void add_call_site_casts(const DexMethod* caller,
  * changing anything. That checker shows no external class, nor one whose
  * supertypes lead to one: with java.lang.Object loaded as a framework class,
  * as in an app, it allows no cast at all.
+ *
+ * Relies on L03: inlining drops the call's implicit receiver null check. On a
+ * null receiver, the NullPointerException may come later or not at all.
  */
 bool inline_with_cfg(DexMethod* caller_method,
                      DexMethod* callee_method,
@@ -383,6 +386,7 @@ enum class HotColdInliningBehavior {
  * A resolver is used to map a method reference to a method definition, and must
  * be thread-safe. Not all methods may be inlined both for restriction on the
  * caller or the callee. Perform inlining bottom up.
+ * Relies on L14: inlining changes the stack depth.
  */
 class MultiMethodInliner {
  public:

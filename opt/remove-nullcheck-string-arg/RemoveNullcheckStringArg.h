@@ -30,14 +30,15 @@ class ControlFlowGraph;
  *   reaches the checked value. It calls $WrCheckParameter_V1_3 (or _V1_4)
  *   with the parameter's index; the wrapper passes
  *   "param at index = <index>" to the builtin. A check that is the
- *   parameter's only use, `this` included, is removed: Redex may remove code
- *   whose only effect is an unchecked exception
- *   (website/docs/fb/faq/specbreaker.md). Any other check on `this` stays.
+ *   parameter's only use, `this` included, is removed. Relies on L05: its only
+ *   effect is a possible unchecked exception. Any other check on `this` stays.
  * - An expression check calls one wrapper per kind of source of the checked
  *   value (`NullErrSrc`), $WrCheckExpression_V1_3_<SRC> (or _V1_4_<SRC>),
  *   which passes "<SRC>" to the builtin, e.g. "INVOKE_RETURN". A value with
  *   several definitions uses the UNKNOWN wrapper.
  * A call whose wrapper already existed before the pass stays.
+ * Relies on L19: on its failure path, a wrapper loads a new literal:
+ * "param at index = " or the "<SRC>" name.
  *
  * For example, a check of parameter index 1 changes as follows; each method
  * descriptor string is wrapped after its `:` to fit, but has no line break:
@@ -50,6 +51,9 @@ class ControlFlowGraph;
  * (invoke-static (v0 v2)
  *  "Lkotlin/jvm/internal/Intrinsics;.$WrCheckParameter_V1_3:
  *   (Ljava/lang/Object;I)V")
+ *
+ * Relies on L14: a failing check calls the builtin one frame deeper, from its
+ * wrapper, which may also build the message.
  */
 class RemoveNullcheckStringArg : public Pass {
  public:

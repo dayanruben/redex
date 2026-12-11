@@ -32,7 +32,11 @@ using namespace shrinker;
 namespace {
 
 bool can_remove(DexField* field) {
-  // XXX(jezng): why is can_rename not a subset of can_delete?
+  // Relies on L07: accesses Redex cannot see, such as from reflection or JNI,
+  // are assumed absent. A field kept with -keep,allowobfuscation may be
+  // renamed but not deleted, and one kept with -keepnames may be deleted but
+  // not renamed; this pass optimizes a field's accesses only if it may both
+  // rename and delete it.
   return field != nullptr && !field->is_external() && can_delete(field) &&
          can_rename(field);
 }
@@ -193,6 +197,8 @@ class RemoveUnusedFields final {
   void transform() {
     // Replace reads to unwritten fields with appropriate const-0 instructions,
     // and remove the writes to unread fields.
+    // Relies on L05: a removed or replaced instance field access on null no
+    // longer throws NullPointerException.
     walk::parallel::code(m_scope, [&](const DexMethod* method, IRCode& code) {
       if (method->rstate.no_optimizations()) {
         return;

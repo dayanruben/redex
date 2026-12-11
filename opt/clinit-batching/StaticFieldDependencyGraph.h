@@ -77,8 +77,9 @@ class StaticFieldDependencyGraph {
    * Performs a topological sort of the classes in the graph.
    *
    * Classes are ordered so that dependencies come before dependents.
-   * If cycles are detected, the cyclic classes are excluded from the
-   * ordered result and reported separately.
+   * The classes the search finds in a cycle are excluded from the ordered
+   * result and reported separately. Keeps L22: batching a cycle could produce a
+   * state that no initialization order produces.
    *
    * @return TopologicalSortResult containing ordered and cyclic classes
    */
@@ -158,6 +159,8 @@ class StaticFieldDependencyGraph {
    * Walks the superclass chain of cls, traversing each class's clinit for
    * transitive dependencies. Per JVMS 5.5, when a class is initialized, its
    * direct superclass must be initialized first (recursively).
+   * Relies on L24: the walk stops at a framework class, whose initializer has
+   * no effect the app can observe.
    */
   void walk_clinit_chain(DexClass* cls,
                          const UnorderedSet<DexClass*>& candidate_classes,

@@ -37,6 +37,7 @@ struct Config {
 
 } // namespace outliner
 
+// Relies on L14: outlined code runs one frame deeper.
 class InstructionSequenceOutliner : public Pass {
  public:
   InstructionSequenceOutliner() : Pass("InstructionSequenceOutlinerPass") {}
@@ -47,7 +48,10 @@ class InstructionSequenceOutliner : public Pass {
            "helper method. It looks for repeats within each dex and can "
            "protect hot code using profiles. Run it after `InterDexPass` and "
            "before register allocation, preferably before "
-           "`DedupStringsPass`.";
+           "`DedupStringsPass`. `MakePublicPass` must run after this pass: "
+           "an outlined method can live in an existing class that some of "
+           "its callers cannot access, and its code can name members that "
+           "its host class cannot access.";
   }
 
   redex_properties::PropertyInteractions get_property_interactions()
@@ -60,6 +64,7 @@ class InstructionSequenceOutliner : public Pass {
         {NoResolvablePureRefs, Preserves},
         {SpuriousGetClassCallsInterned, RequiresAndEstablishes},
         {InitialRenameClass, Preserves},
+        {NeedsEverythingPublic, Establishes},
     };
   }
 

@@ -7,7 +7,9 @@
 
 #include "IRList.h"
 
+#include <algorithm>
 #include <iterator>
+#include <numeric>
 #include <sstream>
 #include <vector>
 
@@ -17,6 +19,7 @@
 #include "DexInstruction.h"
 #include "DexPosition.h"
 #include "IRInstruction.h"
+#include "RedexContext.h"
 #include "Show.h"
 
 bool TryEntry::operator==(const TryEntry& other) const {
@@ -1298,6 +1301,33 @@ void SourceBlock::add(const SourceBlock& other) {
   }
 }
 
+void SourceBlock::add(const std::vector<const SourceBlock*>& others) {
+  std::vector<float> vals;
+  for (size_t i = 0; i != vals_size; ++i) {
+    vals.clear();
+    std::optional<float> appear100;
+    auto take = [&](const Val& val) {
+      if (val) {
+        vals.push_back(val->val);
+        appear100 =
+            appear100 ? std::max(*appear100, val->appear100) : val->appear100;
+      }
+    };
+    take(get_at(i));
+    for (const auto* other : others) {
+      if (i < other->vals_size) {
+        take(other->get_at(i));
+      }
+    }
+    if (vals.empty()) {
+      continue;
+    }
+    std::sort(vals.begin(), vals.end());
+    const double sum = std::accumulate(vals.begin(), vals.end(), 0.0);
+    set_at(i, Val(static_cast<float>(sum), *appear100));
+  }
+}
+
 void SourceBlock::min(const SourceBlock& other) {
   size_t len = std::min(vals_size, other.vals_size);
   auto min_val = [](Val& val, const Val& other_val) {
@@ -1386,14 +1416,28 @@ void IRList::chain_consecutive_source_blocks(ConsecutiveStyle style) {
     }
 
     if (last_it) {
+      auto& kept = (*last_it)->src_block;
+      // A synthetic copy has no identity of its own, so an original source
+      // block after it does not lose its identity to it. With
+      // `disable_violation_fixes`, the first one is kept, as before.
+      bool original_after_copy = !g_redex->disable_violation_fixes &&
+                                 kept->id == SourceBlock::kSyntheticId &&
+                                 it->src_block->id != SourceBlock::kSyntheticId;
       switch (style) {
       case ConsecutiveStyle::kChain:
-        (*last_it)->src_block->append(std::move(it->src_block));
+        kept->append(std::move(it->src_block));
         break;
       case ConsecutiveStyle::kDrop:
+        if (original_after_copy) {
+          kept = std::move(it->src_block);
+        }
         break;
       case ConsecutiveStyle::kMax:
-        (*last_it)->src_block->max(*it->src_block);
+        if (original_after_copy) {
+          kept->src = it->src_block->src;
+          kept->id = it->src_block->id;
+        }
+        kept->max(*it->src_block);
         break;
       }
 

@@ -29,6 +29,14 @@
  * become ineligible for optimization. In any case, this pass will not transform
  * a root method with the no_optimizations annotation.
  *
+ * Relies on L03: a value that is either a tracked allocation or null counts as
+ * the allocation, so calls on it can be inlined without a receiver null check.
+ * Relies on L05: its field reads and writes become register moves and its
+ * monitor instructions are removed, so on the null path they no longer throw
+ * NullPointerException.
+ *
+ * Relies on L14: removed allocations no longer fail.
+ *
  * The pass computes...
  * - method summaries, indicating whether a method allocates and returns an
  *   object that doesn't otherwise escape, and which method arguments don't
@@ -1035,6 +1043,8 @@ class RootMethodReducer {
                      ? cfg.allocate_wide_temp()
                      : cfg.allocate_temp();
       insn->set_src(param_index++, reg);
+      // Keeps L23: each argument is read with an iget of its field, so it fits
+      // the new parameter, which has the field's type.
       auto iget_opcode = opcode::iget_opcode_for_field(field);
       instructions_to_insert.push_back((new IRInstruction(iget_opcode))
                                            ->set_src(0, obj_reg)
@@ -1494,6 +1504,7 @@ class RootMethodReducer {
   // accesses to registers, one per field. Records every modified or removed
   // instruction in `modified_insns`, and the number of instructions pruned by
   // the trailing simplification in `num_pruned_insns`.
+  // Relies on L20: a narrow field holds the stored int.
   bool stackify(IRInstruction* new_instance_insn,
                 const live_range::Uses& new_instance_insn_uses,
                 UnorderedSet<IRInstruction*>* modified_insns,
@@ -1594,7 +1605,8 @@ class RootMethodReducer {
         // The allocated object's runtime type is exactly the new-instance
         // type, so the test reduces to whether that type is assignable to the
         // tested type. This must consider implemented interfaces, not just the
-        // superclass chain.
+        // superclass chain. Relies on L12: either replacement
+        // skips resolving the tested type.
         auto* new_insn =
             (*type::is_instance_of_if_known(new_instance_insn->get_type(),
                                             insn->get_type())

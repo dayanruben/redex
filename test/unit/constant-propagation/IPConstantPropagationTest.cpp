@@ -2795,8 +2795,8 @@ TEST_F(InterproceduralConstantPropagationTest,
   EXPECT_EQ(wps.get_field_value(corge), SignedConstantDomain(1));
 }
 
-// Redex assumes that a method of a class that is not part of the app runs no
-// app code (liberty "Static Initializers"), but a call of one may dispatch to
+// Exercises L02: Redex assumes that a method of a class that
+// is not part of the app runs no app code, but a call of one may dispatch to
 // an override in the app:
 //   enum Mode {
 //     FAST { public String toString() { Foo.x = 2; return "fast"; } }
@@ -2885,9 +2885,8 @@ TEST_F(InterproceduralConstantPropagationTest,
   EXPECT_EQ(wps.get_field_value(corge), ConstantValue::top());
 }
 
-// Redex assumes that a method of a class that is not part of the app runs no
-// app code (liberty "Static Initializers"), so the effects of app code it runs
-// may not happen:
+// Exercises L02: Redex assumes that a method of a class that is not part of the
+// app runs no app code, so the effects of app code it runs may not happen:
 //   class Foo {
 //     static int x;
 //     static int corge;
@@ -4194,6 +4193,7 @@ TEST_F(InterproceduralConstantPropagationTest, ghost_edges) {
   EXPECT_CODE_EQ(code, expected_code.get());
 }
 
+// Exercises L17, L18.
 TEST_F(InterproceduralConstantPropagationTest,
        nezConstantFieldAfterInit_simple) {
   auto* cls_ty = DexType::make_type("LFoo;");
@@ -4261,6 +4261,7 @@ TEST_F(InterproceduralConstantPropagationTest,
   EXPECT_CODE_EQ(m->get_code(), expected_code.get());
 }
 
+// Exercises L18: transient fields are excluded.
 TEST_F(InterproceduralConstantPropagationTest,
        nezConstantFieldAfterInit_transient_field_not_inferred) {
   // Like nezConstantFieldAfterInit_simple, but the field is transient, so it
@@ -4326,6 +4327,7 @@ TEST_F(InterproceduralConstantPropagationTest,
   EXPECT_EQ(assembler::to_s_expr(m->get_code()), expected);
 }
 
+// Exercises L17, L18.
 TEST_F(InterproceduralConstantPropagationTest,
        nezConstantFieldAfterInit_branching) {
   auto* cls_ty = DexType::make_type("LFoo;");
@@ -4406,6 +4408,7 @@ TEST_F(InterproceduralConstantPropagationTest,
   EXPECT_CODE_EQ(m->get_code(), expected_code.get());
 }
 
+// Exercises L17: an escape before the store keeps zero possible.
 TEST_F(InterproceduralConstantPropagationTest,
        constantFieldAfterInit_this_escaped) {
   auto* cls_ty = DexType::make_type("LFoo;");
@@ -4545,6 +4548,7 @@ TEST_F(InterproceduralConstantPropagationTest,
   EXPECT_CODE_EQ(m->get_code(), expected_code.get());
 }
 
+// Exercises L15.
 TEST_F(InterproceduralConstantPropagationTest,
        constantFieldAfterInit_relaxed_init) {
   auto* cls_ty = DexType::make_type("LFoo;");
@@ -4617,6 +4621,7 @@ TEST_F(InterproceduralConstantPropagationTest,
   EXPECT_CODE_EQ(m->get_code(), expected_code.get());
 }
 
+// Exercises L17: a read before the store keeps zero possible.
 TEST_F(InterproceduralConstantPropagationTest,
        constantFieldAfterInit_read_before_write) {
   auto* cls_ty = DexType::make_type("LFoo;");
@@ -5172,6 +5177,7 @@ TEST_F(InterproceduralConstantPropagationTest,
 }
 
 // The write after the read never runs, so `f` is always 7.
+// Exercises L17, L18.
 TEST_F(InterproceduralConstantPropagationTest,
        readOfInstanceFieldThatNeverHoldsAValueCutsOffWhatFollows) {
   EXPECT_TRUE(
@@ -5417,6 +5423,7 @@ struct FieldSearchTest : public InterproceduralConstantPropagationTest {
 // value; `h` starts at 0. The statics `s` and `v` keep the values of the class
 // initializer, as collecting a run's field values keeps them, volatile or not;
 // `t` is unknown, because `setT` writes it too.
+// Exercises L17, L18.
 TEST_F(FieldSearchTest, searchStartsAtInitialAndClassInitializerValues) {
   auto fp_iter = bootstrap();
   const auto* s = DexField::get_field("LBar;.s:I")->as_def();
@@ -7194,6 +7201,7 @@ std::string ipcp_reader_code(const DexType* super,
 
 } // namespace
 
+// Exercises L17, L18.
 TEST_F(InterproceduralConstantPropagationTest,
        benignUsesOfThisDoNotEndDefiniteAssignment) {
   const auto code = ipcp_reader_code(type::java_lang_Object(), R"(
@@ -7259,6 +7267,7 @@ INSTANTIATE_TEST_SUITE_P(CopiesOfThis,
 class AncestorReadTest : public InterproceduralConstantPropagationTest,
                          public ::testing::WithParamInterface<bool> {};
 
+// Exercises L15.
 TEST_P(AncestorReadTest, ancestorReadingTheFieldEndsDefiniteAssignment) {
   // `Foo` extends `Middle`, which extends `Base`, and `Foo()` calls `Base()`
   // directly, as Redex's constructor inlining leaves it. If `Base()` casts
@@ -7309,6 +7318,7 @@ TEST_P(AncestorReadTest, ancestorReadingTheFieldEndsDefiniteAssignment) {
 
 INSTANTIATE_TEST_SUITE_P(AncestorReads, AncestorReadTest, ::testing::Bool());
 
+// Exercises L17, L18.
 TEST_F(InterproceduralConstantPropagationTest,
        fieldStoredAfterSuperConstructorIsDefinitelyAssigned) {
   ClassCreator base(DexType::make_type("LBase;"));

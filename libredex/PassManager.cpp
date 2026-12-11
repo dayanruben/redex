@@ -9,7 +9,9 @@
 #include "Debug.h"
 #include "DexAssessments.h"
 
+#include <atomic>
 #include <cinttypes>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -20,6 +22,7 @@
 #include <json/value.h>
 #include <limits>
 #include <sstream>
+#include <string_view>
 #include <utility>
 
 #include "AnalysisUsage.h"
@@ -28,6 +31,7 @@
 #include "AssetManager.h"
 #include "ClassChecker.h"
 #include "CommandProfiling.h"
+#include "ConcurrentContainers.h"
 #include "ConfigFiles.h"
 #include "DexClass.h"
 #include "DexStructure.h"
@@ -372,10 +376,44 @@ class CheckUniqueDeobfuscatedNames {
   }
 
  private:
+  // Fails the run when two methods, or two fields, share a deobfuscated name.
+  // The walk that looks for a duplicate is parallel and only detects one; the
+  // in-order walk of `report_first_duplicate` then names the first duplicate,
+  // so the report does not depend on thread scheduling.
   void check_unique_deobfuscated_names(const char* pass_name,
                                        const Scope& scope) {
     TRACE(PM, 1, "Running check_unique_deobfuscated_names...");
     Timer t("check_unique_deobfuscated_names");
+    std::atomic<bool> has_duplicate{false};
+    InsertOnlyConcurrentSet<const DexString*> method_names;
+    walk::parallel::methods(scope, [&](DexMethod* dex_method) {
+      if (!method_names.insert(dex_method->get_deobfuscated_name_or_null())
+               .second) {
+        has_duplicate.store(true, std::memory_order_relaxed);
+      }
+    });
+    if (!has_duplicate.load(std::memory_order_relaxed)) {
+      // The views point into the fields' own names, which outlive the set.
+      InsertOnlyConcurrentSet<std::string_view> field_names;
+      walk::parallel::fields(scope, [&](DexField* dex_field) {
+        if (!field_names.insert(dex_field->get_deobfuscated_name()).second) {
+          has_duplicate.store(true, std::memory_order_relaxed);
+        }
+      });
+    }
+    if (has_duplicate.load(std::memory_order_relaxed)) {
+      report_first_duplicate(pass_name, scope);
+      not_reached_log(
+          "[%s] The parallel walk found a duplicate deobfuscated name that "
+          "the in-order walk did not",
+          pass_name);
+    }
+  }
+
+  // Prints the first method or field, in scope order, whose deobfuscated name
+  // an earlier one has, and exits. Returns when there is none.
+  static void report_first_duplicate(const char* pass_name,
+                                     const Scope& scope) {
     UnorderedMap<const DexString*, DexMethod*> method_names;
     walk::methods(scope, [&method_names, pass_name](DexMethod* dex_method) {
       const auto* deob = dex_method->get_deobfuscated_name_or_null();
@@ -1190,9 +1228,48 @@ namespace {
 // Runs the LSan leak check under a Timer so each check's wall time is
 // visible in the log ("... completed in N seconds"). Empty in non-ASan
 // builds: `kIsAsan` keeps the timer (and the check) out entirely.
-void timed_lsan_leak_check([[maybe_unused]] const std::string& context) {
+//
+// Subset checking: with REDEX_LSAN_CHECK_MODULO=K and
+// REDEX_LSAN_CHECK_OFFSET=O, a non-forced check runs only when (pass_counter +
+// O) % K == 0, where the counter numbers per-pass check sites in evaluation
+// order. Missing or invalid env selects K=1, O=0, so every pass is checked, as
+// before.
+// `[[maybe_unused]]`: in non-ASan builds `if constexpr` discards the only
+// call, and the helpers would otherwise trip -Wunneeded-internal-declaration.
+[[maybe_unused]] int64_t lsan_check_modulo() {
+  static const int64_t kModulo = [] {
+    const char* env = std::getenv("REDEX_LSAN_CHECK_MODULO");
+    char* end = nullptr;
+    int64_t v = env != nullptr ? std::strtoll(env, &end, 10) : 1;
+    return (env != nullptr && end != env && v >= 1) ? v : 1;
+  }();
+  return kModulo;
+}
+
+[[maybe_unused]] int64_t lsan_check_offset() {
+  static const int64_t kOffset = [] {
+    const char* env = std::getenv("REDEX_LSAN_CHECK_OFFSET");
+    char* end = nullptr;
+    int64_t v = env != nullptr ? std::strtoll(env, &end, 10) : 0;
+    return (env != nullptr && end != env) ? v : 0;
+  }();
+  return kOffset;
+}
+
+[[maybe_unused]] bool lsan_check_this_pass() {
+  static int64_t counter = 0;
+  int64_t m = lsan_check_modulo();
+  int64_t v = ((counter++ + lsan_check_offset()) % m + m) % m;
+  return v == 0;
+}
+
+void timed_lsan_leak_check([[maybe_unused]] const std::string& context,
+                           bool always_check = true) {
   if constexpr (sanitizers::kIsAsan) {
-    Timer::scope(context, [] { sanitizers::lsan_do_recoverable_leak_check(); });
+    if (always_check || lsan_check_this_pass()) {
+      Timer::scope(context,
+                   [] { sanitizers::lsan_do_recoverable_leak_check(); });
+    }
   }
 }
 
@@ -1490,7 +1567,8 @@ class PassManager::RunPassesContext {
     mgr.set_metric("~redex_context.leaked_methods", g_redex->leaked_methods());
 
     timed_lsan_leak_check("LSan leak check (" + pass->name() + " " +
-                          std::to_string(pass_run) + ")");
+                              std::to_string(pass_run) + ")",
+                          /*always_check=*/false);
 
     graph_visualizer->add_pass(pass, i);
 

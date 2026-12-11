@@ -630,6 +630,7 @@ TEST_F(FinalInlineTest, constructorWritesOtherInstance) {
 //   }
 // Deserialization creates a `Foo` without running its constructor and leaves
 // the transient field `marker` 0, so the read must not become 7.
+// Exercises L18.
 TEST_F(FinalInlineTest, transientFieldReadAfterDeserializationKept) {
   m_cc->add_interface(DexType::make_type("Ljava/io/Serializable;"));
   m_cc->add_field(DexField::make_field("LFoo;.marker:I")
@@ -1077,8 +1078,8 @@ TEST_F(FinalInlineTest, unknownCalleeReadsFieldMissingSuperclass) {
   EXPECT_EQ(field_y->get_static_value()->value(), 0);
 }
 
-// Redex assumes that a method of a class that is not part of the app runs no
-// app code (liberty "Static Initializers"), but a call of one may dispatch to
+// Exercises L02: Redex assumes that a method of a class that
+// is not part of the app runs no app code, but a call of one may dispatch to
 // an override in the app:
 //   enum Mode {
 //     FAST { public String toString() { Bar.seen = Foo.x; return "fast"; } }
@@ -1265,11 +1266,10 @@ TEST_F(FinalInlineTest, fieldWrittenAfterCallOnExternalFinalClassEncoded) {
   EXPECT_EQ(field_x->get_static_value()->value(), 5);
 }
 
-// Redex assumes that a method of a class that is not part of the app runs no
-// app code, so app code that one runs may see the value the class initializer
-// writes after the call (liberty "Static Initializers"). `MODE` is a static
-// final field, whose reads elsewhere FinalInline replaces by the value it
-// encodes:
+// Exercises L02: Redex assumes that a method of a class that is not part of the
+// app runs no app code, so app code that one runs may see the value the class
+// initializer writes after the call. `MODE` is a static final field, whose
+// reads elsewhere FinalInline replaces by the value it encodes:
 //   class ByMode implements Comparator<String> {
 //     public int compare(String a, String b) { return Foo.MODE; }
 //   }
@@ -1533,6 +1533,7 @@ TEST_F(FinalInlineTest, encodeRConst) {
   EXPECT_CODE_EQ(bar->get_all_methods()[0]->get_code(), expected.get());
 }
 
+// Exercises L18.
 TEST_F(FinalInlineTest, rConstInstanceFieldInlining) {
   // Create a class with a final instance field
   auto* field = dynamic_cast<DexField*>(DexField::make_field("LFoo;.resId:I"));
@@ -4723,6 +4724,7 @@ class FinalInlineWriteTimingTest
 // before the write, `observe` reads 0, so its read of `X` must not become 5.
 // Started after the write, `observe` reads 5 in either initialization order,
 // so its read becomes 5. `X` stays unencoded either way.
+// Exercises L22.
 TEST_P(FinalInlineWriteTimingTest,
        staticFinalReadByClassInitializerItsInitializerStarts) {
   auto* field_x = create_field_with_zero_value(
@@ -5145,8 +5147,8 @@ TEST_F(FinalInlineTest, fieldWrittenThroughMethodNotOptimizedNotFolded) {
   EXPECT_EQ(field_y->get_static_value()->value(), 0);
 }
 
-// Redex assumes that a method of a class that is not part of the app runs no
-// app code (liberty "Static Initializers"), but a call of one may dispatch to
+// Exercises L02: Redex assumes that a method of a class that
+// is not part of the app runs no app code, but a call of one may dispatch to
 // an override in the app:
 //   enum Mode {
 //     FAST { public String toString() { Foo.x = 2; return "fast"; } }
@@ -5237,9 +5239,8 @@ TEST_F(FinalInlineTest, fieldWrittenByOverrideInTheAppNotFolded) {
   EXPECT_TRUE(reads_x);
 }
 
-// Redex assumes that a method of a class that is not part of the app runs no
-// app code (liberty "Static Initializers"), so the effects of app code it runs
-// may not happen:
+// Exercises L02: Redex assumes that a method of a class that is not part of the
+// app runs no app code, so the effects of app code it runs may not happen:
 //   class Foo {
 //     static int x;
 //     static final int Y;

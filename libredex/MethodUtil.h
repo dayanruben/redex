@@ -58,10 +58,9 @@ bool is_trivial_clinit(const IRCode& code);
  * For listed library methods, ignoring the app code they run through
  * callbacks (an override of toString, hashCode or equals, a CharsetProvider,
  * a logging handler) or reflection (the static initializer that
- * Class.forName(String) runs) is a deliberate liberty. It does not cover a
- * change the library method itself makes to an object other code can see, or
- * methods accepted by name alone. See "Static Initializers" in
- * website/docs/fb/faq/specbreaker.md.
+ * Class.forName(String) runs) relies on L02. That does not cover a change the
+ * library method itself makes to an object other code can see, or methods
+ * accepted by name alone.
  */
 bool is_clinit_invoked_method_benign(const DexMethodRef*);
 
@@ -75,14 +74,19 @@ bool may_be_invoke_target(const DexMethod* method);
 /**
  * Whether the definition of `method` allows an optimization to change its
  * signature (its proto, possibly its name): keep rules allow deleting and
- * renaming it, it is not native, so JNI does not bind it by its signature, and
- * it is not marked `no_optimizations`. Allowing renaming alone is not enough:
+ * renaming it, it is not native, so JNI does not bind it by its signature, it
+ * is not marked `no_optimizations`, and no class created at run time may
+ * implement it (`may_have_runtime_implementations`): such a class implements
+ * the signature the input declares. Allowing renaming alone is not enough:
  * `-keep,allowobfuscation` lets a method be renamed, but reflection may still
  * find it by its parameter types and call it with arguments. ProGuard leaves
  * such a method's proto alone unless the rule adds `allowoptimization`, which
  * Redex does not implement. Whether its references, overrides and colliding
  * signatures allow the change is up to the caller. Making an instance method
  * static needs this too: reflection may call it as an instance method.
+ *
+ * Relies on L08: keep rules that allow both shrinking and renaming do not
+ * prevent a signature change.
  */
 bool can_change_signature(const DexMethod* method);
 
@@ -94,6 +98,9 @@ bool can_change_signature(const DexMethod* method);
  * look at whether `method` is virtual or fits the call;
  * `may_have_runtime_implementations` and `may_run_runtime_implementation` add
  * those tests.
+ *
+ * Relies on L08: unless `intf` is an annotation, assumes that a Proxy can
+ * implement `method` only if it is a root or cannot be renamed.
  */
 bool may_be_implemented_at_run_time(const DexClass* intf,
                                     const DexMethod* method);
@@ -105,6 +112,11 @@ bool may_be_implemented_at_run_time(const DexClass* intf,
  * virtual interface method that is kept or whose name is kept.
  * `may_run_runtime_implementation` answers for one invoke, from its opcode and
  * the class its receiver is known to be an instance of.
+ *
+ * It asks only about `method` and its own class, so it misses a proxy for an
+ * interface that a keep rule without `allowshrinking` keeps but whose methods
+ * no rule names; use
+ * `method_override_graph::may_be_implemented_at_runtime` instead.
  */
 bool may_have_runtime_implementations(const DexMethod* method);
 
@@ -130,6 +142,8 @@ bool may_run_runtime_implementation(IROpcode op,
  * of the signature-polymorphic `MethodHandle.invoke` and `invokeExact` are
  * invoke-polymorphic instructions.) An analysis that assumes a call of a
  * library method runs no app code cannot assume that for these calls.
+ * Relies on L11: Redex assumes that no other library call
+ * runs app code through a method handle that it is given.
  */
 bool runs_method_handle_target(const DexMethodRef* method);
 
@@ -256,7 +270,8 @@ using ClInitHasNoSideEffectsPredicate = std::function<bool(const DexType*)>;
  * program behavior.
  *
  * Returns the first type along the chain of super types whose <clinit> actually
- * may have side effects.
+ * may have side effects. Relies on L24: the chain ends at a framework class,
+ * whose initializer has no effect the app can observe.
  *
  * Note that when a parent class' <clinit> has side effect, then we
  * conservatively assume that all of its children's <clinits> have side effects,
@@ -266,8 +281,8 @@ using ClInitHasNoSideEffectsPredicate = std::function<bool(const DexType*)>;
  * When `allow_benign_method_invocations` is true, we assume that invocations to
  * certain framework methods are benign, i.e. trigger no side effects. Ignoring
  * the app code that listed library methods run through callbacks or reflection
- * is a documented liberty (see is_clinit_invoked_method_benign). Beyond that,
- * this is somewhat optimistic, and not currently conservative.
+ * relies on L02; see is_clinit_invoked_method_benign. Beyond that, this is
+ * somewhat optimistic, and not currently conservative.
  * TODO: Make this less optimistic and more precise.
  *
  * A call of one of `pure_methods` (get_pure_methods in Purity.h) has no side

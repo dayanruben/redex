@@ -171,6 +171,8 @@ TEST_F(ConstantPropagationTest, DeadBranchCountStaysWhenKeptHasOtherInflow) {
   EXPECT_EQ(counts.at(2), 8.0f);
 }
 
+namespace {
+
 // With count-preserving source blocks, forwarding a branch past a block takes
 // from that block only the executions the moved edge brought. The entry block
 // `:head` also runs once per call, which no edge carries: of its 5
@@ -194,12 +196,9 @@ TEST_F(ConstantPropagationTest, DeadBranchCountStaysWhenKeptHasOtherInflow) {
 //     }
 //   }
 //
-// minus the leading `nop` that Redex drops on load.
-TEST_F(ConstantPropagationTest, ForwardingKeepsEntryBlockCallCount) {
-  g_redex->preserve_count_integrity = true;
-  ScopeGuard restore_count_integrity{
-      []() { g_redex->preserve_count_integrity = false; }};
-
+// minus the leading `nop` that Redex drops on load. Returns the entry block's
+// value afterwards.
+SourceBlock::Val entry_after_forwarding_back_edge_past_calls() {
   auto code = assembler::ircode_from_string(R"(
     (
      (:head)
@@ -226,18 +225,42 @@ TEST_F(ConstantPropagationTest, ForwardingKeepsEntryBlockCallCount) {
     )
   )");
 
-  do_const_prop(code.get(), cp::ConstantPrimitiveAnalyzer(),
-                cp::Transform::Config(), ConstPropMode::OnlyForwardTargets);
+  ConstantPropagationTest::do_const_prop(
+      code.get(), cp::ConstantPrimitiveAnalyzer(), cp::Transform::Config(),
+      ConstPropMode::OnlyForwardTargets);
 
   code->build_cfg();
-  const auto& cfg = code->cfg();
-  ASSERT_TRUE(cfg.entry_block()->preds().empty()) << SHOW(cfg);
-  const auto* head = source_blocks::get_first_source_block(cfg.entry_block());
-  ASSERT_NE(head, nullptr);
-  EXPECT_EQ(head->id, 0);
-  auto value = head->get_at(0);
+  always_assert(code->cfg().entry_block()->preds().empty());
+  const auto* head =
+      source_blocks::get_first_source_block(code->cfg().entry_block());
+  always_assert(head != nullptr && head->id == 0);
+  return head->get_at(0);
+}
+
+} // namespace
+
+TEST_F(ConstantPropagationTest, ForwardingKeepsEntryBlockCallCount) {
+  g_redex->preserve_count_integrity = true;
+  ScopeGuard restore_count_integrity{
+      []() { g_redex->preserve_count_integrity = false; }};
+  auto value = entry_after_forwarding_back_edge_past_calls();
   ASSERT_TRUE(value);
-  EXPECT_EQ(value->val, 2) << SHOW(cfg);
+  EXPECT_EQ(value->val, 2);
+}
+
+// With `disable_violation_fixes` set, redex-all clears
+// `preserve_count_integrity`, so forwarding the back edge apportions no count:
+// the entry block is bounded by its predecessors like any other block, and with
+// none left it reads as never run.
+TEST_F(ConstantPropagationTest,
+       ForwardingDropsEntryBlockCallCountWithFixesDisabled) {
+  g_redex->disable_violation_fixes = true;
+  g_redex->preserve_count_integrity = false;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto value = entry_after_forwarding_back_edge_past_calls();
+  ASSERT_TRUE(value);
+  EXPECT_EQ(value->val, 0);
+  EXPECT_EQ(value->appear100, 0);
 }
 
 namespace {
@@ -436,6 +459,58 @@ TEST_F(ConstantPropagationTest,
   ASSERT_TRUE(value);
   EXPECT_EQ(value->val, 0);
   EXPECT_EQ(value->appear100, 0);
+}
+
+// `x instanceof ArrayList ? (ArrayList) x : null`, then a null check. The
+// branch over the cast reaches the null check only with the constant null, so
+// forwarding sends it straight to the null path. Of the 10 runs of the block
+// holding the branch, the 5 that take the cast go to it, so only the other 5
+// leave the null check, which keeps the 5 that come through the cast.
+TEST_F(ConstantPropagationTest, ForwardedBranchTakesOnlyItsOwnCount) {
+  g_redex->preserve_count_integrity = true;
+  ScopeGuard restore{[]() { g_redex->preserve_count_integrity = false; }};
+  auto code = assembler::ircode_from_string(R"(
+    (
+     (load-param-object v0)
+     (.src_block "LFwd;.f:(Ljava/lang/Object;)V" 0 (10.0 1.0))
+     (const v2 0)
+     (instance-of v0 "Ljava/util/ArrayList;")
+     (move-result-pseudo v1)
+     (if-eqz v1 :join)
+     (.src_block "LFwd;.f:(Ljava/lang/Object;)V" 1 (5.0 1.0))
+     (move-object v2 v0)
+     (check-cast v2 "Ljava/util/ArrayList;")
+     (move-result-pseudo-object v2)
+     (:join)
+     (.src_block "LFwd;.f:(Ljava/lang/Object;)V" 2 (10.0 1.0))
+     (if-eqz v2 :null)
+     (.src_block "LFwd;.f:(Ljava/lang/Object;)V" 3 (5.0 1.0))
+     (invoke-static () "LFwd;.nonnull:()V")
+     (return-void)
+     (:null)
+     (.src_block "LFwd;.f:(Ljava/lang/Object;)V" 4 (5.0 1.0))
+     (invoke-static () "LFwd;.isnull:()V")
+     (return-void)
+    )
+  )");
+  do_const_prop(code.get(), cp::ConstantPrimitiveAnalyzer(),
+                cp::Transform::Config(), ConstPropMode::OnlyForwardTargets);
+  code->build_cfg();
+  std::map<uint32_t, float> counts;
+  cfg::Block* join = nullptr;
+  for (auto* block : code->cfg().blocks()) {
+    for (auto* sb : source_blocks::gather_source_blocks(block)) {
+      counts[sb->id] = sb->get_val(0).value_or(-1.0f);
+      if (sb->id == 2) {
+        join = block;
+      }
+    }
+  }
+  ASSERT_NE(join, nullptr);
+  // The forwarding happened: the null check is only reached through the cast
+  ASSERT_EQ(join->preds().size(), 1u);
+  EXPECT_FLOAT_EQ(counts.at(2), 5.0f);
+  EXPECT_LE(counts.at(3), counts.at(2));
 }
 
 // A method handle call has no callee to resolve. The analyzers that model

@@ -101,6 +101,14 @@ bool has_variable_srcs_size(IROpcode op);
 /*
  * These instructions have observable side effects so must always be considered
  * live, regardless of whether their output is consumed by another instruction.
+ * Relies on L05: instructions whose only effect besides their result is a
+ * possible unchecked exception (iget, aget, array-length, check-cast, div,
+ * new-array) are not listed: they are dead when unused.
+ * Relies on L12: const-class, check-cast, instance-of and
+ * new-array, which may load a class, are not listed.
+ * Relies on L14: allocations are not listed, so a dead one may be removed.
+ * Relies on L19: const-string is not listed, so an unused
+ * literal may be removed.
  */
 bool has_side_effects(IROpcode opc);
 

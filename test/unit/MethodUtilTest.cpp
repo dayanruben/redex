@@ -108,6 +108,18 @@ TEST_F(MethodUtilTest, can_change_signature) {
   auto* no_optimizations = make("LA;.noOpt:()V", ACC_PUBLIC | ACC_STATIC);
   no_optimizations->rstate.set_no_optimizations();
   EXPECT_FALSE(method::can_change_signature(no_optimizations));
+
+  // The runtime implements the methods of an annotation interface itself.
+  auto* value = DexMethod::make_method("LTag;.value:()I")
+                    ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT,
+                                    /* is_virtual */ true);
+  ClassCreator tag_creator(DexType::make_type("LTag;"));
+  tag_creator.set_super(type::java_lang_Object());
+  tag_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT |
+                         ACC_ANNOTATION);
+  tag_creator.add_method(value);
+  tag_creator.create();
+  EXPECT_FALSE(method::can_change_signature(value));
 }
 
 // A static initializer that makes a method handle call or a call through a call
@@ -675,6 +687,8 @@ TEST_F(MethodUtilTest, may_run_runtime_implementation) {
   EXPECT_TRUE(method::may_have_runtime_implementations(kept));
   EXPECT_TRUE(
       method::may_run_runtime_implementation(OPCODE_INVOKE_INTERFACE, i, kept));
+  // Exercises L08: neither helper allows a Proxy implementation of I.plain(),
+  // which is not a root and may be renamed.
   EXPECT_FALSE(method::may_have_runtime_implementations(plain));
   EXPECT_FALSE(method::may_run_runtime_implementation(OPCODE_INVOKE_INTERFACE,
                                                       i, plain));

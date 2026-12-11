@@ -1799,6 +1799,7 @@ void redex_backend(ConfigFiles& conf,
       conf.get_json_config().get("preserve_input_dexes", false);
   if (should_preserve_input_dexes) {
     TRACE(MAIN, 1, "Skipping writing output dexes as configured");
+    write_empty_class_rename_map(conf);
   } else {
     always_assert(!stores.empty());
     const auto& dex_magic = stores[0].get_dex_magic();
@@ -2249,10 +2250,7 @@ int main(int argc, char* argv[]) {
 
     g_redex->disable_violation_fixes = conf.disable_violation_fixes();
     g_redex->polymorphic_zero_constants = conf.polymorphic_zero_constants();
-    // Count-integrity handling came after the fixes `disable_violation_fixes`
-    // is measured against, so it is one of the fixes it turns off
-    g_redex->preserve_count_integrity =
-        conf.preserve_count_integrity() && !conf.disable_violation_fixes();
+    g_redex->preserve_count_integrity = conf.preserve_count_integrity();
 
     if (conf.evaluate_package_name()) {
       args.redex_options.package_name = resources->get_manifest_package_name();

@@ -161,7 +161,8 @@ class WholeProgramState {
    * it writes and the value written; `env` is the environment at `insn`. The
    * analysis tracks no field that a method handle names (see
    * add_known_fields_and_methods), so writes through method handles are not
-   * reported.
+   * reported. Relies on L20: for a narrow field, `f` receives the source
+   * register's value without truncation.
    */
   template <typename Fn>
   static void for_each_field_write(const IRInstruction* insn,
@@ -195,9 +196,11 @@ class WholeProgramState {
    *
    * Bottom means that the field holds no value once initialized. For an
    * instance field, no reachable code writes it, and every constructor writes
-   * it before any read, so no read of it completes normally. A static field's
-   * value, Bottom included, describes it after its class initializer completes,
-   * joined with what code the initializer runs may read from it earlier (see
+   * it before any read, so no read of it completes normally.
+   * Relies on L17, L18: neither a racy read nor an object created without a
+   * constructor exposes the field's default. A static field's value, Bottom
+   * included, describes it after its class initializer completes, joined with
+   * what code the initializer runs may read from it earlier (see
    * analyze_clinits).
    *
    * For a non-volatile long or double field, the value also covers what a read
@@ -491,7 +494,8 @@ InstructionAnalyzer<ConstantEnvironment> make_wps_aware_no_throw_analyzer(
 
 // Joins into `values` each field's value on entry to every initializer
 // instruction that runs code which may read it (`reads.at_insn`). `fp_iter`
-// has run on `cfg`.
+// has run on `cfg`. Keeps L22: such a read can see a value other than the
+// field's value at the end of the initializer.
 void join_values_seen_during_clinit(
     const StaticFieldAccessAnalysis::ClinitReads& reads,
     const intraprocedural::FixpointIterator& fp_iter,

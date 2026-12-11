@@ -2500,6 +2500,7 @@ TEST_F(MethodInlineTest, inline_init_not_relaxed) {
   EXPECT_CODE_EQ(caller_actual, caller_expected.get());
 }
 
+// Exercises L15.
 TEST_F(MethodInlineTest, inline_init_relaxed) {
   auto* foo_cls = create_a_class("LFoo;");
   auto* bar_cls = create_a_class("LBar;");
@@ -2819,6 +2820,7 @@ TEST_F(MethodInlineTest, inline_init_relaxed_stores) {
   EXPECT_CODE_EQ(caller_actual, caller_expected.get());
 }
 
+// Exercises L15, L16.
 TEST_F(MethodInlineTest, inline_init_unfinalized_relaxed) {
   auto* foo_cls = create_a_class("LFoo;");
   auto* bar_cls = create_a_class("LBar;");
@@ -2939,6 +2941,7 @@ TEST_F(MethodInlineTest, inline_init_unfinalized_relaxed) {
   EXPECT_CODE_EQ(caller_actual, caller_expected.get());
 }
 
+// Exercises L15.
 TEST_F(MethodInlineTest, inline_init_no_unfinalized_relaxed) {
   auto* foo_cls = create_a_class("LFoo;");
   auto* bar_cls = create_a_class("LBar;");
@@ -3298,6 +3301,7 @@ TEST_F(MethodInlineTest, partially_inline) {
       (.pos:callsite "LFoo;.caller:()V" "Foo.java" 10)
       (invoke-static (v3) "LFoo;.callee:(Ljava/lang/Object;)V")
     (:L1)
+      (.src_block "LFoo;.caller:()V" 4294967295 (1.0 1.0))
       (.pos:callsite "LFoo;.caller:()V" "Foo.java" 10)
       (move-object v4 v0)
       (.src_block "LFoo;.callee:(Ljava/lang/Object;)V" 1 (1.0 1.0))
@@ -3308,6 +3312,7 @@ TEST_F(MethodInlineTest, partially_inline) {
       (.pos:callsite "LFoo;.caller:()V" "Foo.java" 10)
       (invoke-static (v6) "LFoo;.callee:(Ljava/lang/Object;)V")
     (:L2)
+      (.src_block "LFoo;.caller:()V" 4294967295 (1.0 1.0))
       (return-void)
     )
   )";
@@ -4806,6 +4811,7 @@ TEST_F(MethodInlineTest, partially_inline_dex_position_marker_gone) {
       (.src_block "LFoo;.callee:(Ljava/lang/Object;)V" 2 (0.0 0.0))
       (invoke-static (v3) "LFoo;.callee:(Ljava/lang/Object;)V")
     (:L1)
+      (.src_block "LFoo;.caller:()V" 4294967295 (1.0 1.0))
       (.pos:callsite "LFoo;.caller:()V" "Foo.java" 10)
       (move-object v4 v0)
       (.src_block "LFoo;.callee:(Ljava/lang/Object;)V" 1 (1.0 1.0))
@@ -4816,6 +4822,7 @@ TEST_F(MethodInlineTest, partially_inline_dex_position_marker_gone) {
       (.pos:callsite "LFoo;.caller:()V" "Foo.java" 10)
       (invoke-static (v6) "LFoo;.callee:(Ljava/lang/Object;)V")
     (:L2)
+      (.src_block "LFoo;.caller:()V" 4294967295 (1.0 1.0))
       (return-void)
     )
   )";
@@ -5708,6 +5715,7 @@ std::pair<DexClass*, DexClass*> make_anonymous_class_instantiation(
 
 // With relaxed_init_inline_maybe_anonymous, the anonymous class's constructor
 // is relaxed-inlined like any other class's, with the field unfinalized.
+// Exercises L15, L16.
 TEST_F(MethodInlineTest, inline_init_relaxed_anonymous_class) {
   DexStoresVector stores;
   auto [outer_cls, anonymous_cls] = make_anonymous_class_instantiation(stores);

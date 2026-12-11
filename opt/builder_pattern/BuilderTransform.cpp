@@ -182,6 +182,8 @@ std::vector<IRInstruction*> make_initializations(
 
 } // namespace
 
+// Relies on L20: an iget of a narrow builder field becomes a
+// move of the int stored to it.
 void BuilderTransform::replace_fields(const InstantiationToUsage& usage,
                                       DexMethod* method) {
   auto* code = method->get_code();
@@ -298,6 +300,8 @@ void BuilderTransform::replace_fields(const InstantiationToUsage& usage,
   }
 
   // All rewrite inputs have been checked before changing the method.
+  // Relies on L01: the builder is no longer allocated, so a finalizer it
+  // defines or inherits never runs.
   for (auto* insn : instantiations) {
     // Replace builder instance creation with Object creation.
     // Retain an object value for NULL comparisons and Object.<init>().

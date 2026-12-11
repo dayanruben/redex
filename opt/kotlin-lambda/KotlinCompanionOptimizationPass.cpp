@@ -172,6 +172,8 @@ void make_static_and_relocate_method(DexMethod* method, DexType* to_type) {
   // name and proto as the companion method.  After make_static(KeepThis::No),
   // the companion method has the same proto, so relocation would collide.
   // Rename the bridge to free the name for the companion method.
+  // Relies on L07: code Redex cannot see calls the bridge by name only if a
+  // rule keeps its name, which can_rename checks below.
   // Non-static collisions (e.g., the outer class has its own virtual method
   // with the same name) are handled by relocate_method's rename_on_collision.
   auto* existing =
@@ -989,6 +991,8 @@ void rewrite_call_sites(const Scope& scope,
            insn->opcode() == OPCODE_INVOKE_DIRECT) &&
           relocated_methods.count(insn->get_method()) != 0u) {
         // Rewrite to static dispatch and strip the companion `this` argument.
+        // Relies on L04 for virtual methods, which do not use `this`: the
+        // static call no longer checks the companion for null.
         insn->set_opcode(OPCODE_INVOKE_STATIC);
         auto nargs = insn->srcs_size();
         for (uint16_t i = 0; i < nargs - 1; i++) {
@@ -1060,6 +1064,7 @@ void cleanup_clinits_and_fields(
            it != cfg::InstructionIterable(clinit_cfg).end();
            it++) {
         auto* insn = it->insn;
+        // Relies on L14: the companion is no longer allocated.
         if (is_companion_new_instance(insn)) {
           auto mov_result_it = clinit_cfg.move_result_of(it);
           auto* init_null = new IRInstruction(OPCODE_CONST);

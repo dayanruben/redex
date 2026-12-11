@@ -100,6 +100,7 @@ check_PROGRAMS = \
     dex_output_test \
     dex_store_test \
     dexvt_test \
+    dex_limits_checker_test \
     dex_structure_test \
     dex_type_environment_test \
     dex_util_test \
@@ -190,6 +191,7 @@ check_PROGRAMS = \
     leb_test \
     native_test \
     native_names_test \
+    needs_everything_public_test \
     never_compile_selection_test \
     never_inline_eligibility_test \
     nopper_test \
@@ -210,6 +212,8 @@ check_PROGRAMS = \
     position_map_reader_test \
     position_map_trailer_test \
     print_kotlin_stats_test \
+    priority_thread_pool_dag_scheduler_test \
+    priority_thread_pool_test \
     proguard_lexer_test \
     proguard_map_test \
     proguard_matcher_test \
@@ -289,6 +293,7 @@ check_PROGRAMS = \
     type_util_test \
     typed_nonreturning_methods_test \
     uninitialized_objects_test \
+    unique_deobfuscated_names_test \
     unique_method_tracker_test \
     unknown_virtuals_test \
     unreachable_lowering_pass_test \
@@ -301,6 +306,7 @@ check_PROGRAMS = \
     virtual_merging_test \
     virtual_scopes_test \
     walkers_test \
+    warning_test \
     work_queue_test \
     xstorerefs_test \
     string_tree_test
@@ -491,6 +497,8 @@ dex_mutate_test_SOURCES = DexMutateTest.cpp
 dex_output_test_SOURCES = DexOutputTest.cpp
 
 dex_store_test_SOURCES = DexStoreTest.cpp
+
+dex_limits_checker_test_SOURCES = DexLimitsCheckerTest.cpp
 
 dex_structure_test_SOURCES = DexStructureTest.cpp
 
@@ -743,6 +751,8 @@ $(eval $(call make_env,native_test,native_jni_output_path=$(srcdir)))
 
 native_names_test_SOURCES = NativeNamesTest.cpp
 
+needs_everything_public_test_SOURCES = NeedsEverythingPublicTest.cpp
+
 never_compile_selection_test_SOURCES = NeverCompileSelectionTest.cpp
 
 never_inline_eligibility_test_SOURCES = NeverInlineEligibilityTest.cpp
@@ -784,6 +794,10 @@ position_map_reader_test_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/tools/debug-i
 position_map_trailer_test_SOURCES = PositionMapTrailerTest.cpp
 
 print_kotlin_stats_test_SOURCES = PrintKotlinStatsTest.cpp
+
+priority_thread_pool_dag_scheduler_test_SOURCES = PriorityThreadPoolDAGSchedulerTest.cpp
+
+priority_thread_pool_test_SOURCES = PriorityThreadPoolTest.cpp
 
 proguard_lexer_test_SOURCES = ProguardLexerTest.cpp
 
@@ -963,6 +977,8 @@ typed_nonreturning_methods_test_SOURCES = TypedNonReturningMethodsTest.cpp $(top
 
 uninitialized_objects_test_SOURCES = UninitializedObjectsTest.cpp
 
+unique_deobfuscated_names_test_SOURCES = UniqueDeobfuscatedNamesTest.cpp
+
 unique_method_tracker_test_SOURCES = UniqueMethodTrackerTest.cpp
 unique_method_tracker_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
@@ -989,6 +1005,8 @@ virtual_scopes_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 walkers_test_SOURCES = WalkersTest.cpp
 walkers_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
+
+warning_test_SOURCES = WarningTest.cpp
 
 work_queue_test_SOURCES = WorkQueueTest.cpp
 

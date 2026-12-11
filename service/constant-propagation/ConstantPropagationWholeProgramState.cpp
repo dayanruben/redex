@@ -52,7 +52,8 @@ void set_fields_in_partition(const DexClass* cls,
  * wherever code its initializer runs may read it earlier (`clinit_reads`): the
  * methods it calls and the class initializers it starts, including reads in
  * a cycle of initializers that reach the class while its initializer is
- * already running.
+ * already running. Relies on L02: reads in app code that a library call runs
+ * are not among these earlier reads.
  */
 void analyze_clinits(const Scope& scope,
                      const interprocedural::FixpointIterator& fp_iter,
@@ -152,8 +153,7 @@ bool is_eligible_ifield(const DexField* field) {
          !is_volatile(field) &&
          // Java serialization and, by default, Gson skip transient fields, so
          // one may hold its default in an object they created without a
-         // constructor ("Objects created without a constructor" in
-         // website/docs/fb/faq/specbreaker.md).
+         // constructor; L18 excludes transient fields.
          !is_transient(field);
 }
 
@@ -172,8 +172,7 @@ void initialize_ifields(
     // ordered after a constructor's store cannot see the initial 0 value, so we
     // don't include it. A read that races with construction could see it, and
     // so could a read of an object created without a constructor; Redex assumes
-    // neither happens ("Fields that every constructor sets" and "Objects
-    // created without a constructor" in website/docs/fb/faq/specbreaker.md).
+    // neither happens, relying on L17, L18.
     auto value = definitely_assigned_ifields.count(field) != 0u
                      ? SignedConstantDomain::bottom()
                      : SignedConstantDomain(0);
@@ -276,10 +275,9 @@ void WholeProgramState::add_known_fields_and_methods(
     // written to by non-Dex bytecode. Likewise any field that a method handle
     // names, even a get handle, wherever the handle is held: code in a class
     // that is not part of the app may use the handle, as through reflection.
-    // A keep rule makes a field a root only if it lacks `allowshrinking`, so a
-    // field matched only by rules with `allowshrinking` is analyzed like any
-    // other ("Keep rules with `allowshrinking`" in
-    // website/docs/fb/faq/specbreaker.md).
+    // Relies on L08: a keep rule makes a field a root only if it lacks
+    // `allowshrinking`, so a field matched only by rules with `allowshrinking`
+    // is analyzed like any other.
     // All fields not in m_known_fields will be bound to Top.
     if (field_blocklist.count(field->get_class()) != 0u ||
         method_handle_pins.contains(field)) {

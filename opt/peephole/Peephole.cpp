@@ -853,6 +853,7 @@ DexPattern move_object(Register dest, Register src) {
   return {{OPCODE_MOVE_OBJECT}, {src}, {dest}};
 };
 
+// Relies on L19: these patterns add, move or leave dead string literals.
 std::vector<Pattern> get_string_patterns() {
   return {
       // It coalesces init(void) and append(string) into init(string).
@@ -957,6 +958,7 @@ std::vector<Pattern> get_string_patterns() {
 
       // It removes an append call with an empty string.
       // StringBuilder.append("") = nothing
+      // Relies on L05: a null receiver no longer throws NullPointerException.
       {"Remove_AppendEmptyString",
        {const_string(String::empty),
         move_result_pseudo_object(Register::B),
@@ -1169,6 +1171,8 @@ std::vector<Pattern> get_string_patterns() {
         const_literal(
             OPCODE_CONST, Register::C, Literal::Compare_Strings_A_B)}},
 
+      // Relies on L14: the Replace_ValueOf* patterns drop the
+      // String that valueOf may allocate.
       // It replaces valueOf on a boolean value by "true" or "false" directly.
       // String.valueof(true/false) ==> "true" or "false"
       {"Replace_ValueOfBoolean",
@@ -1332,6 +1336,7 @@ std::vector<DexPattern> aput_aget_x_patterns(
           move_pseudo_func(Register::A)};
 }
 
+// Relies on L20: a narrow element holds the int stored to it.
 std::vector<Pattern> get_aputaget_patterns() {
   return {{{"Replace_AputAget",
             aput_aget_x_patterns(OPCODE_APUT, OPCODE_AGET, move_result_pseudo),
@@ -1371,6 +1376,7 @@ std::vector<Pattern> get_aputaget_patterns() {
 // The following patterns match the case when the destination register of
 // the put instruction is the same as the destination register of the get
 // instruction.
+// Relies on L20: a narrow field holds the int stored to it.
 std::vector<Pattern> get_putget_same_reg_patterns() {
   return {{{"Replace_PutGet",
             put_get_x_patterns(OPCODE_IPUT, OPCODE_IGET, move_result_pseudo),
@@ -1432,6 +1438,7 @@ std::vector<Pattern> get_putget_same_reg_patterns() {
 // instruction is different from the destination register of the get
 // instruction.  put_move_x_patterns replaces the put/get/move-pseudo sequence
 // with the put instruction followed by a move instruction.
+// Relies on L20: a narrow field holds the int stored to it.
 std::vector<Pattern> get_putget_diff_reg_patterns() {
   return {
       {{"Replace_PutGetDiffSrcDest",
@@ -1600,6 +1607,8 @@ DexPattern const_class(Type type) {
   return {{OPCODE_CONST_CLASS}, {}, {}, type};
 };
 
+// Relies on L14: drops the getSimpleName() call, which may allocate.
+// Relies on L19: adds the simple name as a literal.
 std::vector<Pattern> get_func_patterns() {
   return {
       {"Remove_LangClass_GetSimpleName",
@@ -1632,6 +1641,8 @@ DexPattern throw_exception(Register r) {
           {}};
 }
 
+// Relies on L14: drops the NullPointerException's allocation and constructor
+// call; throwing null makes the runtime allocate one.
 std::vector<Pattern> get_throw_empty_npe_patterns() {
   return {
       {"Simplify_throw_new_NullPointerException",

@@ -1417,7 +1417,144 @@ void among_paths(DexMethod* method) {
   }
 }
 
+namespace {
+
+// Blocks reachable from `starts` over normal and exception edges
+UnorderedSet<cfg::Block*> reachable_from(
+    const std::vector<cfg::Block*>& starts) {
+  UnorderedSet<cfg::Block*> seen;
+  std::vector<cfg::Block*> work;
+  for (auto* b : starts) {
+    if (seen.insert(b).second) {
+      work.push_back(b);
+    }
+  }
+  while (!work.empty()) {
+    auto* b = work.back();
+    work.pop_back();
+    for (auto* e : b->succs()) {
+      if (e->type() != cfg::EDGE_GHOST && seen.insert(e->target()).second) {
+        work.push_back(e->target());
+      }
+    }
+  }
+  return seen;
+}
+
+} // namespace
+
+void move_counts_of_deleted_edges(
+    const std::vector<cfg::Edge*>& deletes,
+    const std::vector<std::tuple<cfg::Block*, cfg::Block*, cfg::EdgeType>>&
+        adds) {
+  UnorderedSet<cfg::Edge*> deleted(deletes.begin(), deletes.end());
+  UnorderedSet<cfg::Block*> visited;
+  for (auto* deleted_edge : deletes) {
+    auto* branch = deleted_edge->src();
+    if (!visited.insert(branch).second) {
+      continue;
+    }
+    cfg::Block* kept = nullptr;
+    bool one_kept = true;
+    std::vector<cfg::Block*> dead_targets;
+    auto keep = [&](cfg::Block* target) {
+      one_kept &= kept == nullptr || kept == target;
+      kept = target;
+    };
+    for (auto* e : branch->succs()) {
+      if (e->type() == cfg::EDGE_GOTO || e->type() == cfg::EDGE_BRANCH) {
+        if (deleted.contains(e)) {
+          dead_targets.push_back(e->target());
+        } else {
+          keep(e->target());
+        }
+      }
+    }
+    for (const auto& [src, target, type] : adds) {
+      if (src == branch) {
+        keep(target);
+      }
+    }
+    if (!one_kept || kept == nullptr ||
+        std::find(dead_targets.begin(), dead_targets.end(), kept) !=
+            dead_targets.end()) {
+      continue;
+    }
+    auto* branch_sb = source_blocks::get_last_source_block(branch);
+    auto* kept_sb = source_blocks::get_first_source_block(kept);
+    if (branch_sb == nullptr || kept_sb == nullptr ||
+        std::any_of(kept->preds().begin(), kept->preds().end(),
+                    [&](auto* e) { return e->src() != branch; })) {
+      continue;
+    }
+    std::vector<double> factors(kept_sb->vals_size, 1.0);
+    std::vector<double> branch_vals(kept_sb->vals_size, 0.0);
+    bool any_factor = false;
+    for (size_t i = 0; i < factors.size(); ++i) {
+      auto branch_val = branch_sb->get_val(i);
+      auto kept_val = kept_sb->get_val(i);
+      if (branch_val && kept_val && *kept_val > 0 && *branch_val > *kept_val) {
+        factors[i] = static_cast<double>(*branch_val) / *kept_val;
+        branch_vals[i] = *branch_val;
+        any_factor = true;
+      }
+    }
+    if (!any_factor) {
+      continue;
+    }
+    // The blocks reachable from `kept` but from no deleted edge, minus those
+    // with inflow from elsewhere, until nothing changes
+    auto rejoined = reachable_from(dead_targets);
+    auto region = reachable_from({kept});
+    unordered_erase_if(region, [&](auto* b) { return rejoined.contains(b); });
+    for (bool changed = true; changed;) {
+      changed =
+          unordered_erase_if(region, [&](auto* b) {
+            return b != kept && std::any_of(b->preds().begin(),
+                                            b->preds().end(), [&](auto* e) {
+                                              return !region.contains(e->src());
+                                            });
+          }) != 0;
+    }
+    for (auto* b : UnorderedIterable(region)) {
+      source_blocks::foreach_source_block(b, [&](auto* sb) {
+        for (size_t i = 0; i < factors.size(); ++i) {
+          const auto val = sb->get_val(i);
+          if (factors[i] == 1.0 || !val || *val <= 0.0f) {
+            continue;
+          }
+          const double scaled =
+              std::min(*val * factors[i],
+                       std::max(static_cast<double>(*val), branch_vals[i]));
+          scale_val(sb, i, scaled / *val);
+        }
+      });
+    }
+  }
+}
+
 } // namespace apportion
+
+std::optional<IRList::iterator> first_uncovered_insn(
+    cfg::Block* block,
+    const IRList::iterator& from,
+    const IRInstruction* ignored) {
+  auto is_left = [ignored](const MethodItemEntry& mie) {
+    return mie.type == MFLOW_OPCODE && mie.insn != ignored;
+  };
+  for (auto it = from; it != block->end(); ++it) {
+    if (it->type == MFLOW_SOURCE_BLOCK) {
+      return std::nullopt;
+    }
+    if (is_left(*it) && !opcode::is_move_result_any(it->insn->opcode())) {
+      return it;
+    }
+  }
+  if (std::none_of(block->begin(), block->end(), is_left)) {
+    return std::nullopt;
+  }
+  return block->end();
+}
 
 SourceBlock* get_first_source_block_of_method(const DexMethod* m) {
   const auto* code = m->get_code();
@@ -1476,32 +1613,54 @@ void insert_synthetic_source_blocks_in_method(
   auto new_sb = source_block_creator(block);
   auto it = block->get_first_non_param_loading_insn();
   block->insert_before(it, std::move(new_sb));
+
+  if (g_redex != nullptr && g_redex->disable_violation_fixes) {
+    return;
+  }
+  for (auto* b : cfg->blocks()) {
+    if (cfg->get_succ_edge_of_type(b, EDGE_THROW) != nullptr) {
+      // An instruction that may throw ends the block.
+      continue;
+    }
+    for (auto insn_it = b->begin(); insn_it != b->end(); ++insn_it) {
+      if (insn_it->type != MFLOW_OPCODE ||
+          !opcode::may_throw(insn_it->insn->opcode())) {
+        continue;
+      }
+      auto next = std::find_if(
+          std::next(insn_it), b->end(),
+          [](const MethodItemEntry& mie) { return mie.type == MFLOW_OPCODE; });
+      if (next == b->end()) {
+        break;
+      }
+      insn_it = impl::BlockAccessor::insert_source_block_after(
+          b,
+          opcode::is_move_result_any(next->insn->opcode()) ? next : insn_it,
+          source_block_creator(b));
+    }
+  }
 }
 
 bool have_same_source_block_counts(const cfg::Block* a, const cfg::Block* b) {
   return gather_source_blocks(a).size() == gather_source_blocks(b).size();
 }
 
-bool add_source_blocks_pairwise(cfg::Block* into, const cfg::Block* from) {
+bool add_source_blocks_pairwise(cfg::Block* into,
+                                const std::vector<const cfg::Block*>& froms) {
   auto into_sbs = gather_source_blocks(into);
-  auto from_sbs = gather_source_blocks(from);
-  if (into_sbs.size() != from_sbs.size()) {
-    return false;
+  // For each of `into`'s source blocks, the ones at its position in `froms`.
+  std::vector<std::vector<const SourceBlock*>> copies(into_sbs.size());
+  for (const auto* from : froms) {
+    auto from_sbs = gather_source_blocks(from);
+    if (from_sbs.size() != into_sbs.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < into_sbs.size(); i++) {
+      copies[i].push_back(from_sbs[i]);
+    }
   }
   for (size_t i = 0; i < into_sbs.size(); i++) {
-    into_sbs.at(i)->add(*from_sbs.at(i));
-  }
-  return true;
-}
-
-bool max_source_blocks_pairwise(cfg::Block* into, const cfg::Block* from) {
-  auto into_sbs = gather_source_blocks(into);
-  auto from_sbs = gather_source_blocks(from);
-  if (into_sbs.size() != from_sbs.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < into_sbs.size(); i++) {
-    into_sbs.at(i)->max(*from_sbs.at(i));
+    into_sbs[i]->add(copies[i]);
   }
   return true;
 }
@@ -1563,33 +1722,33 @@ std::unique_ptr<SourceBlock> clone_as_synthetic_summing(
     new_sb->src = ref->get_deobfuscated_name_or_null();
   }
   new_sb->fill(SourceBlock::Val::none());
-  for (const auto& other : many) {
-    // N:1 outline: the body runs about the sum of its call sites' counts, so
-    // accumulate `val` (appear100 maxes, since it is a probability).
-    new_sb->add(*other);
-  }
+  // N:1 outline: the body runs about the sum of its call sites' counts, so
+  // accumulate `val` (appear100 maxes, since it is a probability). Adding them
+  // all at once makes the sum independent of the order of `many`.
+  new_sb->add(std::vector<const SourceBlock*>(many.begin(), many.end()));
   return new_sb;
 }
 
-void add_call_site_source_block(SourceBlock& into,
-                                const SourceBlock& call_site) {
-  const size_t len = std::min(into.vals_size, call_site.vals_size);
-  for (size_t i = 0; i != len; ++i) {
-    const auto& other = call_site.get_at(i);
-    if (!other) {
-      continue;
-    }
-    const float appear100 = other->val > 0 ? other->appear100 : 0;
-    into.apply_at(i, [&](auto& val) {
-      if (!val) {
-        val = SourceBlock::Val(other->val, appear100);
-      } else {
-        val->val += other->val;
-        val->appear100 = std::max(val->appear100, appear100);
-      }
-    });
+namespace {
+
+// Makes what `call_site`, the source block of a call of a method created for
+// call sites, gives that method: its values, with appear100 0 in every
+// interaction in which the call did not run (count 0). The method runs only
+// when one of its calls does, so a call that never ran is no evidence that it
+// appeared, however often the call's caller appears. Such a call still makes
+// the interaction known. Copies `call_site` alone, not its chain.
+std::unique_ptr<SourceBlock> make_call_site_contribution(
+    const SourceBlock& call_site) {
+  std::vector<SourceBlock::Val> vals;
+  vals.reserve(call_site.vals_size);
+  for (size_t i = 0; i != call_site.vals_size; ++i) {
+    const auto& val = call_site.get_at(i);
+    vals.push_back(val && val->val <= 0 ? SourceBlock::Val(val->val, 0) : val);
   }
+  return std::make_unique<SourceBlock>(call_site.src, call_site.id, vals);
 }
+
+} // namespace
 
 void insert_source_blocks_summing_call_sites(
     DexMethod* method,
@@ -1599,19 +1758,32 @@ void insert_source_blocks_summing_call_sites(
   }
   always_assert_log(method->get_code() != nullptr, "%s has no code",
                     SHOW(method));
-  std::unique_ptr<SourceBlock> summed;
-  if (g_redex->disable_violation_fixes) {
-    summed = clone_as_synthetic_summing(call_site_source_blocks.front(), method,
-                                        call_site_source_blocks);
-  } else {
-    summed = clone_as_synthetic(call_site_source_blocks.front(), method,
-                                SourceBlock::Val::none());
-    for (const auto* call_site : call_site_source_blocks) {
-      add_call_site_source_block(*summed, *call_site);
+  // With `disable_violation_fixes`, every call site gives its appear100.
+  std::vector<std::unique_ptr<SourceBlock>> contributions;
+  std::vector<SourceBlock*> summands = call_site_source_blocks;
+  if (!g_redex->disable_violation_fixes) {
+    contributions.reserve(summands.size());
+    for (auto*& summand : summands) {
+      contributions.push_back(make_call_site_contribution(*summand));
+      summand = contributions.back().get();
     }
   }
+  auto summed = clone_as_synthetic_summing(call_site_source_blocks.front(),
+                                           method, summands);
   insert_synthetic_source_blocks_in_method(
       method, [&]() { return std::make_unique<SourceBlock>(*summed); });
+}
+
+void insert_source_blocks_maxing(
+    DexMethod* method, const std::vector<SourceBlock*>& source_blocks) {
+  if (source_blocks.empty()) {
+    return;
+  }
+  always_assert_log(method->get_code() != nullptr, "%s has no code",
+                    SHOW(method));
+  insert_synthetic_source_blocks_in_method(method, [&]() {
+    return clone_as_synthetic(source_blocks.front(), method, source_blocks);
+  });
 }
 
 void adjust_block_hits_with_appear100_threshold(

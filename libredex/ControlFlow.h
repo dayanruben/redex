@@ -394,6 +394,12 @@ class Block final {
   // Otherwise, return nullptr
   Block* goes_to() const;
 
+  // Whether this block has exactly one predecessor edge and is not the entry
+  // block, so that control enters it only through that edge. The entry block
+  // never qualifies: the method's start also enters it, and no edge in
+  // `preds()` records that (see `ControlFlowGraph::entry_block`).
+  bool is_uniquely_reached_via_pred() const;
+
   // If this block contains no instructions that can throw.
   bool cannot_throw() const;
 
@@ -791,6 +797,13 @@ class ControlFlowGraph {
   //
   // Note: Incoming edges are changed. Outgoing edges of type EDGE_THROW are
   //       duplicated.
+  //
+  // When `block` is the entry block, the new block becomes the entry block,
+  // since it holds the code that runs first; it takes over the entry block's
+  // incoming edges, if any (see `entry_block()`). Then `it` must not precede
+  // any of the entry block's load-param instructions, which must all stay in
+  // the entry block, the only place code such as `insert_after_param_loads()`
+  // looks for them; this is asserted.
   Block* split_block_before(const cfg::InstructionIterator& it);
   Block* split_block_before(Block* block, const IRList::iterator& it);
 
@@ -857,7 +870,16 @@ class ControlFlowGraph {
   //    in, which can be a new block an earlier instruction of the same call
   //    split off. A block without throw edges gives the instruction none,
   //    even inside a try region of the input: the CFG keeps a try region only
-  //    as the throw edges of the blocks that may throw.
+  //    as the throw edges of the blocks that may throw. The code after the
+  //    instruction, the rest of the block, starts with a synthetic copy of the
+  //    latest source block before the instruction, unless there is none, an
+  //    inserted source block follows, the instruction is the last one
+  //    inserted and may still get a move-result, a source block of its own
+  //    comes before the rest's first instruction that stays (a leading
+  //    move-result belongs to the instruction before it, and an instruction
+  //    `replace_insns` replaces does not stay), or no instruction of the rest
+  //    stays. With `disable_violation_fixes`, the last two do not hold back
+  //    the copy.
   //  * In a block without throw edges, a may-throw instruction ends no block,
   //    but the code after it is a throw-delineated segment of its own. When
   //    that segment has no source block, it starts with a synthetic copy of
@@ -865,7 +887,14 @@ class ControlFlowGraph {
   //    `InsertSourceBlocksPass` gives the code after a throwing instruction
   //    one, unless the instruction's segment has none, the instruction is the
   //    last one inserted and may still get a move-result, or
-  //    `disable_violation_fixes` is set.
+  //    `disable_violation_fixes` is set. A move-result inserted later, on its
+  //    own, completes the instruction before it, which gets the copy then.
+  //    The instruction's own segment, when it has no source block, gets a
+  //    synthetic copy of the source block of the segment the instructions were
+  //    inserted into, if that one follows them. Inserted code that may not
+  //    throw, in a segment without a source block that starts after an
+  //    instruction that may throw, makes that segment start with a synthetic
+  //    copy of the source block of the instruction's own segment the same way.
   //
   // insert insns before position
   // return a boolean:
@@ -902,7 +931,17 @@ class ControlFlowGraph {
     return insert(position, begin, end, /* before */ false);
   }
 
-  // insert insns into the entry block, after its load-param instructions
+  // Insert insns at the start of the method: into the entry block, right after
+  // its load-param instructions, ahead of the debug position of its first
+  // statement. insns run as often as the method's first instruction, so a
+  // synthetic copy of the entry block's source block that covers that
+  // instruction, if the entry block has one, goes ahead of them, unless a
+  // source block ahead of the load-param instructions already covers them. They
+  // keep a source block when a later split after one of them that can throw
+  // separates them from the rest of the method, and the original stays with the
+  // code it describes. With `disable_violation_fixes`, insns go right after the
+  // load-param instructions, or, without any, before the block's first
+  // instruction, with no copy of the source block, as before.
   void insert_after_param_loads(const std::vector<IRInstruction*>& insns);
 
   // insert insns before the first instruction of block b, so after any
@@ -1211,13 +1250,46 @@ class ControlFlowGraph {
  private:
   friend class Block;
 
-  // Gives the segments that start after the may-throw instructions `insert`
-  // put between `first` and `last` into `b`, a block without throw edges, the
-  // source blocks the comment on the insertion methods describes.
+  // `g_redex->disable_violation_fixes`, for the templates in this header,
+  // which does not include RedexContext.h.
+  static bool violation_fixes_disabled();
+
+  // Whether the code of `b` from `pos` on, the rest of a block `insert` split
+  // after an inserted throwing instruction, needs a copy of the source block
+  // before it: when `source_blocks::first_uncovered_insn` finds a place for
+  // one, with `replaced` about to go. A copy in front of a source block of the
+  // rest's own would merge with it and take over its identity and values.
+  // With `disable_violation_fixes`, always, as before. The templates in this
+  // header call it rather than `source_blocks::first_uncovered_insn`, since
+  // SourceBlocks.h includes this header.
+  static bool needs_source_block_at(Block* b,
+                                    const IRList::iterator& pos,
+                                    const IRInstruction* replaced);
+
+  // Gives the segments that end at or start after the may-throw instructions
+  // `insert` put between `first` and `last` into `b`, a block without throw
+  // edges, the source blocks the comment on the insertion methods describes.
   void copy_source_blocks_after_inserted_throws(Block* b,
                                                 const IRList::iterator& first,
                                                 const IRList::iterator& last,
                                                 const IRInstruction* replaced);
+
+  // Gives the segment that code `insert` put between `first` and `last` into
+  // `b` lands in, when none of that code may throw, the source block the
+  // comment on the insertion methods describes.
+  void copy_source_block_before_inserted_code(Block* b,
+                                              const IRList::iterator& first,
+                                              const IRList::iterator& last,
+                                              const IRInstruction* replaced);
+
+  // Insert before `pos`, which may be any entry of block `b`, not only an
+  // instruction, or its end. `replaced` is as for `insert`.
+  template <class ForwardIt>
+  bool insert_before_entry(Block* b,
+                           IRList::iterator pos,
+                           const ForwardIt& begin_index,
+                           const ForwardIt& end_index,
+                           const IRInstruction* replaced = nullptr);
 
   using BranchToTargets =
       UnorderedMap<MethodItemEntry*,
@@ -1744,8 +1816,17 @@ bool ControlFlowGraph::insert(const InstructionIterator& position,
   if (position.unwrap() == b->end()) {
     always_assert_log(before, "can't insert after the end");
   }
-  IRList::iterator pos =
-      before ? position.unwrap() : std::next(position.unwrap());
+  return insert_before_entry(
+      b, before ? position.unwrap() : std::next(position.unwrap()), begin_index,
+      end_index, replaced);
+}
+
+template <class ForwardIt>
+bool ControlFlowGraph::insert_before_entry(Block* b,
+                                           IRList::iterator pos,
+                                           const ForwardIt& begin_index,
+                                           const ForwardIt& end_index,
+                                           const IRInstruction* replaced) {
   // Without throw edges the block never splits, so the inserted code ends up
   // right after the entry before `pos`.
   const bool no_throw_edges = get_succ_edge_of_type(b, EDGE_THROW) == nullptr;
@@ -1754,19 +1835,25 @@ bool ControlFlowGraph::insert(const InstructionIterator& position,
     before_inserted = std::prev(pos);
   }
   bool ended_block = false;
-
   // We might need to propagate source blocks if we create a block.
   // Only a split needs the latest source block before `pos` in the current
-  // block, so it is found just before the first split rather than on every
-  // call: a scan per call makes many inserts into one large block quadratic.
+  // block (the last one of its chain), so it is found just before the first
+  // split rather than on every call: a scan per call makes many inserts into
+  // one large block quadratic.
   std::optional<SourceBlock*> last_src_block;
+  // The source block a chain contributes as the latest one: its last. With
+  // `disable_violation_fixes`, its head, as before.
+  auto latest_of_chain = [](SourceBlock* head) {
+    return violation_fixes_disabled() ? head : head->get_last_in_chain();
+  };
   auto find_last_src_block = [&]() {
     if (!last_src_block) {
       auto it = std::find_if(IRList::reverse_iterator(pos), b->rend(),
                              [](const MethodItemEntry& mie) {
                                return mie.type == MFLOW_SOURCE_BLOCK;
                              });
-      last_src_block = it == b->rend() ? nullptr : it->src_block.get();
+      last_src_block =
+          it == b->rend() ? nullptr : latest_of_chain(it->src_block.get());
     }
   };
 
@@ -1924,14 +2011,18 @@ bool ControlFlowGraph::insert(const InstructionIterator& position,
         pos = succ->begin();
       }
     } else if (std::holds_alternative<std::unique_ptr<SourceBlock>>(v)) {
-      last_src_block =
+      last_src_block = latest_of_chain(
           b->m_entries
               .insert_before(
                   pos, std::get<std::unique_ptr<SourceBlock>>(std::move(v)))
-              ->src_block.get();
+              ->src_block.get());
       insert_source_block = false;
     } else if (std::holds_alternative<std::unique_ptr<DexPosition>>(v)) {
-      if (insert_source_block) {
+      // The copy waits for what follows: an inserted source block takes its
+      // place, an inserted instruction gets it in front of it, and otherwise
+      // the end decides. With `disable_violation_fixes`, it goes in front of
+      // the position, as before.
+      if (insert_source_block && violation_fixes_disabled()) {
         if (*last_src_block != nullptr) {
           b->m_entries.insert_before(
               pos, source_blocks::clone_as_synthetic(*last_src_block));
@@ -1950,7 +2041,8 @@ bool ControlFlowGraph::insert(const InstructionIterator& position,
   }
   // We might need to insert a source block at the end, but not if the
   // last instruction we inserted could be followed by a move instruction.
-  if (insert_source_block && *last_src_block != nullptr && !insn_has_move) {
+  if (insert_source_block && *last_src_block != nullptr && !insn_has_move &&
+      needs_source_block_at(b, pos, replaced)) {
     b->m_entries.insert_before(
         pos, source_blocks::clone_as_synthetic(*last_src_block));
   }

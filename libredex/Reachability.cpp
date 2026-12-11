@@ -301,6 +301,8 @@ void RootSetMarker::record_is_seed(Seed* seed) {
 
 /*
  * Mark as seeds all methods that override or implement an external method.
+ * Relies on L25: a method that overrides only a framework method the SDK does
+ * not declare overrides no external method, so it is not seeded here.
  */
 void RootSetMarker::mark_external_method_overriders() {
   UnorderedSet<const DexMethod*> visited;
@@ -1318,6 +1320,8 @@ void TransitiveClosureMarkerWorker::gather_and_push(
   }
   auto* type = meth->get_class();
   auto* cls = type_class(type);
+  // Relies on L07: a string literal that names a class counts as a reference
+  // to the class only if check_strings ends up true.
   bool check_strings = m_shared_state->ignore_sets->keep_class_in_string;
   if (!check_strings && !refs.strings.empty() && has_class_forName(meth)) {
     check_strings = true;
@@ -1352,6 +1356,8 @@ void TransitiveClosureMarkerWorker::gather_and_push(
     push_class_if_instantiable(meth, stepped_over_cls);
   }
   dynamically_referenced(refs.classes_dynamically_referenced);
+  // Accounts for L15: a new-instance makes its type instantiable even when a
+  // superclass constructor initializes the object.
   directly_instantiable(refs.new_instances);
   if (refs.method_references_gatherer_dependency_if_instance_method_callable) {
     push_if_instance_method_callable(mrefs_gatherer);
@@ -2405,8 +2411,13 @@ size_t sweep_annotation_elements(DexStoresVector& stores,
 
 void reanimate_zombie_methods(const ReachableAspects& reachable_aspects) {
   for (auto* m : reachable_aspects.zombie_methods) {
-    auto& cfg = m->get_code()->cfg();
-    remove_uninstantiables_impl::replace_all_with_unreachable_throw(cfg);
+    // A native zombie has no body to replace. It stays as it is: its
+    // declaration alone implements the inherited abstract method for its
+    // class.
+    if (auto* code = m->get_code()) {
+      remove_uninstantiables_impl::replace_all_with_unreachable_throw(
+          code->cfg());
+    }
     m->clear_annotations();
     m->release_param_anno();
   }

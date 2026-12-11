@@ -60,6 +60,9 @@ namespace stringbuilder_append_chain {
  *
  * The rewrite introduces a semantic change; see
  * `InterproceduralConstantPropagationPass::get_config_doc`.
+ *
+ * Relies on L14: concat may return an operand without
+ * allocating, where toString() always allocated.
  */
 size_t reduce_two_append_concats(
     const intraprocedural::FixpointIterator& fp_iter,
@@ -95,7 +98,8 @@ size_t reduce_two_append_concats(
  * A fresh register holds the concatenation, since an operand load may have
  * consumers elsewhere and so cannot be overwritten in place. The original
  * loads stay behind; where nothing else reads them, a later LocalDce run
- * removes them.
+ * removes them. Relies on L19: the merged append loads the concatenation as a
+ * new literal.
  *
  * Only appends threading a single builder register via the self-loop pattern
  * (R = R.append(...)) are merged, so dropping all but the first leaves that
@@ -198,6 +202,9 @@ size_t merge_adjacent_constant_appends(
  * comparison against an equal literal changes from false to true, as does
  * anything else keyed on object identity, such as `IdentityHashMap` or
  * `synchronized`. Content-wise the two are always equal.
+ *
+ * Relies on L14: drops the String that toString() allocated.
+ * Relies on L19: adds the content as a literal.
  *
  * Only a `toString()` whose result is captured by a `move-result-object` is
  * replaced; one whose result is discarded leaves the builder for a dead-code

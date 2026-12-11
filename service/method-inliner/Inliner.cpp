@@ -757,6 +757,10 @@ const DexType* MultiMethodInliner::get_needs_init_class(
   return type;
 }
 
+// Accounts for L16: a constructor that writes fields that lost `final` needs
+// a store-store barrier after its inlined code, unless the caller is another
+// constructor of its class; that caller then needs the barrier when it is
+// inlined.
 bool MultiMethodInliner::get_needs_constructor_fence(
     const DexMethod* caller, const DexMethod* callee) const {
   if (!method::is_init(callee)) {
@@ -2043,9 +2047,9 @@ bool MultiMethodInliner::can_inline_init(const DexMethod* init_method) {
                     const auto* finalizable_fields =
                         m_shrinker.get_finalizable_fields();
                     // When configured, we allow for relaxed constructor
-                    // inlining starting with min-sdk 21: starting with that
-                    // version, the Android verifier allows that any inherited
-                    // constructor may be invoked.
+                    // inlining starting with min-sdk 21. Relies on L15: from
+                    // that version, the Android verifier accepts a constructor
+                    // of any superclass.
 
                     // However, following JLS 17.4.5. Happens-before Order rules
                     // (see

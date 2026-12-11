@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <vector>
 
 #include "ControlFlow.h"
@@ -344,18 +345,15 @@ inline std::vector<SourceBlock*> gather_source_blocks(cfg::Block* b) {
 bool have_same_source_block_counts(const cfg::Block* a, const cfg::Block* b);
 
 /**
- * Adds each source block of `from` to the source block at the same position in
- * `into` (see `SourceBlock::add`), as when `into` takes over the executions of
- * an identical block. Returns false, changing nothing, when the two blocks
- * carry different numbers of source blocks.
+ * Adds the source blocks of all `froms` to the source block at the same
+ * position in `into`, as when `into` takes over the executions of identical
+ * blocks. Each position adds all its copies at once (see the `SourceBlock::add`
+ * of several), so the result does not depend on the order of `froms`. Returns
+ * false, changing nothing, when one of `froms` carries a different number of
+ * source blocks than `into`.
  */
-bool add_source_blocks_pairwise(cfg::Block* into, const cfg::Block* from);
-
-/**
- * Like `add_source_blocks_pairwise`, but takes the larger of each pair of
- * values (see `SourceBlock::max`).
- */
-bool max_source_blocks_pairwise(cfg::Block* into, const cfg::Block* from);
+bool add_source_blocks_pairwise(cfg::Block* into,
+                                const std::vector<const cfg::Block*>& froms);
 
 template <typename Fn>
 inline void foreach_source_block(cfg::Block* b, const Fn& fn) {
@@ -591,6 +589,19 @@ inline const SourceBlock* get_first_source_block_after(
   auto* sb = find_between(it, b->end());
   return sb != nullptr ? sb : nullptr;
 }
+
+// Where the code of `block` from `from` on needs a source block that it does
+// not have, such as a copy of the source block before a split: in front of its
+// first instruction that is neither `ignored` nor a move-result, or at the end
+// of `block` when there is none. A move-result belongs to the instruction
+// before it, and `ignored`, an instruction about to be removed, needs no
+// source block. Returns std::nullopt when a source block comes first, since it
+// covers that code, or when no instruction of `block` other than `ignored` is
+// left, since `block` then has no code to cover.
+std::optional<IRList::iterator> first_uncovered_insn(
+    cfg::Block* block,
+    const IRList::iterator& from,
+    const IRInstruction* ignored = nullptr);
 
 inline SourceBlock* get_first_source_block(cfg::ControlFlowGraph* cfg) {
   for (auto* b : cfg->blocks()) {
@@ -897,6 +908,26 @@ void shrink_by_departed(cfg::Block* b,
 // it only under `preserve_count_integrity`.
 void among_paths(DexMethod* method);
 
+// For a transform that is about to delete the edges in `deletes`, because an
+// analysis proved that no execution takes them, and to add the edges in
+// `adds`. The deleted edges carried part of their branch's count: the profile
+// has some executions take them. After the deletion every execution of the
+// branch goes to its one remaining successor, so that successor, and every
+// block whose inflow comes only from it until the paths of the deleted edges
+// rejoin, is scaled up to receive the branch's whole count. Blocks the deleted
+// edges reach keep their counts, which already include that flow. Scaling
+// raises no block above the branch's count: every execution of the region
+// enters it through the branch, so a block that already reads that much
+// already counts the executions that move, although its count disagrees with
+// the lower one of the successor. A branch left with more than one successor,
+// or whose remaining successor has other predecessors, is left alone. The
+// values must be execution counts, so callers apply it only under
+// `preserve_count_integrity`.
+void move_counts_of_deleted_edges(
+    const std::vector<cfg::Edge*>& deletes,
+    const std::vector<std::tuple<cfg::Block*, cfg::Block*, cfg::EdgeType>>&
+        adds);
+
 } // namespace apportion
 
 class SourceBlockConsistencyCheck;
@@ -907,6 +938,13 @@ SourceBlock* get_first_source_block_of_method(const DexMethod* m);
 SourceBlock* get_any_first_source_block_of_methods(
     const std::vector<const DexMethod*>& methods);
 
+// Gives a method without source blocks, such as one a pass creates, one from
+// `source_block_creator` at the start of each block and, as
+// `InsertSourceBlocksPass` does, after each instruction that may throw and is
+// followed by more code in its block (after its move-result, if it has one):
+// the code after such an instruction runs only when it does not throw, so it
+// is a throw-delineated segment of its own. With `disable_violation_fixes` set,
+// only the blocks' starts get one.
 void insert_synthetic_source_blocks_in_method(
     DexMethod* method,
     const std::function<std::unique_ptr<SourceBlock>()>& source_block_creator);

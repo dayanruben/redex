@@ -13,11 +13,16 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
+#include <string>
 #include <thread>
+#include <tuple>
+#include <vector>
 
 #include "ControlFlow.h"
+#include "CppUtil.h"
 #include "Creators.h"
 #include "DexCallSite.h"
 #include "DexStore.h"
@@ -47,9 +52,9 @@ using namespace testing;
 class OptimizeEnumsTest : public RedexTest {};
 
 // The parameter summaries of the methods of class `LFoo;`, given as s-exprs,
-// computed by `calculate_param_summaries` as the pass computes them. Each call
-// creates the class `LFoo<suffix>;`, so calls with different suffixes do not
-// collide.
+// computed together by `calculate_param_summaries` as the pass computes them,
+// so that calls between them follow their callees. Each call creates the class
+// `LFoo<suffix>;`, so calls with different suffixes do not collide.
 optimize_enums::SummaryMap foo_summaries(
     std::vector<std::string> methods,
     const std::function<void(DexMethod*)>& prepare = {},
@@ -355,7 +360,7 @@ DexStore create_enum_store(const std::string& values_name = "$VALUES") {
       (
         (load-param-object v0)
         (const v1 0)
-        (return v1)
+        (return-object v1)
       )
     )
   )"));
@@ -679,6 +684,112 @@ TEST_F(OptimizeEnumsTest, nameSubstituteAppearsOnlyWhereACallRan) {
   EXPECT_FLOAT_EQ(sb->get_appear100(1).value_or(-1), 0.0f);
 }
 
+namespace {
+
+// Gives each block of `Bar.fromInt` a source block with the count of the read
+// of `Bar.x` it holds (`Y.x` runs 3 times, `Z.x` 5 times; the other blocks run
+// 3 + 5 times), runs OptimizeEnums and returns the getter `redex$OE$get_x`
+// that replaces those reads, with its CFG built.
+DexMethod* run_on_counted_field_reads() {
+  DexStoresVector stores({create_enum_store()});
+  auto scope = build_class_scope(stores);
+  auto* bar = scope[0];
+  auto* from_int = bar->find_method_from_simple_deobfuscated_name("fromInt");
+  if (from_int == nullptr) {
+    ADD_FAILURE() << "no fromInt";
+    return nullptr;
+  }
+  auto& from_int_cfg = from_int->get_code()->cfg();
+  const auto* src = DexString::make_string(show(from_int));
+  uint32_t id = 0;
+  for (auto* block : from_int_cfg.blocks()) {
+    float val = 3 + 5;
+    for (const auto& mie : InstructionIterable(block)) {
+      if (mie.insn->opcode() == OPCODE_SGET_OBJECT) {
+        val = mie.insn->get_field()->get_name()->str() == "Y" ? 3 : 5;
+      }
+    }
+    block->insert_before(
+        block == from_int_cfg.entry_block()
+            ? block->get_first_non_param_loading_insn()
+            : block->get_first_insn(),
+        std::make_unique<SourceBlock>(
+            src, id++,
+            std::vector<SourceBlock::Val>{SourceBlock::Val(val, 1)}));
+  }
+
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  Json::Value conf_obj = Json::nullValue;
+  ConfigFiles dummy_config(conf_obj);
+  dummy_config.parse_global_config();
+  manager.run_passes(stores, dummy_config);
+
+  auto* get_x =
+      bar->find_method_from_simple_deobfuscated_name("redex$OE$get_x");
+  if (get_x == nullptr) {
+    ADD_FAILURE() << "no redex$OE$get_x";
+    return nullptr;
+  }
+  get_x->get_code()->build_cfg();
+  return get_x;
+}
+
+} // namespace
+
+// `redex$OE$get_x` replaces every read of `Bar.x`, so it runs once for each
+// time one of those reads runs: each of its blocks gets the summed counts of
+// the reads' source blocks.
+TEST_F(OptimizeEnumsTest, getInstanceFieldMethodSumsTheReplacedReads) {
+  auto* get_x = run_on_counted_field_reads();
+  ASSERT_NE(get_x, nullptr);
+  auto& cfg = get_x->get_code()->cfg();
+  for (auto* block : cfg.blocks()) {
+    auto* sb = source_blocks::get_first_source_block(block);
+    ASSERT_NE(sb, nullptr) << "B" << block->id() << " has no source block:\n"
+                           << show(cfg);
+    EXPECT_EQ(sb->id, SourceBlock::kSyntheticId);
+    ASSERT_EQ(sb->vals_size, 1u);
+    EXPECT_EQ(sb->get_at(0), SourceBlock::Val(3 + 5, 1)) << show(cfg);
+  }
+}
+
+// With counts, the getter's entry gets the reads' total, and its switch's
+// cases share it instead of each claiming every read.
+TEST_F(OptimizeEnumsTest, getInstanceFieldMethodSharesCountsAmongCases) {
+  g_redex->preserve_count_integrity = true;
+  ScopeGuard restore{[]() { g_redex->preserve_count_integrity = false; }};
+  auto* get_x = run_on_counted_field_reads();
+  ASSERT_NE(get_x, nullptr);
+  auto& cfg = get_x->get_code()->cfg();
+  float cases_total = 0;
+  for (auto* block : cfg.blocks()) {
+    auto* sb = source_blocks::get_first_source_block(block);
+    ASSERT_NE(sb, nullptr) << show(cfg);
+    const float val = sb->get_val(0).value_or(-1);
+    if (block == cfg.entry_block()) {
+      EXPECT_FLOAT_EQ(val, 3 + 5) << show(cfg);
+    } else {
+      EXPECT_LT(val, 3 + 5) << show(cfg);
+      cases_total += val;
+    }
+  }
+  EXPECT_FLOAT_EQ(cases_total, 3 + 5) << show(cfg);
+}
+
+// With `disable_violation_fixes`, the getter gets no source blocks, as before.
+TEST_F(OptimizeEnumsTest, getInstanceFieldMethodHasNoSourceBlocksWithoutFixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto* get_x = run_on_counted_field_reads();
+  ASSERT_NE(get_x, nullptr);
+  auto& cfg = get_x->get_code()->cfg();
+  for (auto* block : cfg.blocks()) {
+    EXPECT_EQ(source_blocks::get_first_source_block(block), nullptr)
+        << show(cfg);
+  }
+}
+
 // The substitute for `Enum.hashCode()` multiplies the ordinal by an odd
 // constant, adds a seed derived from the enum's name ("LBar;" gives 8261) and
 // xors the result with its upper half.
@@ -783,6 +894,185 @@ TEST_F(OptimizeEnumsTest, substituteTakesLastSourceBlockOfChain) {
   ASSERT_EQ(sb->vals_size, 1u);
   ASSERT_TRUE(sb->get_val(0).has_value());
   EXPECT_EQ(*sb->get_val(0), 3.0f);
+}
+
+// `Enum.compareTo` takes an `Enum`, which an Integer is not. A receiver that
+// holds only null, as constant propagation or inlining can leave it, gets
+// `Integer.compareTo` when the argument is a boxed constant, and the call still
+// throws NullPointerException.
+TEST_F(OptimizeEnumsTest, compareToOnNullTakesBoxedArgument) {
+  DexStoresVector stores({create_enum_store()});
+  auto scope = build_class_scope(stores);
+  auto* bar = scope[0];
+  auto* compare_null = assembler::method_from_string(R"(
+    (method (public static) "LBar;.compareNull:()I"
+     (
+      (const v0 0)
+      (sget-object "LBar;.Z:LBar;")
+      (move-result-pseudo-object v1)
+      (invoke-virtual (v0 v1) "Ljava/lang/Enum;.compareTo:(Ljava/lang/Enum;)I")
+      (move-result v0)
+      (return v0)
+     )
+    )
+  )");
+  compare_null->get_code()->build_cfg();
+  bar->add_method(compare_null);
+
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  Json::Value conf_obj = Json::nullValue;
+  ConfigFiles dummy_config(conf_obj);
+  dummy_config.parse_global_config();
+  manager.run_passes(stores, dummy_config);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (sget-object "Lredex/$EnumUtils;.f1:Ljava/lang/Integer;")
+      (move-result-pseudo-object v1)
+      (invoke-virtual (v0 v1) "Ljava/lang/Integer;.compareTo:(Ljava/lang/Integer;)I")
+      (move-result v0)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(compare_null->get_code(), expected.get());
+}
+
+namespace {
+
+// Adds a class `LNameUser;` with one method per entry of
+// `source_block_per_caller`, each calling `LBar;.Y.name()` after that source
+// block (an empty string leaves the caller without one).
+void add_name_callers(DexStore* store,
+                      const std::vector<std::string>& source_block_per_caller) {
+  ClassCreator uc(DexType::make_type("LNameUser;"));
+  uc.set_super(type::java_lang_Object());
+  uc.set_access(ACC_PUBLIC);
+  for (size_t i = 0; i < source_block_per_caller.size(); i++) {
+    const auto name =
+        "LNameUser;.caller" + std::to_string(i) + ":()Ljava/lang/String;";
+    auto* m = assembler::method_from_string(R"(
+      (method (public static) ")" + name + R"("
+        (
+)" + source_block_per_caller[i] +
+                                            R"(
+          (sget-object "LBar;.Y:LBar;")
+          (move-result-pseudo-object v0)
+          (invoke-virtual (v0) "LBar;.name:()Ljava/lang/String;")
+          (move-result-object v0)
+          (return-object v0)
+        )
+      )
+    )");
+    m->get_code()->build_cfg();
+    uc.add_method(m);
+  }
+  store->add_classes({uc.create()});
+}
+
+void run_optimize_enums(DexStoresVector& stores) {
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  Json::Value conf_obj = Json::nullValue;
+  ConfigFiles dummy_config(conf_obj);
+  dummy_config.parse_global_config();
+  manager.run_passes(stores, dummy_config);
+}
+
+// The first source block of the generated method `name` of `LBar;`.
+const SourceBlock* generated_method_source_block(const char* name) {
+  auto* bar = type_class(DexType::get_type("LBar;"));
+  auto* method = bar->find_method_from_simple_deobfuscated_name(name);
+  if (method == nullptr) {
+    ADD_FAILURE() << "no " << name;
+    return nullptr;
+  }
+  method->get_code()->build_cfg();
+  return source_blocks::get_first_source_block(
+      method->get_code()->cfg().entry_block());
+}
+
+} // namespace
+
+// A substitute runs whenever one of its call sites does, so it gets the sum of
+// their counts; appearances are probabilities, so they max.
+TEST_F(OptimizeEnumsTest, substituteSumsCallSiteSourceBlocks) {
+  auto store = create_enum_store();
+  add_name_callers(
+      &store,
+      {R"((.src_block "LNameUser;.caller0:()Ljava/lang/String;" 0 (2 30)))",
+       R"((.src_block "LNameUser;.caller1:()Ljava/lang/String;" 0 (5 80)))"});
+  DexStoresVector stores({std::move(store)});
+  run_optimize_enums(stores);
+  const auto* sb = generated_method_source_block("redex$OE$name");
+  ASSERT_NE(sb, nullptr);
+  ASSERT_EQ(sb->vals_size, 1u);
+  EXPECT_EQ(sb->get_val(0), 7.0f);
+  EXPECT_EQ(sb->get_appear100(0), 80.0f);
+}
+
+// With `disable_violation_fixes`, the substitute takes the max of its call
+// sites' counts, as before they were summed.
+TEST_F(OptimizeEnumsTest, substituteMaxesCallSiteSourceBlocksWithoutFixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto store = create_enum_store();
+  add_name_callers(
+      &store,
+      {R"((.src_block "LNameUser;.caller0:()Ljava/lang/String;" 0 (2 30)))",
+       R"((.src_block "LNameUser;.caller1:()Ljava/lang/String;" 0 (5 80)))"});
+  DexStoresVector stores({std::move(store)});
+  run_optimize_enums(stores);
+  const auto* sb = generated_method_source_block("redex$OE$name");
+  ASSERT_NE(sb, nullptr);
+  ASSERT_EQ(sb->vals_size, 1u);
+  EXPECT_EQ(sb->get_val(0), 5.0f);
+  EXPECT_EQ(sb->get_appear100(0), 80.0f);
+}
+
+// A call site without a source block adds nothing to the substitute's counts.
+TEST_F(OptimizeEnumsTest, substituteSkipsCallSitesWithoutSourceBlocks) {
+  auto store = create_enum_store();
+  add_name_callers(
+      &store,
+      {R"((.src_block "LNameUser;.caller0:()Ljava/lang/String;" 0 (2 30)))",
+       ""});
+  DexStoresVector stores({std::move(store)});
+  run_optimize_enums(stores);
+  const auto* sb = generated_method_source_block("redex$OE$name");
+  ASSERT_NE(sb, nullptr);
+  ASSERT_EQ(sb->vals_size, 1u);
+  EXPECT_EQ(sb->get_val(0), 2.0f);
+  EXPECT_EQ(sb->get_appear100(0), 30.0f);
+}
+
+// A substitute none of whose call sites has a source block has no profile data,
+// so it gets no source blocks rather than made-up hot ones.
+TEST_F(OptimizeEnumsTest, substituteOfUnprofiledCallSitesHasNoSourceBlocks) {
+  g_redex->set_sb_interaction_index({{"ColdStart", 0}});
+  auto store = create_enum_store();
+  add_name_callers(&store, {""});
+  DexStoresVector stores({std::move(store)});
+  run_optimize_enums(stores);
+  EXPECT_EQ(generated_method_source_block("redex$OE$name"), nullptr);
+}
+
+// With `disable_violation_fixes`, such a substitute gets a count of 1 in every
+// interaction, as before.
+TEST_F(OptimizeEnumsTest, substituteOfUnprofiledCallSitesIsHotWithoutFixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  g_redex->set_sb_interaction_index({{"ColdStart", 0}});
+  auto store = create_enum_store();
+  add_name_callers(&store, {""});
+  DexStoresVector stores({std::move(store)});
+  run_optimize_enums(stores);
+  const auto* sb = generated_method_source_block("redex$OE$name");
+  ASSERT_NE(sb, nullptr);
+  ASSERT_EQ(sb->vals_size, 1u);
+  EXPECT_EQ(sb->get_val(0), 1.0f);
+  EXPECT_EQ(sb->get_appear100(0), 1.0f);
 }
 
 // An enum with an instance kept only in its values array is not boxed, and the
@@ -2321,8 +2611,50 @@ constexpr const char* kNullCheckBody = R"(
   (return-void)
 )";
 
+// An external Kotlin null check is modeled by its contract: it only tests
+// its first argument against null.
+TEST_F(OptimizeEnumsTest, externalNullCheckLetsEnumBeBoxed) {
+  auto store = create_enum_store();
+  ClassCreator cc(DexMethod::make_method(kCheckNotNullParameter)->get_class());
+  cc.set_super(type::java_lang_Object());
+  cc.set_access(ACC_PUBLIC);
+  cc.set_external();
+  auto* check =
+      dynamic_cast<DexMethod*>(DexMethod::make_method(kCheckNotNullParameter));
+  check->set_access(ACC_PUBLIC | ACC_STATIC);
+  check->set_external();
+  cc.add_method(check);
+  cc.create();
+  ClassCreator uc(DexType::make_type("LUser;"));
+  uc.set_super(type::java_lang_Object());
+  uc.set_access(ACC_PUBLIC);
+  uc.add_method(assembler::method_from_string(std::string(R"(
+    (method (public static) "LUser;.use:(LBar;)I"
+      (
+        (load-param-object v0)
+        (const-string "bar")
+        (move-result-pseudo-object v1)
+        (invoke-static (v0 v1) ")") + kCheckNotNullParameter +
+                                              R"(")
+        (iget v0 "LBar;.x:I")
+        (move-result-pseudo v0)
+        (return v0)
+      )
+    )
+  )"));
+  store.add_classes({uc.create()});
+  DexStoresVector stores({std::move(store)});
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  ConfigFiles conf(Json::nullValue);
+  conf.parse_global_config();
+  manager.run_passes(stores, conf);
+  EXPECT_EQ(type_class(DexType::get_type("LBar;"))->get_super_class(),
+            type::java_lang_Object());
+}
+
 // The code of an in-APK Kotlin null check marked `no_optimizations` may not be
-// what runs, so it gets no summary at all.
+// what runs, so its argument escapes.
 TEST_F(OptimizeEnumsTest, noOptimizationsInApkNullCheckKeepsEnum) {
   EXPECT_FALSE(bar_boxed_through_in_apk_null_check(
       kNullCheckBody, /* no_optimizations */ true));
@@ -2335,16 +2667,16 @@ TEST_F(OptimizeEnumsTest, inApkNullCheckLetsEnumBeBoxed) {
 
 // Apps ship the Kotlin standard library, and RemoveNullcheckStringArg routes
 // each parameter check through a wrapper in `Intrinsics` that passes the
-// argument on to the original check. Kotlin specifies what both do, so their
-// code in the APK does not decide whether the argument escapes.
+// argument on to the original check. The wrapper's summary follows that call,
+// so the argument is as safe as the check's code keeps it.
 TEST_F(OptimizeEnumsTest, inApkNullCheckBehindRedexWrapperLetsEnumBeBoxed) {
   EXPECT_TRUE(bar_boxed_through_in_apk_null_check(
       kNullCheckBody, /* no_optimizations */ false, kCheckNotNullParameter,
       /* wrap_null_checks */ true));
 }
 
-// A wrapper does what the null check it calls does, so it is no more trusted
-// than one marked `no_optimizations`.
+// A wrapper's summary follows its call into the null check, so a check marked
+// `no_optimizations` makes the wrapper's argument escape too.
 TEST_F(OptimizeEnumsTest,
        noOptimizationsInApkNullCheckBehindRedexWrapperKeepsEnum) {
   EXPECT_FALSE(bar_boxed_through_in_apk_null_check(
@@ -2352,8 +2684,7 @@ TEST_F(OptimizeEnumsTest,
       /* wrap_null_checks */ true));
 }
 
-// An unknown helper of the same shape is summarized from its code alone, so
-// one that lets its argument escape keeps the enum.
+// A helper of the same shape that lets its argument escape keeps the enum.
 TEST_F(OptimizeEnumsTest, inApkHelperLettingArgumentEscapeKeepsEnum) {
   EXPECT_FALSE(bar_boxed_through_in_apk_null_check(
       R"(
@@ -3964,8 +4295,8 @@ TEST_F(OptimizeEnumsTest, clinitAnalysisRejectsUntrustedKotlinNullAssertion) {
 //   class Registry { static final boolean SLOW_KNOWN = Mode.SLOW != null; }
 //   enum Mode { FAST, SLOW(record(Registry.SLOW_KNOWN)); ... }
 //
-// The enum is still boxed: Redex may change when static initializers run
-// (specbreaker.md, Static Initializers).
+// Exercises L02: the enum is still boxed, since Redex may change when static
+// initializers run.
 TEST_F(OptimizeEnumsTest, clinitAnalysisIgnoresTriggeredClassInitializer) {
   ClassCreator rc(DexType::make_type("LRegistry;"));
   rc.set_super(type::java_lang_Object());
@@ -6165,16 +6496,24 @@ TEST_F(OptimizeEnumsTest, instanceParameterObservationUsesArgumentIndex) {
 }
 
 // Runs OptimizeEnumsPass, configured by `options`, on `store` and returns the
-// metrics it reports.
+// metrics it reports. If `inspect` is set, it runs right after
+// OptimizeEnumsPass, as a pass of its own, while every CFG is still built.
 UnorderedMap<std::string, int64_t> run_optimize_enums(
-    DexStore store, const Json::Value& options = Json::objectValue) {
+    DexStore store,
+    const Json::Value& options = Json::objectValue,
+    std::function<void()> inspect = nullptr) {
   DexStoresVector stores({std::move(store)});
   optimize_enums::OptimizeEnumsPass pass;
+  std::vector<Pass*> passes{&pass};
+  std::optional<CallbackPass> inspect_pass;
+  if (inspect) {
+    passes.push_back(&inspect_pass.emplace(std::move(inspect)));
+  }
   Json::Value conf_obj;
   conf_obj["OptimizeEnumsPass"] = options;
   ConfigFiles conf(conf_obj);
   conf.parse_global_config();
-  PassManager manager({&pass}, conf, RedexOptions{});
+  PassManager manager(passes, conf, RedexOptions{});
   manager.run_passes(stores, conf);
   for (const auto& info : manager.get_pass_info()) {
     if (info.pass == &pass) {
@@ -7185,6 +7524,7 @@ std::string clinit_reading_outer_a(const std::string& type) {
 // so `Outer.A.i` throws; initializing `H` first ends with `snapshot == A.i`.
 // Once boxed, `A` is never null and the read would see `A`'s slot before it
 // is written, so `snapshot` would end as 0, a state neither order produces.
+// Exercises L22.
 TEST_F(OptimizeEnumsTest, storedFieldReadByTriggeredInitializerKeepsEnum) {
   auto store = create_enum_store();
   build_outer_computing(store, OUTER_CLINIT_READING_H);
@@ -9189,9 +9529,8 @@ TEST_F(OptimizeEnumsTest, clinitEffectOutsideClassRunsAtValuesCall) {
                                      OPCODE_INVOKE_STATIC));
 }
 
-// Without an effect outside Bar, skipping Bar's initialization is a liberty
-// (specbreaker.md, "Static Initializers"): the boxed read initializes nothing
-// else.
+// Exercises L02: without an effect outside Bar, Bar's initialization is
+// skipped; the boxed read initializes nothing else.
 TEST_F(OptimizeEnumsTest, clinitWithoutEffectOutsideClassAddsNoInitClass) {
   auto* read = make_read_of_bar("Y");
   auto metrics = run_pass_with_bar_user(read, /* clinit_writes_side */ false);
@@ -9199,4 +9538,754 @@ TEST_F(OptimizeEnumsTest, clinitWithoutEffectOutsideClassAddsNoInitClass) {
   EXPECT_THAT(init_class_types(read), ::testing::IsEmpty());
   EXPECT_EQ(metrics["num_boxed_enums_with_clinit_side_effects"], 0);
   EXPECT_EQ(metrics["num_init_class_insns"], 0);
+}
+
+namespace transitive_summaries {
+
+bool is_safe(const optimize_enums::SummaryMap& summaries,
+             const char* method,
+             uint16_t param) {
+  const auto* summary = summaries.get(DexMethod::get_method(method));
+  return summary != nullptr && summary->safe_params.contains(param);
+}
+
+constexpr const char* kPass = R"(
+  (method (public static) "LFoo;.pass:(Ljava/lang/Object;)V"
+    (
+      (load-param-object v0)
+      (invoke-static (v0) "LFoo;.inner:(Ljava/lang/Object;)V")
+      (return-void)
+    )
+  )
+)";
+
+std::string inner_with(const std::string& use) {
+  return R"(
+    (method (public static) "LFoo;.inner:(Ljava/lang/Object;)V"
+      (
+        (load-param-object v0)
+)" + use +
+         R"(
+        (return-void)
+      )
+    )
+  )";
+}
+
+} // namespace transitive_summaries
+
+// static void pass(Object o) { inner(o); }
+// static void inner(Object o) { if (o == null) throw ...; }
+// `pass` keeps its argument as safe as `inner` does.
+TEST_F(OptimizeEnumsTest, paramPassedToNullTestingHelperIsSafe) {
+  using namespace transitive_summaries;
+  auto summaries = foo_summaries({kPass, inner_with(R"(
+        (if-nez v0 :ok)
+        (new-instance "Ljava/lang/NullPointerException;")
+        (move-result-pseudo-object v1)
+        (throw v1)
+        (:ok)
+  )")});
+  EXPECT_TRUE(is_safe(summaries, "LFoo;.inner:(Ljava/lang/Object;)V", 0));
+  EXPECT_TRUE(is_safe(summaries, "LFoo;.pass:(Ljava/lang/Object;)V", 0));
+}
+
+// Letting the argument escape, or checking its type, identity or lock, one call
+// away is as unsafe as doing it in the method itself.
+TEST_F(OptimizeEnumsTest, paramObservedByHelperIsUnsafe) {
+  using namespace transitive_summaries;
+  int i = 0;
+  for (const auto* use : {
+           R"((instance-of v0 "Ljava/lang/Integer;")
+              (move-result-pseudo v1))",
+           R"((check-cast v0 "Ljava/lang/Integer;")
+              (move-result-pseudo-object v1))",
+           R"((monitor-enter v0)
+              (monitor-exit v0))",
+           R"((sget-object "LFoo;.other:Ljava/lang/Object;")
+              (move-result-pseudo-object v1)
+              (if-eq v0 v1 :same)
+              (:same))",
+           R"((sput-object v0 "LFoo;.other:Ljava/lang/Object;"))",
+       }) {
+    const auto suffix = std::to_string(i++);
+    auto summaries = foo_summaries({kPass, inner_with(use)}, {}, suffix);
+    EXPECT_FALSE(
+        is_safe(summaries,
+                ("LFoo" + suffix + ";.pass:(Ljava/lang/Object;)V").c_str(),
+                0))
+        << use;
+  }
+}
+
+// static void loop(Object o, int n) { if (n > 0) loop(o, n - 1); }
+TEST_F(OptimizeEnumsTest, paramPassedToItselfIsSafe) {
+  using namespace transitive_summaries;
+  auto summaries = foo_summaries({R"(
+    (method (public static) "LFoo;.loop:(Ljava/lang/Object;I)V"
+      (
+        (load-param-object v0)
+        (load-param v1)
+        (if-lez v1 :done)
+        (add-int/lit v1 v1 -1)
+        (invoke-static (v0 v1) "LFoo;.loop:(Ljava/lang/Object;I)V")
+        (:done)
+        (return-void)
+      )
+    )
+  )"});
+  EXPECT_TRUE(is_safe(summaries, "LFoo;.loop:(Ljava/lang/Object;I)V", 0));
+}
+
+// Nothing is known about a native method, or about a method marked
+// `no_optimizations`, whose code may not be what runs.
+TEST_F(OptimizeEnumsTest, paramPassedToUnknownCodeIsUnsafe) {
+  using namespace transitive_summaries;
+  auto native =
+      foo_summaries({kPass, inner_with("(const v1 0)")}, [](DexMethod* method) {
+        if (method->get_name()->str() == "inner") {
+          method->set_code(nullptr);
+          method->set_access(method->get_access() | ACC_NATIVE);
+        }
+      });
+  EXPECT_FALSE(is_safe(native, "LFoo;.pass:(Ljava/lang/Object;)V", 0));
+
+  auto no_optimizations = foo_summaries(
+      {kPass, inner_with("")},
+      [](DexMethod* method) {
+        if (method->get_name()->str() == "inner") {
+          method->rstate.set_no_optimizations();
+        }
+      },
+      "NoOpt");
+  EXPECT_FALSE(
+      is_safe(no_optimizations, "LFooNoOpt;.pass:(Ljava/lang/Object;)V", 0));
+}
+
+namespace {
+
+// The parameter summaries of `Relay.relay`, which calls `Sink.sawEnum`, over
+// Sink, its implementation Noop, whose `sawEnum` does nothing, and an
+// implementation Adapter that extends `adapter_super` and has the given
+// methods:
+//
+//   interface Sink { void sawEnum(Object o); }
+//   class Noop implements Sink { public void sawEnum(Object o) {} }
+//   class Adapter extends <adapter_super> implements Sink { <methods> }
+//   static void relay(Sink s, Object o) { s.sawEnum(o); }
+optimize_enums::SummaryMap relay_summaries(const std::string& suffix,
+                                           const std::string& adapter_super,
+                                           const std::string& adapter_methods) {
+  auto with_suffix = [&](std::string s) {
+    for (const auto* name : {"Sink", "Noop", "Adapter", "Relay"}) {
+      boost::replace_all(s, std::string("L") + name + ";",
+                         std::string("L") + name + suffix + ";");
+    }
+    return s;
+  };
+  ClassCreator sink_creator(DexType::make_type(with_suffix("LSink;")));
+  sink_creator.set_super(type::java_lang_Object());
+  sink_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  sink_creator.add_method(
+      DexMethod::make_method(
+          with_suffix("LSink;.sawEnum:(Ljava/lang/Object;)V"))
+          ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT, /* is_virtual */ true));
+  auto* sink = sink_creator.create();
+  auto* noop = assembler::class_from_string(with_suffix(R"(
+    (class (public final) "LNoop;" extends "Ljava/lang/Object;"
+      (method (public) "LNoop;.sawEnum:(Ljava/lang/Object;)V"
+        ((load-param-object v0)
+         (load-param-object v1)
+         (return-void)))
+    )
+  )"));
+  auto* adapter = assembler::class_from_string(
+      with_suffix(R"((class (public final) "LAdapter;" extends ")" +
+                  adapter_super + "\"\n" + adapter_methods + ")"));
+  auto* relay = assembler::class_from_string(with_suffix(R"(
+    (class (public) "LRelay;" extends "Ljava/lang/Object;"
+      (method (public static) "LRelay;.relay:(LSink;Ljava/lang/Object;)V"
+        ((load-param-object v0)
+         (load-param-object v1)
+         (invoke-interface (v0 v1) "LSink;.sawEnum:(Ljava/lang/Object;)V")
+         (return-void)))
+    )
+  )"));
+  for (auto* cls : {noop, adapter}) {
+    cls->set_interfaces(DexTypeList::make_type_list({sink->get_type()}));
+  }
+  Scope scope{sink, noop, adapter, relay};
+  for (auto* cls : scope) {
+    for (auto* method : cls->get_all_methods()) {
+      if (method->get_code() != nullptr) {
+        method->get_code()->build_cfg();
+      }
+    }
+  }
+  auto override_graph = method_override_graph::build_graph(scope);
+  optimize_enums::SummaryMap summaries;
+  optimize_enums::calculate_param_summaries(scope, *override_graph, &summaries);
+  return summaries;
+}
+
+} // namespace
+
+// The `sawEnum` an Adapter runs comes from VendorRoot, which is missing from
+// the input and may do anything with its argument, so `relay` lets `o` escape.
+// With an Adapter whose own `sawEnum` does nothing, `relay` keeps `o` safe.
+TEST_F(OptimizeEnumsTest,
+       paramPassedToMethodInheritedFromMissingClassIsUnsafe) {
+  using namespace transitive_summaries;
+  auto inherited = relay_summaries("Missing", "LVendorRoot;", "");
+  EXPECT_FALSE(is_safe(
+      inherited, "LRelayMissing;.relay:(LSinkMissing;Ljava/lang/Object;)V", 1));
+
+  auto own = relay_summaries("Own", "Ljava/lang/Object;", R"(
+    (method (public) "LAdapter;.sawEnum:(Ljava/lang/Object;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (return-void)))
+  )");
+  EXPECT_TRUE(
+      is_safe(own, "LRelayOwn;.relay:(LSinkOwn;Ljava/lang/Object;)V", 1));
+}
+
+// static Object pass(Object o) { return inner(o); }
+// static Object inner(Object o) { return o; }
+TEST_F(OptimizeEnumsTest, paramReturnedByHelperIsReturned) {
+  using namespace transitive_summaries;
+  auto summaries = foo_summaries({R"(
+    (method (public static) "LFoo;.pass:(Ljava/lang/Object;)Ljava/lang/Object;"
+      (
+        (load-param-object v0)
+        (invoke-static (v0) "LFoo;.inner:(Ljava/lang/Object;)Ljava/lang/Object;")
+        (move-result-object v1)
+        (return-object v1)
+      )
+    )
+  )",
+                                  R"(
+    (method (public static) "LFoo;.inner:(Ljava/lang/Object;)Ljava/lang/Object;"
+      (
+        (load-param-object v0)
+        (return-object v0)
+      )
+    )
+  )"});
+  const auto* summary = summaries.get(DexMethod::get_method(
+      "LFoo;.pass:(Ljava/lang/Object;)Ljava/lang/Object;"));
+  ASSERT_NE(summary, nullptr);
+  EXPECT_EQ(summary->returned_param, std::optional<uint16_t>(0));
+  EXPECT_TRUE(summary->safe_params.contains(0));
+}
+
+// interface Reader { int read(); }  // Bar implements it
+// static int probe(Object o) { return ((Reader) o).read(); }  // cast removed
+// `probe(Bar.Y)` runs `Bar.read()`; on the boxed Integer the call would throw
+// IncompatibleClassChangeError, so the enum is kept.
+TEST_F(OptimizeEnumsTest, objectParameterDispatchedOnKeepsEnum) {
+  auto store = create_enum_store();
+  ClassCreator rc(DexType::make_type("LReader;"));
+  rc.set_super(type::java_lang_Object());
+  rc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* read =
+      dynamic_cast<DexMethod*>(DexMethod::make_method("LReader;.read:()I"));
+  read->make_concrete(ACC_PUBLIC | ACC_ABSTRACT, true);
+  rc.add_method(read);
+  auto* reader = rc.create();
+  auto* bar = type_class(DexType::get_type("LBar;"));
+  bar->set_interfaces(DexTypeList::make_type_list({reader->get_type()}));
+  bar->add_method(assembler::method_from_string(R"(
+    (method (public) "LBar;.read:()I"
+      (
+        (load-param-object v0)
+        (const v1 7)
+        (return v1)
+      )
+    )
+  )"));
+  ClassCreator uc(DexType::make_type("LUser;"));
+  uc.set_super(type::java_lang_Object());
+  uc.set_access(ACC_PUBLIC);
+  uc.add_method(assembler::method_from_string(R"(
+    (method (public static) "LUser;.probe:(Ljava/lang/Object;)I"
+      (
+        (load-param-object v0)
+        (invoke-interface (v0) "LReader;.read:()I")
+        (move-result v1)
+        (return v1)
+      )
+    )
+  )"));
+  uc.add_method(assembler::method_from_string(R"(
+    (method (public static) "LUser;.use:()I"
+      (
+        (sget-object "LBar;.Y:LBar;")
+        (move-result-pseudo-object v0)
+        (invoke-static (v0) "LUser;.probe:(Ljava/lang/Object;)I")
+        (move-result v1)
+        (return v1)
+      )
+    )
+  )"));
+  store.add_classes({reader, uc.create()});
+  DexStoresVector stores({std::move(store)});
+  walk::code(build_class_scope(stores),
+             [](DexMethod*, IRCode& code) { code.build_cfg(); });
+
+  optimize_enums::OptimizeEnumsPass pass;
+  Json::Value conf_obj;
+  conf_obj["OptimizeEnumsPass"]["box_enums_with_interfaces"] = true;
+  ConfigFiles conf(conf_obj);
+  conf.parse_global_config();
+  PassManager manager({&pass}, conf, RedexOptions{});
+  manager.run_passes(stores, conf);
+  EXPECT_EQ(bar->get_super_class(), type::java_lang_Enum());
+}
+
+// -keep,allowobfuscation interface Listener { *; }
+// interface Listener { void onEvent(Object event); }
+// class Noop implements Listener { public void onEvent(Object event) {} }
+// static void pass(Listener l, Object o) { l.onEvent(o); }
+// pass(listener, Bar.Y): a `java.lang.reflect.Proxy` may implement the kept
+// interface, though its methods may be renamed, and see the boxed constant,
+// so Bar is kept.
+TEST_F(OptimizeEnumsTest, enumPassedOnToRenamableKeptInterfaceMethodIsKept) {
+  auto store = create_enum_store();
+  ClassCreator ic(DexType::make_type("LListener;"));
+  ic.set_super(type::java_lang_Object());
+  ic.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* on_event = dynamic_cast<DexMethod*>(
+      DexMethod::make_method("LListener;.onEvent:(Ljava/lang/Object;)V"));
+  on_event->make_concrete(ACC_PUBLIC | ACC_ABSTRACT, true);
+  ic.add_method(on_event);
+  auto* listener = ic.create();
+  keep_rules::impl::KeepState::set_has_keep(listener, keep_reason::UNKNOWN);
+  keep_rules::impl::KeepState::set_allowobfuscation(listener);
+  keep_rules::impl::KeepState::set_has_keep(on_event, keep_reason::UNKNOWN);
+  keep_rules::impl::KeepState::set_allowobfuscation(on_event);
+  auto* noop = assembler::class_from_string(R"(
+    (class (public final) "LNoop;" extends "Ljava/lang/Object;"
+      (method (public) "LNoop;.onEvent:(Ljava/lang/Object;)V"
+        ((load-param-object v0)
+         (load-param-object v1)
+         (return-void)))
+    )
+  )");
+  noop->set_interfaces(DexTypeList::make_type_list({listener->get_type()}));
+  auto* user = assembler::class_from_string(R"(
+    (class (public) "LUser;" extends "Ljava/lang/Object;"
+      (method (public static) "LUser;.pass:(LListener;Ljava/lang/Object;)V"
+        ((load-param-object v0)
+         (load-param-object v1)
+         (invoke-interface (v0 v1) "LListener;.onEvent:(Ljava/lang/Object;)V")
+         (return-void)))
+      (method (public static) "LUser;.use:(LListener;)V"
+        ((load-param-object v0)
+         (sget-object "LBar;.Y:LBar;")
+         (move-result-pseudo-object v1)
+         (invoke-static (v0 v1) "LUser;.pass:(LListener;Ljava/lang/Object;)V")
+         (return-void)))
+    )
+  )");
+  DexMethod::get_method("LUser;.use:(LListener;)V")
+      ->as_def()
+      ->rstate.set_root();
+  store.add_classes({listener, noop, user});
+  DexStoresVector stores({std::move(store)});
+  walk::code(build_class_scope(stores),
+             [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  ConfigFiles conf(Json::nullValue);
+  conf.parse_global_config();
+  manager.run_passes(stores, conf);
+  EXPECT_EQ(type_class(DexType::get_type("LBar;"))->get_super_class(),
+            type::java_lang_Enum());
+}
+
+// -keep interface Listener
+// interface Listener { void onEvent(Object event); }
+// class Noop implements Listener { public void onEvent(Object event) {} }
+// static void pass(Listener l, Object o) { l.onEvent(o); }
+// pass(listener, Bar.Y): a `java.lang.reflect.Proxy` may implement the kept
+// interface, though no rule keeps its methods, and see the boxed constant, so
+// Bar is kept.
+TEST_F(OptimizeEnumsTest, enumPassedOnToMethodOfKeptInterfaceIsKept) {
+  auto store = create_enum_store();
+  ClassCreator ic(DexType::make_type("LKeptListener;"));
+  ic.set_super(type::java_lang_Object());
+  ic.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* on_event = dynamic_cast<DexMethod*>(
+      DexMethod::make_method("LKeptListener;.onEvent:(Ljava/lang/Object;)V"));
+  on_event->make_concrete(ACC_PUBLIC | ACC_ABSTRACT, true);
+  ic.add_method(on_event);
+  auto* listener = ic.create();
+  keep_rules::impl::KeepState::set_has_keep(listener, keep_reason::UNKNOWN);
+  auto* noop = assembler::class_from_string(R"(
+    (class (public final) "LKeptNoop;" extends "Ljava/lang/Object;"
+      (method (public) "LKeptNoop;.onEvent:(Ljava/lang/Object;)V"
+        ((load-param-object v0)
+         (load-param-object v1)
+         (return-void)))
+    )
+  )");
+  noop->set_interfaces(DexTypeList::make_type_list({listener->get_type()}));
+  auto* user = assembler::class_from_string(R"(
+    (class (public) "LKeptUser;" extends "Ljava/lang/Object;"
+      (method (public static) "LKeptUser;.pass:(LKeptListener;Ljava/lang/Object;)V"
+        ((load-param-object v0)
+         (load-param-object v1)
+         (invoke-interface (v0 v1) "LKeptListener;.onEvent:(Ljava/lang/Object;)V")
+         (return-void)))
+      (method (public static) "LKeptUser;.use:(LKeptListener;)V"
+        ((load-param-object v0)
+         (sget-object "LBar;.Y:LBar;")
+         (move-result-pseudo-object v1)
+         (invoke-static (v0 v1) "LKeptUser;.pass:(LKeptListener;Ljava/lang/Object;)V")
+         (return-void)))
+    )
+  )");
+  DexMethod::get_method("LKeptUser;.use:(LKeptListener;)V")
+      ->as_def()
+      ->rstate.set_root();
+  store.add_classes({listener, noop, user});
+  DexStoresVector stores({std::move(store)});
+  walk::code(build_class_scope(stores),
+             [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  ConfigFiles conf(Json::nullValue);
+  conf.parse_global_config();
+  manager.run_passes(stores, conf);
+  EXPECT_EQ(type_class(DexType::get_type("LBar;"))->get_super_class(),
+            type::java_lang_Enum());
+}
+
+// static void pass(Object o) { if (o == id(null)) { ... } }
+// static Object id(Object o) { return o; }
+// In the first round, pass sees no summary for id yet, so id(null) holds no
+// object; with id's summary it holds only null. Either way the comparison
+// cannot tell what o is, so pass's summary never has to shrink, which
+// analyze_scope asserts.
+TEST_F(OptimizeEnumsTest, paramComparedWithNullFromHelperIsSafe) {
+  using namespace transitive_summaries;
+  auto summaries = foo_summaries({R"(
+    (method (public static) "LFoo;.pass:(Ljava/lang/Object;)V"
+      (
+        (load-param-object v0)
+        (const v1 0)
+        (invoke-static (v1) "LFoo;.id:(Ljava/lang/Object;)Ljava/lang/Object;")
+        (move-result-object v2)
+        (if-eq v0 v2 :same)
+        (:same)
+        (return-void)
+      )
+    )
+  )",
+                                  R"(
+    (method (public static) "LFoo;.id:(Ljava/lang/Object;)Ljava/lang/Object;"
+      (
+        (load-param-object v0)
+        (return-object v0)
+      )
+    )
+  )"});
+  EXPECT_TRUE(is_safe(summaries, "LFoo;.pass:(Ljava/lang/Object;)V", 0));
+}
+
+class OptimizeEnumsAllocationSourceBlocksTest
+    : public OptimizeEnumsTest,
+      public ::testing::WithParamInterface<bool> {};
+
+INSTANTIATE_TEST_SUITE_P(SourceBlockFixes,
+                         OptimizeEnumsAllocationSourceBlocksTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Disabled" : "Enabled";
+                         });
+
+// Boxing `Outer`, whose field `d` gets a computed value, keeps `d` in an array
+// that a new entry block of `<clinit>` allocates. That block runs exactly when
+// the old entry block starts, so it gets that block's counts.
+//
+//   enum Outer {
+//     A(Helper.compute());
+//     final double d;
+//     Outer(double d) { this.d = d; }
+//   }
+TEST_P(OptimizeEnumsAllocationSourceBlocksTest,
+       storedFieldArraysAllocationGetsClinitEntryCounts) {
+  const auto previous = g_redex->disable_violation_fixes;
+  ScopeGuard restore{
+      [previous]() { g_redex->disable_violation_fixes = previous; }};
+  g_redex->disable_violation_fixes = GetParam();
+  auto store = create_enum_store();
+  add_helper(store, "D", "(const-wide v0 1) (return-wide v0)");
+  build_outer(store, "LOuter;.d:D", R"(
+    (method (private constructor) "LOuter;.<init>:(Ljava/lang/String;ID)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (load-param-wide v3)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (iput-wide v3 v0 "LOuter;.d:D")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      ((.src_block "LOuter;.<clinit>:()V" 0 (1.0 100.0))
+       (invoke-static () "LHelper;.compute:()D")
+       (move-result-wide v6)
+       (const-string "A")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-direct (v3 v1 v2 v6) "LOuter;.<init>:(Ljava/lang/String;ID)V")
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const v4 1)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.read:()D"
+      ((sget-object "LOuter;.A:LOuter;")
+       (move-result-pseudo-object v0)
+       (iget-wide v0 "LOuter;.d:D")
+       (move-result-pseudo-wide v0)
+       (return-wide v0)))
+  )");
+  auto* outer = type_class(DexType::get_type("LOuter;"));
+  bool inspected = false;
+  run_optimize_enums(
+      std::move(store), pass_option("box_enums_with_computed_fields", true),
+      [&]() {
+        inspected = true;
+        ASSERT_EQ(outer->get_super_class(), type::java_lang_Object());
+        ASSERT_NE(outer->get_clinit(), nullptr);
+        auto& cfg = outer->get_clinit()->get_code()->cfg();
+        ASSERT_THAT(outer_sfield_types(), Contains("[D"));
+        ASSERT_GT(cfg.blocks().size(), 1u);
+        for (auto* block : cfg.blocks()) {
+          auto* sb = source_blocks::get_first_source_block(block);
+          if (block == cfg.entry_block() && GetParam()) {
+            EXPECT_EQ(sb, nullptr) << show(cfg);
+            continue;
+          }
+          ASSERT_NE(sb, nullptr)
+              << "B" << block->id() << " has no source block:\n"
+              << show(cfg);
+          ASSERT_EQ(sb->vals_size, 1u);
+          EXPECT_EQ(sb->get_at(0), SourceBlock::Val(1, 100)) << show(cfg);
+        }
+      });
+  EXPECT_TRUE(inspected);
+}
+
+// Adds at the start of `block` the source block that profiling would put
+// there, with the one value `val`.
+void add_source_block(const DexMethod* method,
+                      cfg::Block* block,
+                      SourceBlock::Val val) {
+  block->insert_before(
+      block->get_first_insn(),
+      std::make_unique<SourceBlock>(DexString::make_string(show(method)), 0,
+                                    std::vector<SourceBlock::Val>{val}));
+}
+
+enum class ValuesCallSiteProfile { LargeFirst, LargeLast, Absent };
+
+class OptimizeEnumsUtilsSourceBlocksTest
+    : public OptimizeEnumsTest,
+      public ::testing::WithParamInterface<
+          std::tuple<bool, ValuesCallSiteProfile>> {};
+
+INSTANTIATE_TEST_SUITE_P(
+    SourceBlockFixes,
+    OptimizeEnumsUtilsSourceBlocksTest,
+    ::testing::Combine(::testing::Bool(),
+                       ::testing::Values(ValuesCallSiteProfile::LargeFirst,
+                                         ValuesCallSiteProfile::LargeLast,
+                                         ValuesCallSiteProfile::Absent)),
+    [](const auto& info) {
+      const auto profile = std::get<1>(info.param);
+      const char* suffix =
+          profile == ValuesCallSiteProfile::Absent       ? "NoCallSiteProfile"
+          : profile == ValuesCallSiteProfile::LargeFirst ? "LargeFirst"
+                                                         : "LargeLast";
+      return std::string(std::get<0>(info.param) ? "Disabled" : "Enabled") +
+             suffix;
+    });
+
+// `$EnumUtils.values(I)` replaces every call of a boxed enum's `values()` and
+// runs once for each time one of those calls runs: each of its blocks adds up
+// the calls' counts and takes the largest of their appearance percentages. A
+// holder's `<clinit>` runs at most once, when code first reads one of its
+// values: it gets the largest counts among the first source blocks of the
+// `<clinit>`s of the boxed enums that use them.
+//
+// Three calls exercise a count of 2^24 plus two counts of 1. Adding the large
+// count first can round away both small counts; the result must be the same
+// regardless of which call site has the large count. Without source blocks
+// at any call site, values(I) gets none even when the app has profile data.
+TEST_P(OptimizeEnumsUtilsSourceBlocksTest, enumUtilsMethodsGetSourceBlocks) {
+  const auto [disable_violation_fixes, profile] = GetParam();
+  const auto previous = g_redex->disable_violation_fixes;
+  ScopeGuard restore{
+      [previous]() { g_redex->disable_violation_fixes = previous; }};
+  g_redex->disable_violation_fixes = disable_violation_fixes;
+  g_redex->set_sb_interaction_index({{"ColdStart", 0}});
+  const bool has_profile = profile != ValuesCallSiteProfile::Absent;
+  const bool large_first = profile == ValuesCallSiteProfile::LargeFirst;
+  auto store = create_enum_store();
+  auto* bar = type_class(DexType::get_type("LBar;"));
+  auto* values = assembler::method_from_string(R"(
+    (method (public static) "LBar;.values:()[LBar;"
+      (
+        (sget-object "LBar;.$VALUES:[LBar;")
+        (move-result-pseudo-object v0)
+        (invoke-virtual (v0) "[LBar;.clone:()Ljava/lang/Object;")
+        (move-result-object v0)
+        (check-cast v0 "[LBar;")
+        (move-result-pseudo-object v0)
+        (return-object v0)
+      )
+    )
+  )");
+  bar->add_method(values);
+  values->get_code()->build_cfg();
+  auto* bar_clinit = bar->get_clinit();
+  add_source_block(bar_clinit, bar_clinit->get_code()->cfg().entry_block(),
+                   SourceBlock::Val(1, 100));
+
+  ClassCreator uc(DexType::make_type("LUser;"));
+  uc.set_super(type::java_lang_Object());
+  uc.set_access(ACC_PUBLIC);
+  constexpr float large_count = 16'777'216.0f;
+  for (const auto& [name, val] : {
+           std::pair{"a", SourceBlock::Val(large_first ? large_count : 1, 50)},
+           std::pair{"b", SourceBlock::Val(1, 40)},
+           std::pair{"c", SourceBlock::Val(large_first ? 1 : large_count, 30)},
+       }) {
+    auto* method = assembler::method_from_string(
+        std::string("(method (public static) \"LUser;.") + name + R"(:()I"
+      (
+        (invoke-static () "LBar;.values:()[LBar;")
+        (move-result-object v0)
+        (array-length v0)
+        (move-result-pseudo v1)
+        (return v1)
+      )
+    ))");
+    uc.add_method(method);
+    method->get_code()->build_cfg();
+    if (has_profile) {
+      add_source_block(method, method->get_code()->cfg().entry_block(), val);
+    }
+  }
+  auto* user = uc.create();
+  store.add_classes({user});
+
+  run_optimize_enums(std::move(store));
+
+  ASSERT_EQ(bar->get_super_class(), type::java_lang_Object());
+  auto* holder = type_class(DexType::get_type("Lredex/$EnumUtils;"));
+  ASSERT_NE(holder, nullptr);
+  auto* utils_values =
+      holder->find_method_from_simple_deobfuscated_name("values");
+  ASSERT_NE(utils_values, nullptr);
+  ASSERT_NE(holder->get_clinit(), nullptr);
+  ASSERT_EQ(user->get_dmethods().size(), 3u);
+  for (auto* caller : user->get_dmethods()) {
+    bool calls_utils_values = false;
+    for (const auto& mie : InstructionIterable(caller->get_code())) {
+      calls_utils_values |= mie.insn->opcode() == OPCODE_INVOKE_STATIC &&
+                            mie.insn->get_method() == utils_values;
+    }
+    EXPECT_TRUE(calls_utils_values) << show(caller);
+  }
+  for (const auto& [method, expected] :
+       {std::pair{utils_values, SourceBlock::Val(large_count + 2, 50)},
+        std::pair{holder->get_clinit(), SourceBlock::Val(1, 100)}}) {
+    cfg::ScopedCFG cfg(method->get_code());
+    for (auto* block : cfg->blocks()) {
+      auto* sb = source_blocks::get_first_source_block(block);
+      if (disable_violation_fixes || (method == utils_values && !has_profile)) {
+        EXPECT_EQ(sb, nullptr) << show(method) << '\n' << show(*cfg);
+        continue;
+      }
+      ASSERT_NE(sb, nullptr) << "B" << block->id() << " of " << show(method)
+                             << " has no source block:\n"
+                             << show(*cfg);
+      EXPECT_EQ(sb->id, SourceBlock::kSyntheticId);
+      ASSERT_EQ(sb->vals_size, 1u);
+      EXPECT_EQ(sb->get_at(0), expected) << show(*cfg);
+    }
+  }
+}
+
+// A boxed enum whose field values OptimizeEnums keeps in arrays gets a new
+// first block in its `<clinit>`; the holder's `<clinit>` still takes the counts
+// the enum's `<clinit>` had before the pass added that block.
+TEST_F(OptimizeEnumsTest, holderClinitGetsCountsOfEnumWithStoredFields) {
+  auto store = create_enum_store();
+  add_helper(store, "D", "(const-wide v0 1) (return-wide v0)");
+  build_outer(store, "LOuter;.d:D", R"(
+    (method (private constructor) "LOuter;.<init>:(Ljava/lang/String;ID)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (load-param-wide v3)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (iput-wide v3 v0 "LOuter;.d:D")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      ((.src_block "LOuter;.<clinit>:()V" 0 (1.0 100.0))
+       (invoke-static () "LHelper;.compute:()D")
+       (move-result-wide v6)
+       (const-string "A")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-direct (v3 v1 v2 v6) "LOuter;.<init>:(Ljava/lang/String;ID)V")
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const v4 1)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.read:()D"
+      ((sget-object "LOuter;.A:LOuter;")
+       (move-result-pseudo-object v0)
+       (iget-wide v0 "LOuter;.d:D")
+       (move-result-pseudo-wide v0)
+       (return-wide v0)))
+  )");
+
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_computed_fields", true));
+
+  ASSERT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Object());
+  auto* holder = type_class(DexType::get_type("Lredex/$EnumUtils;"));
+  ASSERT_NE(holder, nullptr);
+  ASSERT_NE(holder->get_clinit(), nullptr);
+  cfg::ScopedCFG cfg(holder->get_clinit()->get_code());
+  for (auto* block : cfg->blocks()) {
+    auto* sb = source_blocks::get_first_source_block(block);
+    ASSERT_NE(sb, nullptr) << "B" << block->id() << " has no source block:\n"
+                           << show(*cfg);
+    ASSERT_EQ(sb->vals_size, 1u);
+    EXPECT_EQ(sb->get_at(0), SourceBlock::Val(1, 100)) << show(*cfg);
+  }
 }

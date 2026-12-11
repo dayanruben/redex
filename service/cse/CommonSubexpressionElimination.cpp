@@ -41,6 +41,7 @@
  *   it (store-to-load forwarding), except for aput-object, and for fields of
  *   an array type whose merges ART's verifier may give a type the field's
  *   users reject (see get_equivalent_put_value).
+ *   Relies on L20: a narrow field or element holds the int stored to it.
  * - There is no proper notion of phi-nodes at this time. Instead, conflicting
  *   information in the register-to-values and values'-first-definitions envs
  *   simply merge to top. Similarly, (memory) barriers are realized by setting
@@ -72,8 +73,10 @@
 #include "IRCode.h"
 #include "IRInstruction.h"
 #include "ReachableClasses.h"
+#include "RedexContext.h"
 #include "Resolver.h"
 #include "Show.h"
+#include "SourceBlocks.h"
 #include "Trace.h"
 #include "TypeInference.h"
 #include "TypeUtil.h"
@@ -311,6 +314,7 @@ class Analyzer final : public BaseEdgeAwareIRAnalyzer<CseEnvironment> {
     }
 
     // Prune those which are final fields that cannot get mutated in our context
+    // Relies on L11: put handles write no final field.
     unordered_erase_if(read_location_counts, [&](auto& p) {
       auto location = p.first;
       // If we are reading a final field...
@@ -1112,8 +1116,8 @@ SharedState::SharedState(
   // accessed (read or written) by user code, and they will not invoke user
   // code. The exception is class initialization: `Class.forName` and
   // `Enum.valueOf` can run a static initializer, and CSE may reuse a value read
-  // before such a call even if that initializer changes it (see "Static
-  // initializer timing and order" in
+  // before such a call even if that initializer changes it, relying on L02
+  // (see "Static initializer timing and order" in
   // website/docs/fb/redex_team_internal/redex_introduction/decided_non_bugs.md).
   //
   // The list of methods is not exhaustive; it was derived by observing the most
@@ -1408,8 +1412,7 @@ bool SharedState::may_be_barrier(const IRInstruction* insn,
     // (const-class, check-cast, instance-of, new-array) or may throw. Resolving
     // a type may run an app-defined ClassLoader's loadClass or findClass; Redex
     // assumes that code writes no field the app reads and does not synchronize
-    // with app threads. website/docs/fb/faq/specbreaker.md is the source of
-    // truth for this assumption ("Class loading runs no app code").
+    // with app threads. Relies on L12: such loading is unobservable.
     return false;
   }
 }
@@ -1763,6 +1766,9 @@ static std::pair<IROpcode, std::optional<int64_t>> get_move_or_const_literal(
 
 bool CommonSubexpressionElimination::patch(bool runtime_assertions) {
   if (!m_dead_edges.empty()) {
+    if (g_redex->preserve_count_integrity) {
+      source_blocks::apportion::move_counts_of_deleted_edges(m_dead_edges, {});
+    }
     m_cfg.delete_edges(m_dead_edges.begin(), m_dead_edges.end());
     m_stats.instructions_eliminated += m_cfg.remove_unreachable_blocks().first;
     m_stats.branches_eliminated += m_dead_edges.size();

@@ -585,6 +585,10 @@ Block* Block::goes_to_only_edge() const {
   return nullptr;
 }
 
+bool Block::is_uniquely_reached_via_pred() const {
+  return preds().size() == 1 && this != m_parent->entry_block();
+}
+
 bool Block::cannot_throw() const {
   for (const auto& mie : ir_list::ConstInstructionIterable(this)) {
     if (opcode::can_throw(mie.insn->opcode())) {
@@ -2823,11 +2827,20 @@ Block* ControlFlowGraph::split_block_before(Block* old_block,
   // likely end up being illegal.
   always_assert(raw_it == old_block->end() || raw_it->type != MFLOW_OPCODE ||
                 !opcode::is_move_result_any(raw_it->insn->opcode()));
+  always_assert_log(
+      old_block != m_entry_block ||
+          std::none_of(raw_it, old_block->end(),
+                       [](const MethodItemEntry& mie) {
+                         return mie.type == MFLOW_OPCODE &&
+                                opcode::is_a_load_param(mie.insn->opcode());
+                       }),
+      "Cannot split the entry block before one of its load-param "
+      "instructions");
 
   // new_block will be the predecessor.
   Block* new_block = create_block();
 
-  // move the rest of the instructions after the split point into the new block
+  // move the instructions before the split point into the new block
   new_block->m_entries.splice_selection(
       new_block->begin(), old_block->m_entries, old_block->begin(), raw_it);
 
@@ -2850,6 +2863,11 @@ Block* ControlFlowGraph::split_block_before(Block* old_block,
 
   // connect the halves of the block we just split up
   add_edge(new_block, old_block, EDGE_GOTO);
+
+  // The method's first instructions are now in new_block.
+  if (m_entry_block == old_block) {
+    m_entry_block = new_block;
+  }
   return new_block;
 }
 
@@ -3203,6 +3221,17 @@ bool ControlFlowGraph::insert_after(const InstructionIterator& position,
   return insert_after(position, insns.begin(), insns.end());
 }
 
+bool ControlFlowGraph::violation_fixes_disabled() {
+  return g_redex->disable_violation_fixes;
+}
+
+bool ControlFlowGraph::needs_source_block_at(Block* b,
+                                             const IRList::iterator& pos,
+                                             const IRInstruction* replaced) {
+  return g_redex->disable_violation_fixes ||
+         source_blocks::first_uncovered_insn(b, pos, replaced).has_value();
+}
+
 void ControlFlowGraph::copy_source_blocks_after_inserted_throws(
     Block* b,
     const IRList::iterator& first,
@@ -3218,9 +3247,41 @@ void ControlFlowGraph::copy_source_blocks_after_inserted_throws(
   auto is_source_block_or_segment_end = [&](const MethodItemEntry& mie) {
     return mie.type == MFLOW_SOURCE_BLOCK || is_segment_end(mie);
   };
-  for (auto it = first; it != last; ++it) {
+  auto is_opcode = [](const MethodItemEntry& mie) {
+    return mie.type == MFLOW_OPCODE;
+  };
+  // A move-result inserted on its own completes the instruction before it,
+  // which an earlier call inserted without a copy after it.
+  auto start = first;
+  if (auto first_insn = std::find_if(first, last, is_opcode);
+      first_insn != last &&
+      opcode::is_move_result_any(first_insn->insn->opcode())) {
+    auto prev_insn =
+        std::find_if(IRList::reverse_iterator(first), b->rend(), is_opcode);
+    if (prev_insn != b->rend() &&
+        opcode::may_throw(prev_insn->insn->opcode())) {
+      start = std::prev(prev_insn.base());
+    }
+  }
+  for (auto it = start; it != last; ++it) {
     if (it->type != MFLOW_OPCODE || !opcode::may_throw(it->insn->opcode())) {
       continue;
+    }
+    if (auto prev = std::find_if(IRList::reverse_iterator(it), b->rend(),
+                                 is_source_block_or_segment_end);
+        prev == b->rend() || prev->type != MFLOW_SOURCE_BLOCK) {
+      // The instruction ends a segment without a source block. When the
+      // segment it was inserted into has its source block after the inserted
+      // code, the code up to the instruction takes a copy of it.
+      auto later = std::find_if(last, b->end(), [](const MethodItemEntry& mie) {
+        return mie.type == MFLOW_SOURCE_BLOCK ||
+               (mie.type == MFLOW_OPCODE &&
+                opcode::may_throw(mie.insn->opcode()));
+      });
+      if (later != b->end() && later->type == MFLOW_SOURCE_BLOCK) {
+        b->m_entries.insert_before(
+            it, source_blocks::clone_as_synthetic(later->src_block.get()));
+      }
     }
     auto* insn = it->insn;
     // The segment after the instruction starts after its move-result.
@@ -3256,18 +3317,103 @@ void ControlFlowGraph::copy_source_blocks_after_inserted_throws(
                                      prev->src_block->get_last_in_chain()));
     }
   }
+  copy_source_block_before_inserted_code(b, first, last, replaced);
+}
+
+void ControlFlowGraph::copy_source_block_before_inserted_code(
+    Block* b,
+    const IRList::iterator& first,
+    const IRList::iterator& last,
+    const IRInstruction* replaced) {
+  auto is_segment_end = [replaced](const MethodItemEntry& mie) {
+    return mie.type == MFLOW_OPCODE && mie.insn != replaced &&
+           opcode::may_throw(mie.insn->opcode());
+  };
+  auto is_source_block_or_segment_end = [&](const MethodItemEntry& mie) {
+    return mie.type == MFLOW_SOURCE_BLOCK || is_segment_end(mie);
+  };
+  auto is_opcode = [](const MethodItemEntry& mie) {
+    return mie.type == MFLOW_OPCODE;
+  };
+  // Only code that may not throw and is not a move-result: the loop above
+  // covers what follows an inserted instruction that may throw.
+  bool has_code = false;
+  for (auto it = first; it != last; ++it) {
+    if (it->type != MFLOW_OPCODE) {
+      continue;
+    }
+    if (opcode::may_throw(it->insn->opcode())) {
+      return;
+    }
+    has_code = has_code || !opcode::is_move_result_any(it->insn->opcode());
+  }
+  if (!has_code) {
+    return;
+  }
+  // The inserted code lands in a segment that starts after an instruction that
+  // may throw, `segment_end`, and has no source block.
+  auto before = std::find_if(IRList::reverse_iterator(first), b->rend(),
+                             is_source_block_or_segment_end);
+  if (before == b->rend() || before->type == MFLOW_SOURCE_BLOCK) {
+    return;
+  }
+  auto after = std::find_if(last, b->end(), is_source_block_or_segment_end);
+  if (after != b->end() && after->type == MFLOW_SOURCE_BLOCK) {
+    return;
+  }
+  auto segment_end = std::prev(before.base());
+  auto prev = std::find_if(IRList::reverse_iterator(segment_end), b->rend(),
+                           is_source_block_or_segment_end);
+  if (prev == b->rend() || prev->type != MFLOW_SOURCE_BLOCK) {
+    return;
+  }
+  // The segment starts after the instruction's move-result.
+  auto segment = std::next(segment_end);
+  auto next_insn = std::find_if(segment, b->end(), is_opcode);
+  if (next_insn != b->end() &&
+      opcode::is_move_result_any(next_insn->insn->opcode())) {
+    segment = std::next(next_insn);
+  }
+  b->m_entries.insert_before(
+      segment,
+      source_blocks::clone_as_synthetic(prev->src_block->get_last_in_chain()));
 }
 
 void ControlFlowGraph::insert_after_param_loads(
     const std::vector<IRInstruction*>& insns) {
+  if (insns.empty()) {
+    return;
+  }
   auto* block = entry_block();
   auto last_param_loading_it = block->get_last_param_loading_insn();
-  if (last_param_loading_it == block->end()) {
-    block->push_front(insns);
-  } else {
-    insert_after(block->to_cfg_instruction_iterator(last_param_loading_it),
-                 insns);
+  if (g_redex->disable_violation_fixes) {
+    // As before: no copy of the entry source block, and without parameters,
+    // the code goes after the first statement's position and source block.
+    if (last_param_loading_it == block->end()) {
+      block->push_front(insns);
+    } else {
+      insert_after(block->to_cfg_instruction_iterator(last_param_loading_it),
+                   insns);
+    }
+    return;
   }
+  const auto pos = last_param_loading_it == block->end()
+                       ? block->begin()
+                       : std::next(last_param_loading_it);
+  std::vector<InsertVariant> entries;
+  entries.reserve(insns.size() + 1);
+  // A source block ahead of the parameter loads already covers the inserted
+  // code; otherwise the copy comes from the one that covers the first
+  // instruction.
+  if (source_blocks::get_last_source_block_before(block, pos) == nullptr) {
+    auto* sb = source_blocks::get_last_source_block_before(
+        block, block->get_first_non_param_loading_insn());
+    if (sb != nullptr) {
+      entries.emplace_back(source_blocks::clone_as_synthetic(sb));
+    }
+  }
+  entries.insert(entries.end(), insns.begin(), insns.end());
+  insert_before_entry(block, pos, entries.begin(), entries.end());
 }
 
 bool ControlFlowGraph::push_front(Block* b,

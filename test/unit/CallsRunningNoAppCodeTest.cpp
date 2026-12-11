@@ -197,10 +197,10 @@ class CallsRunningNoAppCodeTest : public RedexTest {
   Scope m_scope;
 };
 
-// Every method of a class that is not part of the app is assumed to run no
-// app code, also one that may, such as `System.loadLibrary`, which runs the
-// loaded native library's `JNI_OnLoad`. A method of the app runs app code, a
-// native one included.
+// Exercises L02: a static call of a method of a class that is not part of the
+// app is assumed to run no app code, even `System.loadLibrary`, which runs the
+// loaded native library's `JNI_OnLoad`. A static call of a method of the app
+// runs app code, a native one included.
 TEST_F(CallsRunningNoAppCodeTest, staticCallRunsNoAppCodeOnlyOutsideTheApp) {
   EXPECT_TRUE(runs_no_app_code(OPCODE_INVOKE_STATIC,
                                "Ljava/lang/System;.currentTimeMillis:()J",
@@ -316,15 +316,15 @@ TEST_F(CallsRunningNoAppCodeTest,
 
 // A `Writer` may be a `Log`, whose superclass `BufferedWriter` is missing
 // from the input, so the override graph cannot link `Log.flush` to
-// `Writer.flush` (liberty "Types missing from the input").
+// `Writer.flush`; L10 lets a class missing from the input extend `Writer`.
 TEST_F(CallsRunningNoAppCodeTest,
        virtualCallMayRunMethodOfClassWithMissingSupertype) {
   EXPECT_FALSE(runs_no_app_code(OPCODE_INVOKE_VIRTUAL,
                                 "Ljava/io/Writer;.flush:()V", m_flush));
 }
 
-// A call that invokes a method handle runs the handle's target (liberty
-// "Method handles"), even where nothing can override the callee: here
+// Exercises L11: a call that invokes a method handle runs
+// the handle's target, even where nothing can override the callee: here
 // `invokeWithArguments` is final, also when the call names a subclass of
 // `MethodHandle`, and `invokeExact` is signature-polymorphic.
 TEST_F(CallsRunningNoAppCodeTest, methodHandleInvocationMayRunAppCode) {

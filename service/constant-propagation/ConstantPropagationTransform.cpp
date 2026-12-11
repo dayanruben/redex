@@ -151,6 +151,8 @@ bool Transform::replace_with_const(const ConstantEnvironment& env,
 /*
  * Materializing a constant into the dest of a move-result(-pseudo) replaces --
  * and therefore deletes -- the primary instruction.
+ * Relies on L05: this may drop the primary's unchecked exception, such as an
+ * iget's NullPointerException on null; a check-cast that may fail is kept.
  */
 bool Transform::replace_primary_with_const(
     const ConstantValue& value,
@@ -446,6 +448,8 @@ bool Transform::eliminate_redundant_put(
       TRACE(FINALINLINE, 2, "%s has %s", SHOW(field), SHOW(existing_val));
       // This field must already hold this value. We don't need to write to it
       // again.
+      // Relies on L05: removing an iput on a null receiver drops its
+      // NullPointerException.
       m_mutation->remove(cfg_it);
       ++m_stats.redundant_puts_removed;
       return true;
@@ -1237,134 +1241,6 @@ void Transform::eliminate_dead_branch(
   }
 }
 
-namespace {
-
-// Blocks reachable from `starts` over normal and exception edges
-UnorderedSet<cfg::Block*> reachable_from(
-    const std::vector<cfg::Block*>& starts) {
-  UnorderedSet<cfg::Block*> seen;
-  std::vector<cfg::Block*> work;
-  for (auto* b : starts) {
-    if (seen.insert(b).second) {
-      work.push_back(b);
-    }
-  }
-  while (!work.empty()) {
-    auto* b = work.back();
-    work.pop_back();
-    for (auto* e : b->succs()) {
-      if (e->type() != cfg::EDGE_GHOST && seen.insert(e->target()).second) {
-        work.push_back(e->target());
-      }
-    }
-  }
-  return seen;
-}
-
-/*
- * With counts, a branch's deleted edges carried part of its count: the
- * profile has some executions take them, while the analysis proved that none
- * can. After the deletion every execution of the branch goes to its one
- * remaining successor, so that successor, and every block whose inflow comes
- * only from it until the paths of the deleted edges rejoin, is scaled up to
- * receive the branch's whole count. Blocks the deleted edges reach keep their
- * counts, which already include that flow. Scaling raises no block above the
- * branch's count: every execution of the region enters it through the branch,
- * so a block that already reads that much already counts the executions that
- * move, although its count disagrees with the lower one of the successor.
- */
-void move_counts_of_deleted_edges(
-    const std::vector<cfg::Edge*>& deletes,
-    const std::vector<std::tuple<cfg::Block*, cfg::Block*, cfg::EdgeType>>&
-        adds) {
-  UnorderedSet<cfg::Edge*> deleted(deletes.begin(), deletes.end());
-  UnorderedSet<cfg::Block*> visited;
-  for (auto* deleted_edge : deletes) {
-    auto* branch = deleted_edge->src();
-    if (!visited.insert(branch).second) {
-      continue;
-    }
-    cfg::Block* kept = nullptr;
-    bool one_kept = true;
-    std::vector<cfg::Block*> dead_targets;
-    auto keep = [&](cfg::Block* target) {
-      one_kept &= kept == nullptr || kept == target;
-      kept = target;
-    };
-    for (auto* e : branch->succs()) {
-      if (e->type() == cfg::EDGE_GOTO || e->type() == cfg::EDGE_BRANCH) {
-        if (deleted.contains(e)) {
-          dead_targets.push_back(e->target());
-        } else {
-          keep(e->target());
-        }
-      }
-    }
-    for (const auto& [src, target, type] : adds) {
-      if (src == branch) {
-        keep(target);
-      }
-    }
-    if (!one_kept || kept == nullptr ||
-        std::find(dead_targets.begin(), dead_targets.end(), kept) !=
-            dead_targets.end()) {
-      continue;
-    }
-    auto* branch_sb = source_blocks::get_last_source_block(branch);
-    auto* kept_sb = source_blocks::get_first_source_block(kept);
-    if (branch_sb == nullptr || kept_sb == nullptr ||
-        std::any_of(kept->preds().begin(), kept->preds().end(),
-                    [&](auto* e) { return e->src() != branch; })) {
-      continue;
-    }
-    std::vector<double> factors(kept_sb->vals_size, 1.0);
-    std::vector<double> branch_vals(kept_sb->vals_size, 0.0);
-    bool any_factor = false;
-    for (size_t i = 0; i < factors.size(); ++i) {
-      auto branch_val = branch_sb->get_val(i);
-      auto kept_val = kept_sb->get_val(i);
-      if (branch_val && kept_val && *kept_val > 0 && *branch_val > *kept_val) {
-        factors[i] = static_cast<double>(*branch_val) / *kept_val;
-        branch_vals[i] = *branch_val;
-        any_factor = true;
-      }
-    }
-    if (!any_factor) {
-      continue;
-    }
-    // The blocks reachable from `kept` but from no deleted edge, minus those
-    // with inflow from elsewhere, until nothing changes
-    auto rejoined = reachable_from(dead_targets);
-    auto region = reachable_from({kept});
-    unordered_erase_if(region, [&](auto* b) { return rejoined.contains(b); });
-    for (bool changed = true; changed;) {
-      changed =
-          unordered_erase_if(region, [&](auto* b) {
-            return b != kept && std::any_of(b->preds().begin(),
-                                            b->preds().end(), [&](auto* e) {
-                                              return !region.contains(e->src());
-                                            });
-          }) != 0;
-    }
-    for (auto* b : UnorderedIterable(region)) {
-      source_blocks::foreach_source_block(b, [&](auto* sb) {
-        for (size_t i = 0; i < factors.size(); ++i) {
-          const auto val = sb->get_val(i);
-          if (factors[i] == 1.0 || !val || *val <= 0.0f) {
-            continue;
-          }
-          const double scaled =
-              std::min(*val * factors[i],
-                       std::max(static_cast<double>(*val), branch_vals[i]));
-          source_blocks::apportion::scale_val(sb, i, scaled / *val);
-        }
-      });
-    }
-  }
-}
-
-} // namespace
-
 bool Transform::replace_with_throw(
     const ConstantEnvironment& env,
     const cfg::InstructionIterator& cfg_it,
@@ -1400,7 +1276,8 @@ bool Transform::replace_with_throw(
 
 void Transform::apply_changes(cfg::ControlFlowGraph& cfg) {
   if (g_redex->preserve_count_integrity && !m_edge_deletes.empty()) {
-    move_counts_of_deleted_edges(m_edge_deletes, m_edge_adds);
+    source_blocks::apportion::move_counts_of_deleted_edges(m_edge_deletes,
+                                                           m_edge_adds);
   }
   if (!m_edge_adds.empty()) {
     for (auto& t : m_edge_adds) {
@@ -1498,6 +1375,43 @@ void Transform::legacy_apply_constants_and_prune_unreachable(
   m_mutation = nullptr;
   cfg.simplify();
 }
+
+namespace {
+
+// The executions in interaction `i` that `src` sends into its successor `b`:
+// `src`'s outflow (its last SourceBlock, `src_sb`), less the count of each
+// other successor that only `src` reaches, which is exactly what `src` sends
+// there. Clamped to [0, outflow], so counts that disagree never make it
+// negative
+double flow_into(const cfg::Block* src,
+                 const SourceBlock* src_sb,
+                 const cfg::Block* b,
+                 size_t i) {
+  const double out = src_sb->get_val(i).value_or(0.0f);
+  if (out <= 0.0) {
+    return out;
+  }
+  double elsewhere = 0.0;
+  UnorderedSet<const cfg::Block*> seen;
+  for (const cfg::Edge* se : src->succs()) {
+    if (se->type() != cfg::EDGE_GOTO && se->type() != cfg::EDGE_BRANCH) {
+      continue;
+    }
+    const auto* s = se->target();
+    if (s == b || !seen.insert(s).second) {
+      continue;
+    }
+    const auto* ssb = source_blocks::get_first_source_block(s);
+    if (ssb != nullptr &&
+        std::all_of(s->preds().begin(), s->preds().end(),
+                    [src](const cfg::Edge* pe) { return pe->src() == src; })) {
+      elsewhere += ssb->get_val(i).value_or(0.0f);
+    }
+  }
+  return std::clamp(out - elsewhere, 0.0, out);
+}
+
+} // namespace
 
 void Transform::forward_targets(
     const intraprocedural::FixpointIterator& intra_cp,
@@ -1667,24 +1581,56 @@ void Transform::forward_targets(
     // fraction: a later block with additional predecessors loses the same
     // executions but a smaller share of its own count.
     //
-    // Estimate, not exact: `share_of` divides `block`'s outflow by the target's
-    // predecessor total, and `block` may send only part of its flow here, so
-    // this can over-shed. It cannot go negative -- shares are clamped to [0,1].
+    // The head loses its count in proportion to what this edge brings it
+    // among what all its predecessors, each counted once, send into it (see
+    // `flow_into`). Estimate, not exact: what a predecessor sends is only
+    // known exactly when each of its other successors is reached only from it,
+    // so this can over-shed. It cannot go negative -- shares are in [0,1].
     const bool preserve_counts = g_redex->preserve_count_integrity;
     std::vector<double> departed_abs;
     if (preserve_counts && !unconditional_targets.empty()) {
       auto* head = unconditional_targets.front().target;
       auto* head_sb = source_blocks::get_first_source_block(head);
       const size_t n_slots = head_sb != nullptr ? head_sb->vals_size : 0;
-      const auto pred_total =
-          source_blocks::apportion::predecessor_totals(head, n_slots);
+      std::vector<double> inflow(n_slots, 0.0);
+      // Negative where `block` has no SourceBlock: no count evidence. A block
+      // with several edges into the head sends each an equal part
+      std::vector<double> from_edge(n_slots, -1.0);
+      const auto edges_from_block = std::count_if(
+          head->preds().begin(), head->preds().end(),
+          [&](const cfg::Edge* pe) { return pe->src() == block; });
+      UnorderedSet<const cfg::Block*> preds;
+      for (const cfg::Edge* pe : head->preds()) {
+        const auto* pred = pe->src();
+        const auto* pred_sb = source_blocks::get_last_source_block(pred);
+        if (!preds.insert(pred).second || pred_sb == nullptr) {
+          continue;
+        }
+        for (size_t i = 0; i < n_slots; ++i) {
+          const double flow = flow_into(pred, pred_sb, head, i);
+          inflow[i] += flow;
+          if (pred == block) {
+            from_edge[i] = flow / static_cast<double>(edges_from_block);
+          }
+        }
+      }
+      // The entry block also runs once per call of the method, an inflow that
+      // no edge carries: at least its own count comes in, as
+      // `apportion::predecessor_totals` counts it
+      if (head == cfg.entry_block()) {
+        for (size_t i = 0; i < n_slots; ++i) {
+          inflow[i] =
+              std::max(inflow[i],
+                       static_cast<double>(head_sb->get_val(i).value_or(0.0f)));
+        }
+      }
       departed_abs.reserve(n_slots);
       for (size_t i = 0; i < n_slots; ++i) {
-        const double share =
-            source_blocks::apportion::share_of(pred_total, block, i);
-        // A negative share means no count evidence for this slot: shed nothing.
-        departed_abs.push_back(
-            share < 0.0 ? 0.0 : head_sb->get_val(i).value_or(0.0f) * share);
+        // No count evidence for this slot: shed nothing
+        departed_abs.push_back(from_edge[i] < 0.0 || inflow[i] <= 0.0
+                                   ? 0.0
+                                   : head_sb->get_val(i).value_or(0.0f) *
+                                         from_edge[i] / inflow[i]);
       }
     }
 

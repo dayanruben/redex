@@ -325,6 +325,7 @@ UnorderedSet<const DexField*> get_definitely_assigned_ifields(
   walk::parallel::classes(scope, [&](DexClass* cls) {
     if (classes_with_relaxed_invoke_init.count(cls->get_type()) != 0u) {
       // All constructors, if any, of this class may be skipped.
+      // Accounts for L15: a superclass constructor may initialize its objects.
       // TODO: Analyze all new-instance occurrences to see if the fields still
       // get initialized before being used.
       return;
@@ -339,8 +340,9 @@ UnorderedSet<const DexField*> get_definitely_assigned_ifields(
     auto definitely_assigned_ifields = cls->get_ifields();
     // Reflection or native code may create an object of the class without a
     // constructor and set the fields it finds by name, which keep rules mark;
-    // no constructor decides the value of such a field ("Objects created
-    // without a constructor" in website/docs/fb/faq/specbreaker.md).
+    // no constructor decides the value of such a field. The filter drops
+    // every field a keep rule stops Redex from deleting or renaming; for the
+    // others, Redex relies on L18.
     std::erase_if(definitely_assigned_ifields, [&](const auto* f) {
       return !can_delete(f) || !can_rename(f);
     });

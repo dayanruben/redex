@@ -122,19 +122,22 @@ class LocalDce {
 
   // Beyond side effects and live results: an instruction whose result is
   // unused is dead even if it may throw (an `iget` on null, a failing
-  // `check-cast`), a liberty in website/docs/fb/faq/specbreaker.md. An `sget`
-  // of a field marked `rstate.init_class()` is always required. Without
+  // `check-cast`), as L05 allows. An `sget` of a field marked
+  // `rstate.init_class()` is always required. Without
   // InitClassesWithSideEffects, `new-instance` and `sget` are always
   // required too, and so is `invoke-static` unless
   // `ignore_pure_method_init_classes` is set and its method reference is in
   // `pure_methods`; with it, `dce()` replaces a dead `sget`, `new-instance`
   // or `invoke-static` by an `init-class` when `create_init_class_insn`
-  // makes one, and removes it otherwise.
+  // makes one, and removes it otherwise. Removing a dead allocation relies on
+  // L14; removing an unused `const-string` relies on L19.
   bool is_required(const cfg::ControlFlowGraph& cfg,
                    cfg::Block* b,
                    IRInstruction* inst,
                    const boost::dynamic_bitset<>& bliveness);
   bool assumenosideeffects(DexMethodRef* ref, DexMethod* meth);
+  // Relies on L14: moving a new-instance to its constructor
+  // call can delay its allocation failure.
   void normalize_new_instances(cfg::ControlFlowGraph& cfg);
   void prune_init_classes(cfg::ControlFlowGraph& cfg,
                           bool is_static,

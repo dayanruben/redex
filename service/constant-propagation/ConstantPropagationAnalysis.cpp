@@ -355,6 +355,7 @@ bool LocalArrayAnalyzer::analyze_aget(const IRInstruction* insn,
   return true;
 }
 
+// Relies on L20: a narrow element holds the int stored to it.
 bool LocalArrayAnalyzer::analyze_aput(const IRInstruction* insn,
                                       ConstantEnvironment* env) {
   if (insn->opcode() == OPCODE_APUT_OBJECT) {
@@ -1118,8 +1119,10 @@ UnorderedSet<const DexField*> get_clinit_only_written_fields(
   for (const auto* cls : scope) {
     for (const auto* field : cls->get_sfields()) {
       // Like a root field, a field that a method handle names, even a get
-      // handle, is not confined to the <clinit>: code in a class that is not
-      // part of the app may use the handle, as through reflection.
+      // handle, is not confined to the <clinit>.
+      // Accounts for L11: code in a class that is not part of the app may put
+      // a non-final field that any method handle names. Final fields that a
+      // handle names are excluded too, conservatively.
       if (!is_volatile(field) && method_handle_pins.can_delete(field) &&
           written_outside_clinit.count(field) == 0) {
         fields.emplace(field);
@@ -1189,6 +1192,8 @@ const DexMethod* get_clinit_under_init(const ClinitFieldAnalyzerState& state) {
 
 // An sget, sput, new-instance or init-class that may start other class
 // initializers runs them, which may write the tracked fields like a call can.
+// Keeps L22: those writes happen before the <clinit> under analysis finishes,
+// so the fields they may write are forgotten.
 void forget_fields_written_by_started_clinits(
     const ClinitFieldAnalyzerState& state,
     const IRInstruction* insn,
@@ -1218,6 +1223,7 @@ bool ClinitFieldAnalyzer::analyze_sget(const ClinitFieldAnalyzerState& state,
   return false;
 }
 
+// Relies on L20: a narrow field holds the int stored to it.
 bool ClinitFieldAnalyzer::analyze_sput(const ClinitFieldAnalyzerState& state,
                                        const IRInstruction* insn,
                                        ConstantEnvironment* env) {
@@ -1241,9 +1247,9 @@ bool ClinitFieldAnalyzer::analyze_invoke(const ClinitFieldAnalyzerState& state,
   }
   // A call's entry in `invalidated_fields` decides which fields it may change:
   // it counts the class initializers the call may start, and nothing for the
-  // methods of a call that runs no app code (liberty "Static Initializers",
-  // `CallsRunningNoAppCode`). A call without an entry was created after the
-  // entries were computed, as by IPCP's wrapped-primitives rewrite before its
+  // methods of a call that runs no app code (`CallsRunningNoAppCode`),
+  // relying on L02. A call without an entry was created after the entries
+  // were computed, as by IPCP's wrapped-primitives rewrite before its
   // StringBuilder steps re-analyze the class initializer; like
   // `StaticFieldAccessAnalysis`, such a call writes nothing only if it starts
   // no class initializer and runs no app code. An invoke that a transform
@@ -1291,7 +1297,8 @@ bool ClinitFieldAnalyzer::analyze_init_class(
 }
 
 /*
- * An analyzer for sget for when we have a static final field
+ * An analyzer for sget for when we have a static final field.
+ * Relies on L11: no put handle writes it.
  */
 bool StaticFinalFieldAnalyzer::analyze_sget(const IRInstruction* insn,
                                             ConstantEnvironment* env) {
@@ -1571,6 +1578,7 @@ bool ConstructorFieldAnalyzer::analyze_iget(
   return true;
 }
 
+// Relies on L20: a narrow field holds the int stored to it.
 bool ConstructorFieldAnalyzer::analyze_iput(
     const ConstructorFieldAnalyzerState* state,
     const IRInstruction* insn,
@@ -1608,6 +1616,7 @@ bool EnumFieldAnalyzer::analyze_sget(const EnumFieldAnalyzerState&,
   // An enum value is compiled into a static final field of the enum class.
   // Each of these fields contain a unique object, so we can represent them
   // with a SingletonObjectDomain.
+  // Relies on L11: no put handle writes such a field.
   // Note that EnumFieldAnalyzer assumes that it is the only one in a
   // combined chain of Analyzers that creates SingletonObjectDomains of Enum
   // types.
@@ -1656,6 +1665,7 @@ bool BoxedBooleanAnalyzer::analyze_sget(const BoxedBooleanAnalyzerState& state,
   }
   // Boolean.TRUE and Boolean.FALSE each contain a unique object, so we can
   // represent them with a SingletonObjectDomain.
+  // Relies on L11: no put handle writes these fields.
   // Note that BoxedBooleanAnalyzer assumes that it is the only one in a
   // combined chain of Analyzers that creates SingletonObjectDomains of
   // Boolean type.
@@ -1972,6 +1982,8 @@ ImmutableAttributeAnalyzerState::ImmutableAttributeAnalyzerState() {
     auto* getter_method = type::make_unboxing_method_for_type(bti.type);
     if ((valueOf != nullptr) && (getter_method != nullptr) &&
         valueOf->is_def() && getter_method->is_def()) {
+      // Relies on L11: no put handle changes the final field
+      // that the unboxing method reads.
       add_initializer(valueOf->as_def(), getter_method->as_def())
           .set_src_id_of_attr(0)
           .set_obj_to_dest();
@@ -2049,6 +2061,8 @@ bool ImmutableAttributeAnalyzerState::compute_may_be_initialized_type(
   return false;
 }
 
+// Relies on L20: a narrow field holds the int passed to the constructor or
+// factory method that initialized its object.
 bool ImmutableAttributeAnalyzer::analyze_iget(
     const ImmutableAttributeAnalyzerState* state,
     const IRInstruction* insn,

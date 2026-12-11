@@ -444,6 +444,16 @@ struct SourceBlock {
   // sites); use `max` when reconciling two observations of the SAME point.
   void add(const SourceBlock& other);
 
+  // Adds all of `others` at once: per interaction, `val` becomes the sum of
+  // this block's and their known values (none if all are none), added in
+  // ascending order in double precision and rounded to float once, and
+  // `appear100` their max. So in an interaction that all of them have, the
+  // result depends only on the values, not on the order of `others` or on
+  // which copy is `this`; successive calls of `add` round every partial sum
+  // instead (2^24 + 1 rounds back to 2^24). An interaction at or past one of
+  // `others`' `vals_size` gets nothing from it.
+  void add(const std::vector<const SourceBlock*>& others);
+
   bool normalize(size_t* elided_vals, size_t* unelided_vals);
 
  private:
@@ -955,6 +965,16 @@ class IRList {
   };
   static ConsecutiveStyle CONSECUTIVE_STYLE;
 
+  // Merges each run of consecutive source blocks, with nothing but debug
+  // positions, debug info and remarks between them, into the entry of its
+  // first one, as `style` says: `kChain` appends the others to its chain
+  // (`next`), keeping them all; `kDrop` keeps one and drops the others; `kMax`
+  // keeps one with the max of their values. A synthetic copy has no identity
+  // of its own, so when the kept one is a synthetic copy and the next one an
+  // original, the original takes over: `kDrop` keeps the original whole, and
+  // `kMax` gives the merged one the original's identity (`src` and `id`).
+  // `kChain` keeps the original in the chain. With `disable_violation_fixes`,
+  // `kDrop` and `kMax` keep the first one's identity.
   void chain_consecutive_source_blocks(
       ConsecutiveStyle style = CONSECUTIVE_STYLE);
 

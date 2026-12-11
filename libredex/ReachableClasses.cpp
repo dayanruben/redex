@@ -125,6 +125,8 @@ void blocklist_method(DexMethod* reflecting_method,
   }
 }
 
+// Relies on L07: makes a member a root only for a reflective lookup it
+// recognizes and whose class and member name it can determine.
 void analyze_reflection(const Scope& scope) {
   enum ReflectionType {
     GET_FIELD,
@@ -302,6 +304,9 @@ void mark_reachable_by_classname(DexClass* dclass) {
   dclass->rstate.referenced_by_string();
 }
 
+// Relies on L08: a class name found in a native library keeps the names of
+// the class and its members but makes none of them a root; JNI entry points
+// need their own keep rules.
 void mark_reachable_by_native(const DexType* dtype) {
   auto* dclass = type_class_internal(dtype);
   if (dclass == nullptr) {

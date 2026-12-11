@@ -7,6 +7,7 @@
 
 #include "SourceBlocksViolations.h"
 
+#include <algorithm>
 #include <array>
 #include <bitset>
 #include <charconv>
@@ -224,9 +225,10 @@ bool is_less_than_for_any_value(
 // the same way `is_less_than_for_any_value` does (an undefined val on either
 // side suppresses the compare), so the counted violations cannot drift from the
 // ones `log_cfg_violations` prints.
-// A block whose SINGLE predecessor is its immediate dominator sits on a
+// A block whose SINGLE way in is an edge from its immediate dominator sits on a
 // straight-line edge: it has no back edge of its own, and every execution
-// reaches it directly from the dominator, so `count(block) <= count(dom)` must
+// reaches it directly from the dominator (the entry block never qualifies: the
+// method's start enters it too), so `count(block) <= count(dom)` must
 // hold. Amplification above the dominator requires some other predecessor, so
 // keeping the magnitude compare in this narrow case costs no loop
 // false-positives while retaining signal `dom_cold_block_hot` alone drops -- a
@@ -243,8 +245,8 @@ bool sole_inflow_is_dom(const cfg::Block* block, const cfg::Block* dom) {
   if (block == nullptr || dom == nullptr) {
     return false;
   }
-  const auto& preds = block->preds();
-  return preds.size() == 1 && preds.front()->src() == dom;
+  return block->is_uniquely_reached_via_pred() &&
+         block->preds().front()->src() == dom;
 }
 
 bool dom_cold_block_hot(
@@ -422,22 +424,37 @@ size_t count_all_sbs(Block* b) {
       b, [&](auto* sb ATTRIBUTE_UNUSED) { ++ret; });
   return ret;
 }
+// Counts the throw-delineated segments of `b` without a source block. An
+// instruction that may throw, other than `throw`, ends a segment: the code
+// after it runs only when it does not throw, so it starts a segment that needs
+// a source block of its own. After the last such instruction, the segment
+// counts only when it has code, an instruction other than a move-result, which
+// belongs to the instruction before it. When nothing else follows in the block,
+// the code that runs next starts the successor block, which has a source block
+// of its own, and `InsertSourceBlocksPass` adds none there either.
 size_t count_throw_delineated_no_sbs(Block* b) {
   size_t num_violations = 0;
   bool had_sb = false;
+  bool has_code = false;
   for (auto it = b->begin(); it != b->end(); ++it) {
     if (it->type == MFLOW_SOURCE_BLOCK) {
       had_sb = true;
     }
-    if (it->type == MFLOW_OPCODE && opcode::can_throw(it->insn->opcode()) &&
-        it->insn->opcode() != OPCODE_THROW) {
+    if (it->type != MFLOW_OPCODE) {
+      continue;
+    }
+    auto op = it->insn->opcode();
+    if (opcode::can_throw(op) && op != OPCODE_THROW) {
       if (!had_sb) {
         num_violations++;
       }
       had_sb = false;
+      has_code = false;
+    } else if (!opcode::is_move_result_any(op)) {
+      has_code = true;
     }
   }
-  if (!had_sb && !b->empty()) {
+  if (!had_sb && has_code) {
     num_violations++;
   }
   return num_violations;
@@ -493,7 +510,9 @@ ViolationsAndPotentialViolations hot_no_hot_pred(Block* block,
     return {0, 0};
   }
 
-  if (block->preds().empty()) {
+  // The method's start also enters the entry block, and no edge in `preds()`
+  // records that, so its predecessors do not bound its count.
+  if (block->preds().empty() || block == block->cfg().entry_block()) {
     return {0, 0};
   }
 
@@ -652,8 +671,8 @@ constexpr auto binary_transform = [](auto val) { return val > 0 ? 1 : 0; };
 } // namespace
 
 template <typename Fn>
-ViolationsAndPotentialViolations chain_hot_violations_tmpl(Block* block,
-                                                           const Fn& fn) {
+ViolationsAndPotentialViolations chain_hot_violations_tmpl(
+    Block* block, bool ignore_undefined, const Fn& fn) {
   size_t sum{0};
   size_t possible_violations{0};
   for (auto& mie : *block) {
@@ -664,18 +683,19 @@ ViolationsAndPotentialViolations chain_hot_violations_tmpl(Block* block,
     for (auto* sb = mie.src_block.get(); sb->next != nullptr;
          sb = sb->next.get()) {
       // Check that each interaction has at least as high a hit value as the
-      // next SourceBlock.
+      // next SourceBlock. The values compare as in the within-block ChainAndDom
+      // check, which also compares the members of a chain: a missing value
+      // counts as cold unless `ignore_undefined` skips the interaction, and
+      // counts within `kCountMagnitudeRelEps` of each other are equal.
       auto* next = sb->next.get();
       size_t local_sum{0};
       size_t local_possible_violations{0};
       for (size_t i = 0; i != sb->vals_size; ++i) {
         auto sb_val = sb->get_val(i);
         auto next_val = next->get_val(i);
-        if (sb_val) {
-          if (next_val && *sb_val < *next_val) {
-            ++local_sum;
-          }
-        } else if (next_val) {
+        if ((!ignore_undefined || (sb_val && next_val)) &&
+            sb_val.value_or(0) * (1.0f + kCountMagnitudeRelEps) <
+                next_val.value_or(0)) {
           ++local_sum;
         }
         ++local_possible_violations;
@@ -693,7 +713,9 @@ ViolationsAndPotentialViolations hot_method_cold_entry_violations_tmpl(
     Block* block, const Fn& fn) {
   size_t sum{0};
   size_t possible_violations{0};
-  if (block->preds().empty()) {
+  // A loop header can be the entry block, so the entry block may have
+  // predecessors.
+  if (block == block->cfg().entry_block()) {
     auto* sb = get_first_source_block(block);
     if (sb != nullptr) {
       sb->foreach_val([&sum, &possible_violations](const auto& val) {
@@ -712,15 +734,15 @@ ViolationsAndPotentialViolations hot_method_cold_entry_violations_tmpl(
 ViolationsAndPotentialViolations chain_hot_violations(
     Block* block,
     const dominators::SimpleFastDominators<cfg::GraphInterface>&,
-    bool /*ignore_undefined*/) {
-  return chain_hot_violations_tmpl(block, identity_transform);
+    bool ignore_undefined) {
+  return chain_hot_violations_tmpl(block, ignore_undefined, identity_transform);
 }
 
 ViolationsAndPotentialViolations chain_hot_one_violations(
     Block* block,
     const dominators::SimpleFastDominators<cfg::GraphInterface>&,
-    bool /*ignore_undefined*/) {
-  return chain_hot_violations_tmpl(block, binary_transform);
+    bool ignore_undefined) {
+  return chain_hot_violations_tmpl(block, ignore_undefined, binary_transform);
 }
 
 ViolationsAndPotentialViolations hot_method_cold_entry_violations(
@@ -1211,6 +1233,10 @@ struct ViolationsHelper::ViolationsHelperImpl {
         : method(p1), violations_delta(p2), method_size(p3) {}
 
     // Comparison operator for sorting by proportional violations (descending)
+    //
+    // Ties in proportion are broken by the larger delta, then the smaller
+    // size, then `compare_dexmethods`, so two different methods never compare
+    // equal: the order is total.
     bool operator<(const MethodDelta& other) const {
       double this_proportional_violations =
           (double)violations_delta / (double)method_size;
@@ -1560,25 +1586,30 @@ struct ViolationsHelper::ViolationsHelperImpl {
               change_sums[i].fetch_add(m_delta);
 
               if (top_n == 0) {
-                // No ranking asked for; the totals above are the whole
-                // report. Bailing here also keeps the comparison below
-                // off an empty list.
+                // No ranking asked for: violations still count, but no
+                // method goes into `top_changes`.
                 continue;
               }
 
               if (!method_size) {
                 method_size = code->sum_opcode_sizes();
               }
+              MethodDelta m_t{m, m_delta, *method_size};
               auto& top = top_changes[i];
+              // `top` holds up to `top_n` of the most regressed methods seen
+              // so far, worst first. A method that ranks within the first
+              // `top_n` goes in at its rank, and the entry pushed past
+              // `top_n` drops out. `MethodDelta`'s order is total, so the
+              // result does not depend on the order in which the workers
+              // deliver methods.
               std::unique_lock<std::mutex> ulock{lock};
-              if (top.size() < top_n) {
-                top.emplace_back(m, m_delta, *method_size);
+              auto pos = std::lower_bound(top.begin(), top.end(), m_t);
+              if (pos == top.end() && top.size() == top_n) {
                 continue;
               }
-              MethodDelta m_t{m, m_delta, *method_size};
-              if (m_t < top.back()) {
-                top.back() = m_t;
-                std::sort(top.begin(), top.end());
+              top.insert(pos, m_t);
+              if (top.size() > top_n) {
+                top.pop_back();
               }
             }
 
@@ -1702,11 +1733,18 @@ struct ViolationsHelper::ViolationsHelperImpl {
       }
     }
 
-    for (const auto& m_str : print) {
-      auto* m = DexMethod::get_method(m_str);
+    // The method each `print` entry resolves to, or nullptr if none. The walk
+    // below tells an entry's own method from its carriers by these, not by
+    // name: `RedexContext::set_type_name` keeps a renamed class's old name as
+    // an alias, so an entry can resolve to a method whose current name is a
+    // different string.
+    std::vector<const DexMethod*> named(print.size(), nullptr);
+    for (size_t i = 0; i != print.size(); ++i) {
+      auto* m = DexMethod::get_method(print[i]);
       if (m != nullptr) {
         redex_assert(m != nullptr && m->is_def());
         auto* m_def = m->as_def();
+        named[i] = m_def;
         for_each_kind(kinds, [&](Violation v) {
           log_cfg_violations(v, m_def, ignore_undefined);
         });
@@ -1720,7 +1758,7 @@ struct ViolationsHelper::ViolationsHelperImpl {
       // Nothing to hunt for, and the walk below is over the whole scope.
       return;
     }
-    walk::methods(scope, [this](DexMethod* m) {
+    walk::methods(scope, [this, &named](DexMethod* m) {
       auto* code = m->get_code();
       if (code == nullptr) {
         return;
@@ -1731,7 +1769,8 @@ struct ViolationsHelper::ViolationsHelperImpl {
         auto vec = gather_source_blocks(block);
         for (auto* sb : vec) {
           auto it = std::find(print.begin(), print.end(), sb->src->str());
-          if (it != std::end(print) && *it != cur_method_name) {
+          // The named method itself was logged above.
+          if (it != std::end(print) && named[it - print.begin()] != m) {
             TRACE(MMINL, 0, "### METHOD %s HAS SOURCE BLOCKS FROM %s ###",
                   cur_method_name.c_str(), (*it).c_str());
             auto* m_def = m->as_def();
@@ -2127,7 +2166,7 @@ struct ViolationsHelper::ViolationsHelperImpl {
 
         void start_block(std::ostream& os, cfg::Block* b) {
           Base::start_block(os, b);
-          is_entry_block = b->preds().empty();
+          is_entry_block = b == b->cfg().entry_block();
           first_in_block = true;
         }
 
@@ -2297,6 +2336,9 @@ struct ViolationsHelper::ViolationsHelperImpl {
       struct UncoveredThrowDelineated
           : ViolationVisitorBase<UncoveredThrowDelineated> {
         bool had_sb{false};
+        // Whether the segment so far has code, as
+        // `count_throw_delineated_no_sbs` counts it.
+        bool has_code{false};
 
         using Base = ViolationVisitorBase<UncoveredThrowDelineated>;
 
@@ -2309,10 +2351,13 @@ struct ViolationsHelper::ViolationsHelperImpl {
                                           bool ignore_undefined)
             : Base(cfg, violating_blocks, ignore_undefined) {}
 
-        void on_start_block(std::ostream&, cfg::Block*) { had_sb = false; }
+        void on_start_block(std::ostream&, cfg::Block*) {
+          had_sb = false;
+          has_code = false;
+        }
 
-        void on_end_block(std::ostream& os, cfg::Block* b) {
-          if (!had_sb && !b->empty()) {
+        void on_end_block(std::ostream& os, cfg::Block*) {
+          if (!had_sb && has_code) {
             if (violating_blocks != nullptr) {
               auto& map = (*violating_blocks)[nullptr];
               map[Violation::kUncoveredThrowDelineatedBlocks].emplace_back(
@@ -2331,8 +2376,10 @@ struct ViolationsHelper::ViolationsHelperImpl {
             had_sb = true;
             return;
           }
-          if (mie.type == MFLOW_OPCODE &&
-              opcode::can_throw(mie.insn->opcode()) &&
+          if (mie.type != MFLOW_OPCODE) {
+            return;
+          }
+          if (opcode::can_throw(mie.insn->opcode()) &&
               mie.insn->opcode() != OPCODE_THROW) {
             if (!had_sb) {
               if (violating_blocks != nullptr) {
@@ -2343,6 +2390,9 @@ struct ViolationsHelper::ViolationsHelperImpl {
               os << "!!!UNCOVERED THROW DELINEATED BLOCK\n";
             }
             had_sb = false;
+            has_code = false;
+          } else if (!opcode::is_move_result_any(mie.insn->opcode())) {
+            has_code = true;
           }
         }
       };

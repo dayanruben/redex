@@ -13,11 +13,13 @@
 #include <sstream>
 
 #include "ControlFlow.h"
+#include "CppUtil.h"
 #include "Debug.h"
 #include "DexAsm.h"
 #include "IRAssembler.h"
 #include "IRCode.h"
 #include "IRTemplate.h"
+#include "RedexContext.h"
 #include "RedexTest.h"
 #include "ScopedCFG.h"
 #include "Show.h"
@@ -2088,6 +2090,150 @@ TEST_F(ControlFlowTest, insertion_split_copies_inserted_source_block) {
   EXPECT_EQ(copied->get_val(0), std::optional<float>(0.5f));
 }
 
+// With chained source blocks, the latest source block before the insertion
+// point is the last one of the chain, not its head.
+TEST_F(ControlFlowTest, insertion_split_copies_last_source_block_of_chain) {
+  auto check = [&](float expected) {
+    auto saved_style = IRList::CONSECUTIVE_STYLE;
+    IRList::CONSECUTIVE_STYLE = IRList::ConsecutiveStyle::kChain;
+    auto code = assembler::ircode_from_string(R"(
+      (
+        (:main)
+        (.src_block "LFoo;.bar:()V" 1 (0.1 1.0) (0.1 1.0) (0.1 1.0))
+        (load-param-object v0)
+        (load-param-object v1)
+        (load-param v2)
+        (.try_start foo)
+        (.src_block "LFoo;.bar:()V" 2 (100.0 1.0) (100.0 1.0) (100.0 1.0))
+        (.src_block "LFoo;.bar:()V" 3 (2.0 1.0) (2.0 1.0) (2.0 1.0))
+        (add-int v1 v1 v1)
+        (aput-object v0 v1 v2)
+        (goto :return)
+        (.try_end foo)
+
+        (:return)
+        (return v1)
+
+        (:catch)
+        (.catch (foo))
+        (.src_block "LFoo;.bar:()V" 4 (0.4 1.0) (0.4 1.0) (0.4 1.0))
+        (const v1 0)
+        (return v1)
+      )
+    )");
+    code->build_cfg();
+    auto& cfg = code->cfg();
+    cfg.simplify();
+    IRList::CONSECUTIVE_STYLE = saved_style;
+
+    auto ii = cfg::InstructionIterable(cfg);
+    auto add_it = std::find_if(ii.begin(), ii.end(), [](const auto& mie) {
+      return mie.insn->opcode() == OPCODE_ADD_INT;
+    });
+    ASSERT_FALSE(add_it.is_end());
+    auto* head = source_blocks::get_first_source_block(add_it.block());
+    ASSERT_NE(head, nullptr);
+    ASSERT_NE(head->next, nullptr);
+    ASSERT_EQ(head->next->next, nullptr);
+
+    auto* div = new IRInstruction(OPCODE_DIV_INT);
+    div->set_srcs_size(2);
+    div->set_src(0, 2);
+    div->set_src(1, 2);
+    auto* move_result = new IRInstruction(IOPCODE_MOVE_RESULT_PSEUDO);
+    move_result->set_dest(2);
+    auto* const_after_split = new IRInstruction(OPCODE_CONST);
+    const_after_split->set_dest(4)->set_literal(1);
+    cfg.insert_before(add_it, std::vector<IRInstruction*>{div, move_result,
+                                                          const_after_split});
+
+    auto* split_block = cfg.find_insn(const_after_split).block();
+    EXPECT_NE(split_block, cfg.find_insn(div).block());
+    auto* copied = source_blocks::get_first_source_block(split_block);
+    ASSERT_NE(copied, nullptr);
+    EXPECT_EQ(copied->id, SourceBlock::kSyntheticId);
+    EXPECT_EQ(copied->get_val(0), std::optional<float>(expected));
+  };
+  check(2.0f);
+
+  // With `disable_violation_fixes`, the copy is of the head of the chain, as
+  // before.
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  check(100.0f);
+}
+
+// An inserted source block may itself be a chain: the new block starts with a
+// copy of the last source block of that chain.
+TEST_F(ControlFlowTest, insertion_split_copies_last_of_inserted_chain) {
+  auto check = [&](float expected) {
+    auto code = assembler::ircode_from_string(R"(
+      (
+        (:main)
+        (.src_block "LFoo;.bar:()V" 1 (0.1 1.0) (0.1 1.0) (0.1 1.0))
+        (load-param-object v0)
+        (load-param-object v1)
+        (load-param v2)
+        (.try_start foo)
+        (.src_block "LFoo;.bar:()V" 2 (0.2 1.0) (0.2 1.0) (0.2 1.0))
+        (add-int v1 v1 v1)
+        (aput-object v0 v1 v2)
+        (goto :return)
+        (.try_end foo)
+
+        (:return)
+        (return v1)
+
+        (:catch)
+        (.catch (foo))
+        (.src_block "LFoo;.bar:()V" 3 (0.3 1.0) (0.3 1.0) (0.3 1.0))
+        (const v1 0)
+        (return v1)
+      )
+    )");
+    code->build_cfg();
+    auto& cfg = code->cfg();
+    auto ii = cfg::InstructionIterable(cfg);
+    auto add_it = std::find_if(ii.begin(), ii.end(), [](const auto& mie) {
+      return mie.insn->opcode() == OPCODE_ADD_INT;
+    });
+    ASSERT_FALSE(add_it.is_end());
+    auto* existing = source_blocks::get_first_source_block(add_it.block());
+    ASSERT_NE(existing, nullptr);
+    auto chain = source_blocks::clone_as_synthetic(
+        existing, nullptr, SourceBlock::Val(0.5f, 1.0f));
+    chain->append(source_blocks::clone_as_synthetic(
+        existing, nullptr, SourceBlock::Val(0.7f, 1.0f)));
+    auto* div = new IRInstruction(OPCODE_DIV_INT);
+    div->set_srcs_size(2);
+    div->set_src(0, 2);
+    div->set_src(1, 2);
+    auto* move_result = new IRInstruction(IOPCODE_MOVE_RESULT_PSEUDO);
+    move_result->set_dest(2);
+    auto* const_after_split = new IRInstruction(OPCODE_CONST);
+    const_after_split->set_dest(4)->set_literal(1);
+    std::vector<cfg::ControlFlowGraph::InsertVariant> to_insert;
+    to_insert.emplace_back(std::move(chain));
+    to_insert.emplace_back(div);
+    to_insert.emplace_back(move_result);
+    to_insert.emplace_back(const_after_split);
+    cfg.insert_before(add_it, to_insert.begin(), to_insert.end());
+
+    auto* split_block = cfg.find_insn(const_after_split).block();
+    EXPECT_NE(split_block, cfg.find_insn(div).block());
+    auto* copied = source_blocks::get_first_source_block(split_block);
+    ASSERT_NE(copied, nullptr);
+    EXPECT_EQ(copied->get_val(0), std::optional<float>(expected));
+  };
+  check(0.7f);
+
+  // With `disable_violation_fixes`, the copy is of the head of the inserted
+  // chain, as before.
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  check(0.5f);
+}
+
 namespace {
 
 IRInstruction* make_array_length(reg_t src) {
@@ -2147,6 +2293,40 @@ TEST_F(ControlFlowTest, insertion_without_throw_edges_copies_source_block) {
 
 // A source block before an earlier throwing instruction belongs to another
 // segment, so there is none to copy.
+// The block's only source block comes after the insertion point, so it covers
+// the code before the inserted instruction too, which a copy of it now starts.
+TEST_F(ControlFlowTest,
+       insertion_without_throw_edges_copies_later_source_block) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v1 1)
+      (.src_block "LFoo;.bar:([I)V" 1 (0.5 1.0))
+      (return-void)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  cfg.insert_before(
+      find_first(cfg, OPCODE_CONST),
+      std::vector<IRInstruction*>{
+          make_array_length(0), make_move_result_pseudo(cfg.allocate_temp())});
+  code->clear_cfg();
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (.src_block "LFoo;.bar:([I)V" 4294967295 (0.5 1.0))
+      (array-length v0)
+      (move-result-pseudo v2)
+      (const v1 1)
+      (.src_block "LFoo;.bar:([I)V" 1 (0.5 1.0))
+      (return-void)
+    )
+  )");
+  EXPECT_CODE_EQ(expected.get(), code.get());
+}
+
 TEST_F(ControlFlowTest, insertion_without_throw_edges_copies_no_other_segment) {
   auto code = assembler::ircode_from_string(R"(
     (
@@ -2179,6 +2359,262 @@ TEST_F(ControlFlowTest, insertion_without_throw_edges_copies_no_other_segment) {
     )
   )");
   EXPECT_CODE_EQ(expected.get(), code.get());
+}
+
+namespace {
+
+// A method whose `const v1 1` and call of `qux` sit in a try region, with
+// source block 1 (0.5) before the `const` and source block 2 (0.25) before the
+// call.
+constexpr const char* kTwoSourceBlocksInTry = R"(
+    (
+      (load-param-object v0)
+      (.try_start a)
+      (.src_block "LFoo;.bar:([I)V" 1 (0.5 1.0))
+      (const v1 1)
+      (.src_block "LFoo;.bar:([I)V" 2 (0.25 1.0))
+      (invoke-static () "LFoo;.qux:()V")
+      (.try_end a)
+      (return-void)
+      (.catch (a) "LBar;")
+      (.src_block "LFoo;.bar:([I)V" 3 (0.0 0.0))
+      (return-void)
+    )
+  )";
+
+// The id and count of the source block that covers the first instruction with
+// opcode `op` after `cfg.simplify()`, which merges consecutive source blocks.
+std::pair<uint32_t, std::optional<float>> source_block_covering(
+    cfg::ControlFlowGraph& cfg, IROpcode op) {
+  cfg.simplify();
+  for (auto* block : cfg.blocks()) {
+    const SourceBlock* last = nullptr;
+    for (auto& mie : *block) {
+      if (mie.type == MFLOW_SOURCE_BLOCK) {
+        last = mie.src_block.get();
+      } else if (mie.type == MFLOW_OPCODE && mie.insn->opcode() == op &&
+                 last != nullptr) {
+        return {last->id, last->get_val(0)};
+      }
+    }
+  }
+  return {0, std::nullopt};
+}
+
+} // namespace
+
+// In a block with throw edges, an inserted instruction that may throw ends the
+// block. When the rest already starts with a source block of its own, it keeps
+// that one: a copy of the earlier source block in front of it would merge with
+// it and take over its identity and values.
+TEST_F(ControlFlowTest, insertion_with_throw_edges_keeps_next_source_block) {
+  auto run = [&]() {
+    auto code = assembler::ircode_from_string(kTwoSourceBlocksInTry);
+    code->build_cfg();
+    auto& cfg = code->cfg();
+    cfg.insert_after(find_first(cfg, OPCODE_CONST),
+                     std::vector<IRInstruction*>{
+                         make_array_length(0),
+                         make_move_result_pseudo(cfg.allocate_temp())});
+    return source_block_covering(cfg, OPCODE_INVOKE_STATIC);
+  };
+  EXPECT_EQ(run(), std::make_pair(uint32_t{2}, std::optional<float>(0.25f)));
+
+  // With `disable_violation_fixes`, the copy goes in front and the two merge,
+  // as before.
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  EXPECT_EQ(
+      run(),
+      std::make_pair(SourceBlock::kSyntheticId, std::optional<float>(0.5f)));
+}
+
+// The same holds when a debug position ends the inserted code.
+TEST_F(ControlFlowTest,
+       insertion_with_throw_edges_and_position_keeps_next_source_block) {
+  auto code = assembler::ircode_from_string(kTwoSourceBlocksInTry);
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  std::vector<cfg::ControlFlowGraph::InsertVariant> to_insert;
+  to_insert.emplace_back(make_array_length(0));
+  to_insert.emplace_back(make_move_result_pseudo(cfg.allocate_temp()));
+  to_insert.emplace_back(
+      std::make_unique<DexPosition>(DexString::make_string("LFoo;.bar:([I)V"),
+                                    DexString::make_string("Foo.java"), 7));
+  cfg.insert_after(find_first(cfg, OPCODE_CONST), to_insert.begin(),
+                   to_insert.end());
+  EXPECT_EQ(source_block_covering(cfg, OPCODE_INVOKE_STATIC),
+            std::make_pair(uint32_t{2}, std::optional<float>(0.25f)));
+}
+
+// And when the inserted instruction replaces the one before that source block:
+// the replaced instruction goes, so it needs no cover.
+TEST_F(ControlFlowTest, replacement_with_throw_edges_keeps_next_source_block) {
+  auto code = assembler::ircode_from_string(kTwoSourceBlocksInTry);
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  cfg.replace_insns(
+      find_first(cfg, OPCODE_CONST),
+      std::vector<IRInstruction*>{
+          make_array_length(0), make_move_result_pseudo(cfg.allocate_temp())});
+  EXPECT_EQ(source_block_covering(cfg, OPCODE_INVOKE_STATIC),
+            std::make_pair(uint32_t{2}, std::optional<float>(0.25f)));
+}
+
+// Replacing the last instruction of a block with throw edges leaves only the
+// replaced instruction after the split, which then goes: that block gets no
+// copy, so none ends up in front of the next block's own source block.
+TEST_F(ControlFlowTest,
+       replacing_last_instruction_with_throw_edges_adds_no_copy) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (.try_start a)
+      (.src_block "LFoo;.bar:([I)V" 1 (0.5 1.0))
+      (const v1 1)
+      (invoke-static () "LFoo;.qux:()V")
+      (.try_end a)
+      (.src_block "LFoo;.bar:([I)V" 2 (0.25 1.0))
+      (return-void)
+      (.catch (a) "LBar;")
+      (.src_block "LFoo;.bar:([I)V" 3 (0.0 0.0))
+      (return-void)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  auto* call = new IRInstruction(OPCODE_INVOKE_STATIC);
+  call->set_method(DexMethod::make_method("LFoo;.quux:()V"));
+  cfg.replace_insns(find_first(cfg, OPCODE_INVOKE_STATIC),
+                    std::vector<IRInstruction*>{call});
+  EXPECT_EQ(source_block_covering(cfg, OPCODE_RETURN_VOID),
+            std::make_pair(uint32_t{2}, std::optional<float>(0.25f)));
+}
+
+// A source block inserted after a debug position takes the place of the copy,
+// instead of merging with a copy in front of the position.
+TEST_F(ControlFlowTest, insertion_with_throw_edges_position_then_source_block) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (.try_start a)
+      (.src_block "LFoo;.bar:([I)V" 1 (0.5 1.0))
+      (const v1 1)
+      (const v2 2)
+      (invoke-static () "LFoo;.qux:()V")
+      (.try_end a)
+      (return-void)
+      (.catch (a) "LBar;")
+      (.src_block "LFoo;.bar:([I)V" 3 (0.0 0.0))
+      (return-void)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  auto* sb1 = source_blocks::get_first_source_block(
+      find_first(cfg, OPCODE_CONST).block());
+  std::vector<cfg::ControlFlowGraph::InsertVariant> to_insert;
+  to_insert.emplace_back(make_array_length(0));
+  to_insert.emplace_back(make_move_result_pseudo(cfg.allocate_temp()));
+  to_insert.emplace_back(
+      std::make_unique<DexPosition>(DexString::make_string("LFoo;.bar:([I)V"),
+                                    DexString::make_string("Foo.java"), 7));
+  to_insert.emplace_back(std::make_unique<SourceBlock>(
+      sb1->src, 7, std::vector<SourceBlock::Val>{SourceBlock::Val(0.25, 1)}));
+  cfg.insert_after(find_first(cfg, OPCODE_CONST), to_insert.begin(),
+                   to_insert.end());
+  EXPECT_EQ(source_block_covering(cfg, OPCODE_INVOKE_STATIC),
+            std::make_pair(uint32_t{7}, std::optional<float>(0.25f)));
+}
+
+// An instruction inserted after a debug position gets the copy in front of it,
+// and the rest keeps its own source block.
+TEST_F(ControlFlowTest, insertion_with_throw_edges_position_then_instruction) {
+  auto code = assembler::ircode_from_string(kTwoSourceBlocksInTry);
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  auto* inserted_const = new IRInstruction(OPCODE_CONST);
+  inserted_const->set_dest(cfg.allocate_temp())->set_literal(3);
+  std::vector<cfg::ControlFlowGraph::InsertVariant> to_insert;
+  to_insert.emplace_back(make_array_length(0));
+  to_insert.emplace_back(make_move_result_pseudo(cfg.allocate_temp()));
+  to_insert.emplace_back(
+      std::make_unique<DexPosition>(DexString::make_string("LFoo;.bar:([I)V"),
+                                    DexString::make_string("Foo.java"), 7));
+  to_insert.emplace_back(inserted_const);
+  cfg.insert_after(find_first(cfg, OPCODE_CONST), to_insert.begin(),
+                   to_insert.end());
+  // The copy sits right before the `const`, after the position.
+  auto it = cfg.find_insn(inserted_const);
+  auto prev = std::prev(it.unwrap());
+  ASSERT_EQ(prev->type, MFLOW_SOURCE_BLOCK) << show(cfg);
+  EXPECT_EQ(prev->src_block->id, SourceBlock::kSyntheticId) << show(cfg);
+  EXPECT_EQ(prev->src_block->get_val(0), std::optional<float>(0.5f))
+      << show(cfg);
+  EXPECT_EQ(std::prev(prev)->type, MFLOW_POSITION) << show(cfg);
+  EXPECT_EQ(source_block_covering(cfg, OPCODE_INVOKE_STATIC),
+            std::make_pair(uint32_t{2}, std::optional<float>(0.25f)));
+}
+
+// A throwing instruction without a move-result inserted at the end of a block
+// with throw edges splits off an empty block, which gets no copy, so none ends
+// up in front of the next block's own source block.
+TEST_F(ControlFlowTest, insertion_at_end_with_throw_edges_adds_no_copy) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (.try_start a)
+      (.src_block "LFoo;.bar:([I)V" 1 (0.5 1.0))
+      (const v1 1)
+      (sput v1 "LFoo;.f:I")
+      (.try_end a)
+      (.src_block "LFoo;.bar:([I)V" 2 (0.25 1.0))
+      (return-void)
+      (.catch (a) "LBar;")
+      (.src_block "LFoo;.bar:([I)V" 3 (0.0 0.0))
+      (return-void)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  cfg.insert_after(
+      find_first(cfg, OPCODE_SPUT),
+      std::vector<IRInstruction*>{(new IRInstruction(IOPCODE_INIT_CLASS))
+                                      ->set_type(DexType::make_type("LFoo;"))});
+  EXPECT_EQ(source_block_covering(cfg, OPCODE_RETURN_VOID),
+            std::make_pair(uint32_t{2}, std::optional<float>(0.25f)));
+}
+
+// When the rest of the block starts with an instruction, a later source block
+// does not cover that instruction, so it gets a copy of the earlier one.
+TEST_F(ControlFlowTest, insertion_with_throw_edges_covers_next_instruction) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (.try_start a)
+      (.src_block "LFoo;.bar:([I)V" 1 (0.5 1.0))
+      (const v1 1)
+      (move v2 v1)
+      (.src_block "LFoo;.bar:([I)V" 2 (0.25 1.0))
+      (invoke-static () "LFoo;.qux:()V")
+      (.try_end a)
+      (return-void)
+      (.catch (a) "LBar;")
+      (.src_block "LFoo;.bar:([I)V" 3 (0.0 0.0))
+      (return-void)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  cfg.insert_after(
+      find_first(cfg, OPCODE_CONST),
+      std::vector<IRInstruction*>{
+          make_array_length(0), make_move_result_pseudo(cfg.allocate_temp())});
+  EXPECT_EQ(
+      source_block_covering(cfg, OPCODE_MOVE),
+      std::make_pair(SourceBlock::kSyntheticId, std::optional<float>(0.5f)));
+  EXPECT_EQ(source_block_covering(cfg, OPCODE_INVOKE_STATIC),
+            std::make_pair(uint32_t{2}, std::optional<float>(0.25f)));
 }
 
 // A throwing instruction that replaces a throwing one ends the same segment,
@@ -2219,8 +2655,60 @@ TEST_F(ControlFlowTest,
   EXPECT_CODE_EQ(expected.get(), code.get());
 }
 
+// Code that may not throw, inserted after a throwing instruction at the end of
+// its block, starts a segment of its own, which takes a copy of the throwing
+// instruction's source block.
+TEST_F(ControlFlowTest,
+       insertion_without_throw_edges_covers_code_after_a_throw) {
+  auto run = [&]() {
+    auto code = assembler::ircode_from_string(R"(
+      (
+        (load-param-object v1)
+        (.src_block "LFoo;.bar:()V" 1 (0.5 1.0))
+        (const v0 1)
+        (iput v0 v1 "LFoo;.f:I")
+        (return-void)
+      )
+    )");
+    code->build_cfg();
+    auto& cfg = code->cfg();
+    auto* move = new IRInstruction(OPCODE_MOVE);
+    move->set_dest(cfg.allocate_temp())->set_src(0, 0);
+    cfg.insert_after(find_first(cfg, OPCODE_IPUT), move);
+    code->clear_cfg();
+    return assembler::to_s_expr(code.get());
+  };
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v1)
+      (.src_block "LFoo;.bar:()V" 1 (0.5 1.0))
+      (const v0 1)
+      (iput v0 v1 "LFoo;.f:I")
+      (.src_block "LFoo;.bar:()V" 4294967295 (0.5 1.0))
+      (move v2 v0)
+      (return-void)
+    )
+  )");
+  EXPECT_EQ(assembler::to_s_expr(expected.get()), run());
+
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto unchanged = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v1)
+      (.src_block "LFoo;.bar:()V" 1 (0.5 1.0))
+      (const v0 1)
+      (iput v0 v1 "LFoo;.f:I")
+      (move v2 v0)
+      (return-void)
+    )
+  )");
+  EXPECT_EQ(assembler::to_s_expr(unchanged.get()), run());
+}
+
 // An invoke inserted last may still get its move-result in a later insert, and
-// nothing may come between the two.
+// nothing may come between the two. The move-result completes the invoke, and
+// the code after it gets the copy then.
 TEST_F(ControlFlowTest,
        insertion_without_throw_edges_keeps_invoke_move_result) {
   auto code = assembler::ircode_from_string(R"(
@@ -2245,6 +2733,7 @@ TEST_F(ControlFlowTest,
       (.src_block "LFoo;.bar:()V" 1 (0.5 1.0))
       (invoke-static () "LFoo;.baz:()I")
       (move-result v1)
+      (.src_block "LFoo;.bar:()V" 4294967295 (0.5 1.0))
       (const v0 1)
       (return-void)
     )
@@ -2958,6 +3447,107 @@ TEST_F(ControlFlowTest, split_block) {
   EXPECT_THROW(
       cfg.split_block(s_block->to_cfg_instruction_iterator(*s_block->end())),
       RedexException);
+}
+
+TEST_F(ControlFlowTest, split_block_before_in_entry_block) {
+  const auto* src = R"(
+    (
+      (load-param v0)
+      (const v1 1)
+      (add-int v0 v0 v1)
+      (return v0)
+    )
+  )";
+  auto code = assembler::ircode_from_string(src);
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  auto* old_entry = cfg.entry_block();
+  auto add_it = std::find_if(
+      old_entry->begin(), old_entry->end(), [](const MethodItemEntry& mie) {
+        return mie.type == MFLOW_OPCODE && mie.insn->opcode() == OPCODE_ADD_INT;
+      });
+
+  auto* head = cfg.split_block_before(old_entry, add_it);
+
+  EXPECT_EQ(cfg.entry_block(), head);
+  EXPECT_TRUE(head->preds().empty());
+  EXPECT_EQ(head->begin()->insn->opcode(), IOPCODE_LOAD_PARAM);
+  EXPECT_EQ(old_entry->preds().size(), 1);
+  code->clear_cfg();
+  auto expected = assembler::ircode_from_string(src);
+  EXPECT_CODE_EQ(expected.get(), code.get());
+}
+
+TEST_F(ControlFlowTest, split_block_before_first_insn_of_entry_block) {
+  const auto* src = R"(
+    (
+      (const v0 0)
+      (return v0)
+    )
+  )";
+  auto code = assembler::ircode_from_string(src);
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  auto* old_entry = cfg.entry_block();
+
+  auto* head = cfg.split_block_before(
+      old_entry->to_cfg_instruction_iterator(old_entry->get_first_insn()));
+
+  EXPECT_EQ(cfg.entry_block(), head);
+  EXPECT_TRUE(head->preds().empty());
+  EXPECT_EQ(head->num_opcodes(), 0);
+  EXPECT_EQ(old_entry->preds().size(), 1);
+  code->clear_cfg();
+  auto expected = assembler::ircode_from_string(src);
+  EXPECT_CODE_EQ(expected.get(), code.get());
+}
+
+TEST_F(ControlFlowTest, split_block_before_in_entry_loop_header) {
+  // The entry block of a static method without parameters can be a loop
+  // header; its back edge moves to the new first part with the entry.
+  const auto* src = R"(
+    (
+      (:loop)
+      (const v0 0)
+      (const v1 1)
+      (if-eqz v0 :loop)
+      (return-void)
+    )
+  )";
+  auto code = assembler::ircode_from_string(src);
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  auto* old_entry = cfg.entry_block();
+  ASSERT_EQ(old_entry->preds().size(), 1);
+  auto const1_it = std::next(old_entry->get_first_insn());
+
+  auto* head = cfg.split_block_before(old_entry, const1_it);
+
+  EXPECT_EQ(cfg.entry_block(), head);
+  ASSERT_EQ(head->preds().size(), 1);
+  EXPECT_EQ(head->preds()[0]->src(), old_entry);
+  ASSERT_EQ(old_entry->preds().size(), 1);
+  EXPECT_EQ(old_entry->preds()[0]->src(), head);
+  code->clear_cfg();
+  auto expected = assembler::ircode_from_string(src);
+  EXPECT_CODE_EQ(expected.get(), code.get());
+}
+
+TEST_F(ControlFlowTest, split_block_before_load_param_of_entry_block) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (load-param v1)
+      (add-int v0 v0 v1)
+      (return v0)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  auto* entry = cfg.entry_block();
+  auto second_param_it = std::next(entry->get_first_insn());
+
+  EXPECT_THROW(cfg.split_block_before(entry, second_param_it), RedexException);
 }
 
 TEST_F(ControlFlowTest, block_begins_with) {
@@ -3890,6 +4480,200 @@ TEST_F(ControlFlowTest, insert_after_param_loads) {
     )
   )");
   EXPECT_CODE_EQ(without_params.get(), expected_without_params.get());
+
+  // The inserted code precedes the position of the first statement, to which
+  // it does not belong, and follows a synthetic copy of the source block that
+  // covers the first instruction, which stays in place.
+  auto with_source_block = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (.pos:dbg_0 "LFoo;.bar:(I)I" Foo.java 10)
+      (.src_block "LFoo;.bar:(I)I" 0 (4 1))
+      (return v0)
+    )
+  )");
+  with_source_block->build_cfg();
+  auto& with_source_block_cfg = with_source_block->cfg();
+  with_source_block_cfg.insert_after_param_loads(
+      {(new IRInstruction(IOPCODE_INIT_CLASS))
+           ->set_type(DexType::make_type("LFoo;"))});
+  with_source_block->clear_cfg();
+  auto expected_with_source_block = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)I" 4294967295 (4 1))
+      (init-class "LFoo;")
+      (.pos:dbg_0 "LFoo;.bar:(I)I" Foo.java 10)
+      (.src_block "LFoo;.bar:(I)I" 0 (4 1))
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(with_source_block.get(), expected_with_source_block.get());
+
+  auto no_params_with_source_block = assembler::ircode_from_string(R"(
+    (
+      (.pos:dbg_0 "LFoo;.baz:()V" Foo.java 20)
+      (.src_block "LFoo;.baz:()V" 0 (4 1))
+      (return-void)
+    )
+  )");
+  no_params_with_source_block->build_cfg();
+  no_params_with_source_block->cfg().insert_after_param_loads(
+      {(new IRInstruction(IOPCODE_INIT_CLASS))
+           ->set_type(DexType::make_type("LFoo;"))});
+  no_params_with_source_block->clear_cfg();
+  auto expected_no_params_with_source_block = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LFoo;.baz:()V" 4294967295 (4 1))
+      (init-class "LFoo;")
+      (.pos:dbg_0 "LFoo;.baz:()V" Foo.java 20)
+      (.src_block "LFoo;.baz:()V" 0 (4 1))
+      (return-void)
+    )
+  )");
+  EXPECT_CODE_EQ(no_params_with_source_block.get(),
+                 expected_no_params_with_source_block.get());
+}
+
+// Inserting nothing changes nothing.
+TEST_F(ControlFlowTest, insert_after_param_loads_nothing) {
+  const char* body = R"(
+    (
+      (load-param v0)
+      (.pos:dbg_0 "LFoo;.bar:(I)I" Foo.java 10)
+      (.src_block "LFoo;.bar:(I)I" 0 (4 1))
+      (return v0)
+    )
+  )";
+  auto code = assembler::ircode_from_string(body);
+  code->build_cfg();
+  code->cfg().insert_after_param_loads({});
+  code->clear_cfg();
+  auto expected = assembler::ircode_from_string(body);
+  EXPECT_CODE_EQ(code.get(), expected.get());
+}
+
+// When the method's first instruction is in a try region, the inserted
+// `init-class` ends the entry block, and the rest of the method keeps its own
+// entry source block, not a second copy in front of it.
+TEST_F(ControlFlowTest,
+       insert_after_param_loads_in_try_keeps_entry_source_block) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (.try_start a)
+      (.pos:dbg_0 "LFoo;.baz:()V" Foo.java 20)
+      (.src_block "LFoo;.baz:()V" 0 (4 1))
+      (invoke-static () "LFoo;.qux:()V")
+      (.try_end a)
+      (return-void)
+      (.catch (a) "LBar;")
+      (.src_block "LFoo;.baz:()V" 1 (0 0))
+      (return-void)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  cfg.insert_after_param_loads({(new IRInstruction(IOPCODE_INIT_CLASS))
+                                    ->set_type(DexType::make_type("LFoo;"))});
+
+  size_t synthetic = 0;
+  const SourceBlock* covering_call = nullptr;
+  for (auto* block : cfg.blocks()) {
+    const SourceBlock* last = nullptr;
+    for (auto& mie : *block) {
+      if (mie.type == MFLOW_SOURCE_BLOCK) {
+        last = mie.src_block.get();
+        synthetic += last->id == SourceBlock::kSyntheticId ? 1 : 0;
+      } else if (mie.type == MFLOW_OPCODE &&
+                 mie.insn->opcode() == OPCODE_INVOKE_STATIC) {
+        covering_call = last;
+      }
+    }
+  }
+  EXPECT_EQ(synthetic, 1u) << show(cfg);
+  ASSERT_NE(covering_call, nullptr) << show(cfg);
+  EXPECT_EQ(covering_call->id, 0u) << show(cfg);
+}
+
+// A source block ahead of the load-param instructions already covers the
+// inserted code, so it gets no copy in front of it; the code after the
+// `init-class`, a segment of its own, gets the usual copy after it.
+TEST_F(ControlFlowTest, insert_after_param_loads_source_block_before_params) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LFoo;.bar:(I)I" 0 (4 1))
+      (load-param v0)
+      (return v0)
+    )
+  )");
+  code->build_cfg();
+  code->cfg().insert_after_param_loads(
+      {(new IRInstruction(IOPCODE_INIT_CLASS))
+           ->set_type(DexType::make_type("LFoo;"))});
+  code->clear_cfg();
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LFoo;.bar:(I)I" 0 (4 1))
+      (load-param v0)
+      (init-class "LFoo;")
+      (.src_block "LFoo;.bar:(I)I" 4294967295 (4 1))
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(code.get(), expected.get());
+}
+
+// With `disable_violation_fixes`, the inserted code gets no copy of the entry
+// source block, and without parameters it goes after the first statement's
+// position and source block, as before.
+TEST_F(ControlFlowTest, insert_after_param_loads_without_fixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto with_params = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (.pos:dbg_0 "LFoo;.bar:(I)I" Foo.java 10)
+      (.src_block "LFoo;.bar:(I)I" 0 (4 1))
+      (return v0)
+    )
+  )");
+  with_params->build_cfg();
+  with_params->cfg().insert_after_param_loads(
+      {(new IRInstruction(IOPCODE_INIT_CLASS))
+           ->set_type(DexType::make_type("LFoo;"))});
+  with_params->clear_cfg();
+  auto expected_with_params = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (init-class "LFoo;")
+      (.pos:dbg_0 "LFoo;.bar:(I)I" Foo.java 10)
+      (.src_block "LFoo;.bar:(I)I" 0 (4 1))
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(with_params.get(), expected_with_params.get());
+
+  auto no_params = assembler::ircode_from_string(R"(
+    (
+      (.pos:dbg_0 "LFoo;.baz:()V" Foo.java 20)
+      (.src_block "LFoo;.baz:()V" 0 (4 1))
+      (return-void)
+    )
+  )");
+  no_params->build_cfg();
+  no_params->cfg().insert_after_param_loads(
+      {(new IRInstruction(IOPCODE_INIT_CLASS))
+           ->set_type(DexType::make_type("LFoo;"))});
+  no_params->clear_cfg();
+  auto expected_no_params = assembler::ircode_from_string(R"(
+    (
+      (.pos:dbg_0 "LFoo;.baz:()V" Foo.java 20)
+      (.src_block "LFoo;.baz:()V" 0 (4 1))
+      (init-class "LFoo;")
+      (return-void)
+    )
+  )");
+  EXPECT_CODE_EQ(no_params.get(), expected_no_params.get());
 }
 
 namespace {
@@ -4523,4 +5307,36 @@ TEST_F(ControlFlowTest, layout_ignores_block_creation_order) {
     )
   )");
   EXPECT_CODE_EQ(targets_first.get(), cases_first.get());
+}
+
+TEST_F(ControlFlowTest, isUniquelyReachedViaPred) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (:entry)
+      (const v0 7)
+      (:header)
+      (invoke-static (v0) "LFoo;.use:(I)Z")
+      (move-result v1)
+      (if-nez v1 :header)
+      (invoke-static () "LFoo;.again:()Z")
+      (move-result v0)
+      (if-nez v0 :entry)
+      (return v0)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+
+  // The method's start and the backedge both enter the entry block.
+  auto* entry = cfg.entry_block();
+  ASSERT_EQ(1u, entry->preds().size());
+  EXPECT_FALSE(entry->is_uniquely_reached_via_pred());
+
+  auto* header = entry->goes_to();
+  ASSERT_EQ(2u, header->preds().size());
+  EXPECT_FALSE(header->is_uniquely_reached_via_pred());
+
+  auto* latch = header->goes_to();
+  ASSERT_EQ(1u, latch->preds().size());
+  EXPECT_TRUE(latch->is_uniquely_reached_via_pred());
 }

@@ -224,8 +224,9 @@ GatheredTypes::build_coldstart_strings_map() {
   auto visit_insn = [&](const DexInstruction* insn) {
     ++coldstart_insns;
     if (insn->has_string()) {
-      const auto* literal =
-          static_cast<const DexOpcodeString*>(insn)->get_string();
+      const auto* string_insn = dynamic_cast<const DexOpcodeString*>(insn);
+      always_assert(string_insn != nullptr);
+      const auto* literal = string_insn->get_string();
       if (seen_literals.insert(literal).second) {
         literals.push_back(literal);
       }
@@ -2490,8 +2491,11 @@ static void fix_method_jumbos(DexMethod* method, const DexOutputIdx* dodx) {
   }
 }
 
-static void fix_jumbos(DexClasses* classes, DexOutputIdx* dodx) {
-  walk::methods(*classes, [&](DexMethod* m) { fix_method_jumbos(m, dodx); });
+// Each method's instructions belong to that method alone, and `dodx` is only
+// read, so the methods are fixed in parallel.
+static void fix_jumbos(DexClasses* classes, const DexOutputIdx* dodx) {
+  walk::parallel::methods(*classes,
+                          [&](DexMethod* m) { fix_method_jumbos(m, dodx); });
 }
 
 void DexOutput::init_header_offsets(const std::string& dex_magic) {
@@ -2788,9 +2792,6 @@ void write_invoke_mapping(const std::string& filename, DexClasses* classes) {
     return;
   }
 
-  std::ofstream ofs(filename.c_str(), std::ofstream::out | std::ofstream::app);
-  Json::FastWriter writer; // minimal formatting and no intermittent new-lines
-
   auto* position_manager = g_redex->get_position_pattern_switch_manager();
   auto is_outlined_position = [&](DexPosition* pos) {
     return position_manager->is_pattern_position(pos) ||
@@ -2814,43 +2815,56 @@ void write_invoke_mapping(const std::string& filename, DexClasses* classes) {
     return src_block_entry;
   };
 
+  // Rendered in parallel, then written in walk order so the file does not
+  // depend on scheduling. Only methods with a virtual or interface call get a
+  // line.
+  std::vector<DexMethod*> callers;
   walk::methods(*classes, [&](DexMethod* m) {
     auto* dex_code = m->get_dex_code();
-    if (dex_code == nullptr) {
-      return;
+    if (dex_code != nullptr && !dex_code->get_invoke_ids().empty()) {
+      callers.push_back(m);
     }
-    auto& invoke_ids = dex_code->get_invoke_ids();
-    if (invoke_ids.empty()) {
-      return;
-    }
-    Json::Value method_entry;
-    method_entry["caller"] = show(m);
-    Json::Value invoke_array{Json::ValueType::arrayValue};
-    for (auto&& [addr, id] : invoke_ids) {
-      Json::Value invoke_entry;
-      invoke_entry["offset"] = addr;
-      invoke_entry["kind"] = id.invoke_interface ? "interface" : "virtual";
-      invoke_entry["callee"] = show(id.method);
-      if (id.position && !is_outlined_position(id.position.get())) {
-        invoke_entry["position"] = position_to_json(id.position.get());
-      }
-      if (id.src_block) {
-        if (id.src_block->next == nullptr) {
-          invoke_entry["src_block"] = src_block_to_json(id.src_block.get());
-        } else {
-          Json::Value src_block_array{Json::ValueType::arrayValue};
-          for (const auto* cur = id.src_block.get(); cur != nullptr;
-               cur = cur->next.get()) {
-            src_block_array.append(src_block_to_json(cur));
-          }
-          invoke_entry["src_block"] = std::move(src_block_array);
-        }
-      }
-      invoke_array.append(std::move(invoke_entry));
-    }
-    method_entry["invokes"] = std::move(invoke_array);
-    ofs << writer.write(method_entry); // the writer ends with a new-line
   });
+  auto lines = workqueue_map<std::string>(
+      callers.size(), [&](size_t index, std::string& line) {
+        auto* m = callers[index];
+        TraceContext context(m);
+        const auto& invoke_ids = m->get_dex_code()->get_invoke_ids();
+        Json::Value method_entry;
+        method_entry["caller"] = show(m);
+        Json::Value invoke_array{Json::ValueType::arrayValue};
+        for (auto&& [addr, id] : invoke_ids) {
+          Json::Value invoke_entry;
+          invoke_entry["offset"] = addr;
+          invoke_entry["kind"] = id.invoke_interface ? "interface" : "virtual";
+          invoke_entry["callee"] = show(id.method);
+          if (id.position && !is_outlined_position(id.position.get())) {
+            invoke_entry["position"] = position_to_json(id.position.get());
+          }
+          if (id.src_block) {
+            if (id.src_block->next == nullptr) {
+              invoke_entry["src_block"] = src_block_to_json(id.src_block.get());
+            } else {
+              Json::Value src_block_array{Json::ValueType::arrayValue};
+              for (const auto* cur = id.src_block.get(); cur != nullptr;
+                   cur = cur->next.get()) {
+                src_block_array.append(src_block_to_json(cur));
+              }
+              invoke_entry["src_block"] = std::move(src_block_array);
+            }
+          }
+          invoke_array.append(std::move(invoke_entry));
+        }
+        method_entry["invokes"] = std::move(invoke_array);
+        // Minimal formatting and no new-lines but the one ending the line.
+        Json::FastWriter writer;
+        line = writer.write(method_entry);
+      });
+
+  std::ofstream ofs(filename.c_str(), std::ofstream::out | std::ofstream::app);
+  for (const auto& line : lines) {
+    ofs << line;
+  }
 }
 
 void write_pg_mapping(const std::string& filename, DexClasses* classes) {
@@ -3074,6 +3088,12 @@ int check_class_order(DexClasses* dex) {
 }
 
 } // namespace
+
+void write_empty_class_rename_map(const ConfigFiles& config_files) {
+  const auto filename = config_files.metafile(REDEX_PG_MAPPING);
+  std::ofstream ofs(filename, std::ofstream::trunc);
+  always_assert_log(ofs.good(), "Cannot write %s", filename.c_str());
+}
 
 void DexOutput::write_symbol_files() {
   if (m_debug_info_kind != DebugInfoKind::NoCustomSymbolication) {
@@ -3403,15 +3423,25 @@ void write_classes_to_multiple_dexes(
         static_cast<size_t>(options.parallel_dex_writing_max_batch_size));
     std::vector<DexState> states(batch_size);
 
-    // Gather in dex order before any dex-local mutations start.
+    // Gather before any dex-local mutations start. Building a dex's
+    // GatheredTypes reads that dex's classes, with their code, annotations and
+    // debug items, and the strings, types, fields, methods, protos, call sites
+    // and method handles they reference. Dexes may share those, but nothing
+    // changes them while the batch is gathered, and its only shared writes,
+    // creating the empty string and trace logging, are thread-safe. So the
+    // dexes of a batch are gathered in parallel; the trace lines of different
+    // dexes may interleave.
+    auto batch_gtypes = workqueue_map<std::shared_ptr<GatheredTypes>>(
+        batch_size, [&](size_t i, std::shared_ptr<GatheredTypes>& gtypes) {
+          gtypes = std::make_shared<GatheredTypes>(&dexen[batch_start + i]);
+        });
     for (size_t i = 0; i < batch_size; ++i) {
       auto& state = states[i];
       const size_t dex_number = batch_start + i;
       auto* classes = &dexen[dex_number];
-      auto gtypes = std::make_shared<GatheredTypes>(classes);
       state.filename = context.output_dir + "/" + dex_name(store, dex_number);
       state.output = std::make_unique<DexOutput>(
-          state.filename.c_str(), classes, std::move(gtypes),
+          state.filename.c_str(), classes, std::move(batch_gtypes[i]),
           conf.normal_primary_dex(), store_number, &store_name, dex_number,
           context.debug_info_kind, context.iodi_metadata, conf,
           context.position_mapper, context.method_to_id,

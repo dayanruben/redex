@@ -99,11 +99,15 @@ CseLocation get_read_location(const IRInstruction* insn);
  *   listed, since an enum, or one of its constants, may override it.
  *
  * If their outputs are not used, pure method invocations can be removed by DCE.
+ * Relies on L05: such a removal drops their unchecked exceptions.
  * Redundant invocations with same incoming arguments can be eliminated by CSE.
  *
  * Note that this notion of pure methods is different from ProGuard's
  * notion of assumenosideeffects. The latter includes methods that may read
  * mutable state, as well as non-deterministic methods.
+ *
+ * Relies on L11: a listed method that reads a final field sees
+ * the value its initializer stored.
  *
  * TODO: Derive this list with static analysis rather than hard-coding
  * it.
@@ -113,21 +117,24 @@ UnorderedSet<DexMethodRef*> get_pure_methods();
 /*
  * The calls that run no code of the app, and so, by the assumptions below, read
  * and write no static field of the app: calls all of whose possible targets are
- * methods of classes that are not part of the app. Redex assumes that such a
- * method runs no app code, although it may call an app object's `toString`,
- * run another class's initializer, or, like `System.loadLibrary`, run the app's
- * native code (`JNI_OnLoad`) (liberty "Static Initializers"). When analyzing a
- * static initializer, Redex also assumes that a method of a class that is not
- * part of the app does not itself read or write a static field of the app,
- * whether directly, through reflection, or through JNI. This does not apply to
+ * methods of classes that are not part of the app. Relies on L02: Redex assumes
+ * that such a method runs no app code, although it may call an app object's
+ * `toString`, run another class's initializer, or, like `System.loadLibrary`,
+ * run the app's native code (`JNI_OnLoad`). When analyzing a static
+ * initializer, Redex also assumes that a method of a class that is not part of
+ * the app does not itself read or write a static field of the app, whether
+ * directly, through reflection, or through JNI. This does not apply to
  * the app's native methods, to calls that may dispatch to the app's methods, or
  * to calls that invoke a method handle. A class missing from the input counts
  * as a class that is not part of the app.
+ * Relies on L10: such a class inherits no method of the app.
  *
  * The checks below are conservative: a call whose targets are all methods of
  * classes that are not part of the app may still count as running app code.
- * A call of a native method of the app, or one that invokes a method handle
- * (liberty "Method handles"), counts as running app code. The targets of a
+ * A call of a native method of the app, or one that invokes a method handle,
+ * counts as running app code. Relies on L11: Redex assumes that no other
+ * library call runs app code, or gets or puts an app field, through a method
+ * handle that it is given. The targets of a
  * virtual or interface call are its callee and the callee's overrides in the
  * classes the receiver may be; the receiver's type is the class or interface
  * the call names. Unless the callee or its class is final, such a call counts
@@ -142,8 +149,9 @@ UnorderedSet<DexMethodRef*> get_pure_methods();
  * - the receiver's type is an interface or a class that is not part of the
  *   app, and a class of the app with a supertype missing from the input
  *   declares a non-abstract virtual method with the callee's name and proto:
- *   the missing supertype can hide that override from the graph (liberty
- *   "Types missing from the input"); or
+ *   the missing supertype can hide that override from the graph, since L10
+ *   lets a type missing from the input extend or implement types that are not
+ *   part of the app; or
  * - `method_override_graph` links a non-abstract override of the callee in a
  *   class of the app that the receiver may be.
  * `method_override_graph` must cover the whole app: built from fewer classes,
@@ -238,6 +246,8 @@ size_t compute_conditionally_pure_methods(
 
 // Compute all methods with no side effects, i.e. methods which do not mutate
 // state and only call other methods which do not have side effects.
+// Relies on L05: such a method may still throw an unchecked exception, yet a
+// caller may remove a call of it whose result is unused.
 // The return value indicates how many iterations the fixed-point computation
 // required.
 size_t compute_no_side_effects_methods(

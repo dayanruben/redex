@@ -339,6 +339,7 @@ struct ConditionallyMarked {
 
   // If the class is not abstract and has a constructor, or has a derived class
   // that does.
+  // Relies on L10: no class missing from the input can be such a derived class.
   MarkedItems if_class_instantiable;
 
   // For each class, the methods whose walk stepped over an instruction naming
@@ -467,6 +468,9 @@ struct Stats {
  * retain (or not) implementations of interface methods. These elements are
  * placed in the cond_marked_* sets; care must be taken to promote
  * conditionally marked elements to fully marked.
+ *
+ * Relies on L07: a use from reflection or native code that Redex cannot see
+ * retains nothing, so an object used only that way needs a keep rule.
  */
 class RootSetMarker {
  public:

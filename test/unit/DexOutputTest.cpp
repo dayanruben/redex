@@ -12,6 +12,7 @@
 #include "DexCallSite.h"
 #include "DexDefs.h"
 #include "DexIdx.h"
+#include "DexInstruction.h"
 #include "DexLoader.h"
 #include "DexPosition.h"
 #include "IODIMetadata.h"
@@ -22,7 +23,9 @@
 #include "RedexOptions.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
+#include "Show.h"
 #include "TypeUtil.h"
+#include "Walkers.h"
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -32,6 +35,7 @@
 #include <json/value.h>
 #include <map>
 #include <optional>
+#include <sstream>
 
 class IODIMetadataTest : public RedexTest {};
 
@@ -156,6 +160,259 @@ TEST_F(MethodSymbolOrderTest, EmitsRecordsInDexMethodIndexOrder) {
   EXPECT_EQ(indices, expected_indices);
   EXPECT_EQ(names, expected_names);
 }
+
+class InvokeMapTest : public RedexTest {
+ protected:
+  // Lowers and writes every dex of `stores[0]`, in order, and returns the bytes
+  // of the invoke map they append to.
+  static std::string write_invoke_map(DexStoresVector& stores) {
+    instruction_lowering::normalize_cfg(stores);
+    instruction_lowering::run(stores);
+    auto temp = redex::make_tmp_dir("invoke-map-%%%%-%%%%");
+    redex::create_directories(temp.path + "/meta");
+    ConfigFiles config(Json::Value(Json::objectValue), temp.path);
+    std::unique_ptr<PositionMapper> mapper(
+        PositionMapper::make(temp.path + "/positions"));
+    auto& dexen = stores[0].get_dexen();
+    for (size_t dex = 0; dex < dexen.size(); ++dex) {
+      auto& classes = dexen[dex];
+      const auto dex_path =
+          temp.path + "/classes" + std::to_string(dex) + ".dex";
+      DexOutput output(
+          dex_path.c_str(), &classes, std::make_shared<GatheredTypes>(&classes),
+          true, 0, &stores[0].get_name(), dex, DebugInfoKind::PerMethodDebug,
+          nullptr, config, mapper.get(), nullptr, nullptr);
+      output.prepare(SortMode::DEFAULT, {SortMode::DEFAULT}, config,
+                     "dex\n035");
+      output.write();
+    }
+    std::ifstream input(config.metafile("redex-invoke-map.jsonl"),
+                        std::ios::binary);
+    std::ostringstream bytes;
+    bytes << input.rdbuf();
+    return bytes.str();
+  }
+};
+
+// A line names the caller and lists each of its virtual or interface calls in
+// code order, with the call's offset in code units and its callee; the JSON
+// writer orders an object's keys by name.
+TEST_F(InvokeMapTest, WritesEveryCallOfACaller) {
+  ClassCreator creator(DexType::make_type("LInvokeMapC;"));
+  creator.set_super(type::java_lang_Object());
+  for (const auto* callee : {"a", "b"}) {
+    auto* method =
+        DexMethod::make_method(std::string("LInvokeMapC;.") + callee + ":()V")
+            ->make_concrete(ACC_PUBLIC, true);
+    method->set_code(assembler::ircode_from_string(
+        "((load-param-object v0) (return-void))"));
+    creator.add_method(method);
+  }
+  auto* caller = DexMethod::make_method("LInvokeMapC;.c:()V")
+                     ->make_concrete(ACC_PUBLIC, true);
+  caller->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (invoke-virtual (v0) "LInvokeMapC;.a:()V")
+      (invoke-virtual (v0) "LInvokeMapC;.b:()V")
+      (return-void)
+    )
+  )"));
+  creator.add_method(caller);
+  auto* cls = creator.create();
+  DexStore store("classes");
+  store.add_classes({cls});
+  DexStoresVector stores;
+  stores.push_back(std::move(store));
+
+  // Each `invoke-virtual {v0}` takes three code units.
+  const std::string expected =
+      R"({"caller":"LInvokeMapC;.c:()V","invokes":[)"
+      R"({"callee":"LInvokeMapC;.a:()V","kind":"virtual","offset":0},)"
+      R"({"callee":"LInvokeMapC;.b:()V","kind":"virtual","offset":3}]})"
+      "\n";
+  EXPECT_EQ(write_invoke_map(stores), expected);
+}
+
+// The invoke map has one line per method with a virtual or interface call, in
+// walk order, and each dex's lines are appended after the previous dex's. The
+// walk visits direct methods before virtual ones, so the direct method `z`
+// comes before the virtual methods `m*`, although its method index is higher.
+TEST_F(InvokeMapTest, WritesOneLinePerCallerInWalkOrderAcrossDexes) {
+  auto make_class = [](const std::string& name) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(type::java_lang_Object());
+    auto* direct = DexMethod::make_method(name + ".z:(" + name + ")V")
+                       ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+    direct->set_code(assembler::ircode_from_string(
+        "((load-param-object v0) (invoke-virtual (v0) \"" + name +
+        ".m0:()V\") (return-void))"));
+    creator.add_method(direct);
+    for (int i = 0; i < 12; ++i) {
+      auto* method =
+          DexMethod::make_method(name + ".m" + std::to_string(i) + ":()V")
+              ->make_concrete(ACC_PUBLIC, true);
+      // Every third method has no call, so it gets no line.
+      method->set_code(assembler::ircode_from_string(
+          i % 3 == 1 ? "((load-param-object v0) (return-void))"
+                     : "((load-param-object v0) "
+                       "(invoke-virtual (v0) \"" +
+                           name +
+                           ".m0:()V\") "
+                           "(return-void))"));
+      creator.add_method(method);
+    }
+    return creator.create();
+  };
+  auto* class_a = make_class("LInvokeMapA;");
+  auto* class_b = make_class("LInvokeMapB;");
+  DexStore store("classes");
+  store.add_classes({class_a});
+  store.add_classes({class_b});
+  DexStoresVector stores;
+  stores.push_back(std::move(store));
+  std::vector<std::string> expected_callers;
+  for (auto& classes : stores[0].get_dexen()) {
+    walk::methods(classes, [&](DexMethod* m) {
+      const auto name = m->get_name()->str_copy();
+      if (name == "z" || std::stoi(name.substr(1)) % 3 != 1) {
+        expected_callers.push_back(show(m));
+      }
+    });
+  }
+  ASSERT_EQ(expected_callers.size(), 18u);
+  ASSERT_EQ(expected_callers[0], "LInvokeMapA;.z:(LInvokeMapA;)V");
+
+  std::vector<std::string> callers;
+  std::istringstream lines(write_invoke_map(stores));
+  std::string line;
+  while (std::getline(lines, line)) {
+    Json::Value entry;
+    ASSERT_TRUE(Json::Reader().parse(line, entry)) << line;
+    callers.push_back(entry["caller"].asString());
+    EXPECT_EQ(entry["invokes"].size(), 1u) << line;
+  }
+  EXPECT_EQ(callers, expected_callers);
+}
+
+class FixJumbosTest : public RedexTest {};
+
+// Writing a dex gives each `const-string` the width its string's index needs:
+// `const-string/jumbo` exactly for indices of 0x10000 and above. The strings
+// "s00000".."s69999" sort after every other string of the dex, so the one
+// named k has index `num_strings - 70000 + k`. They are spread over several
+// classes. Before writing, the loads of even-numbered strings get the jumbo
+// width and the others the narrow one, so that on both sides of 0x10000 some
+// loads start with the width they need and some with the other one.
+TEST_F(FixJumbosTest, WritingPicksTheWidthEachStringIndexNeeds) {
+  constexpr int kClasses = 7;
+  constexpr int kMethodsPerClass = 10;
+  constexpr int kStringsPerMethod = 1000;
+  constexpr int kStrings = kClasses * kMethodsPerClass * kStringsPerMethod;
+  auto string_name = [](int k) {
+    const auto digits = std::to_string(k);
+    return "s" + std::string(5 - digits.size(), '0') + digits;
+  };
+  DexStore store("classes");
+  std::vector<DexClass*> classes_to_add;
+  int next = 0;
+  for (int c = 0; c < kClasses; ++c) {
+    const auto name = "LJumbo" + std::to_string(c) + ";";
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(type::java_lang_Object());
+    for (int m = 0; m < kMethodsPerClass; ++m) {
+      std::string body = "(";
+      for (int i = 0; i < kStringsPerMethod; ++i) {
+        body += "(const-string \"" + string_name(next++) +
+                "\") (move-result-pseudo-object v0) ";
+      }
+      body += "(return-void))";
+      auto* method =
+          DexMethod::make_method(name + ".m" + std::to_string(m) + ":()V")
+              ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+      method->set_code(assembler::ircode_from_string(body));
+      method->get_code()->set_registers_size(1);
+      creator.add_method(method);
+    }
+    classes_to_add.push_back(creator.create());
+  }
+  store.add_classes(classes_to_add);
+  DexStoresVector stores;
+  stores.push_back(std::move(store));
+  instruction_lowering::normalize_cfg(stores);
+  instruction_lowering::run(stores);
+  auto& classes = stores[0].get_dexen()[0];
+  auto is_string_load = [](const DexInstruction* insn) {
+    return insn->opcode() == DOPCODE_CONST_STRING ||
+           insn->opcode() == DOPCODE_CONST_STRING_JUMBO;
+  };
+  auto string_number = [](const DexInstruction* insn) {
+    const auto str =
+        static_cast<const DexOpcodeString*>(insn)->get_string()->str_copy();
+    return static_cast<uint32_t>(std::stoul(str.substr(1)));
+  };
+  walk::code(classes, [&](DexMethod*, IRCode& code) {
+    for (auto& mie : code) {
+      if (mie.type == MFLOW_DEX_OPCODE && is_string_load(mie.dex_insn)) {
+        const bool starts_jumbo = string_number(mie.dex_insn) % 2 == 0;
+        mie.dex_insn->set_opcode(starts_jumbo ? DOPCODE_CONST_STRING_JUMBO
+                                              : DOPCODE_CONST_STRING);
+      }
+    }
+  });
+  auto temp = redex::make_tmp_dir("fix-jumbos-%%%%-%%%%");
+  redex::create_directories(temp.path + "/meta");
+  ConfigFiles config(Json::Value(Json::objectValue), temp.path);
+  std::unique_ptr<PositionMapper> mapper(
+      PositionMapper::make(temp.path + "/positions"));
+  const auto dex_path = temp.path + "/classes.dex";
+  DexOutput output(
+      dex_path.c_str(), &classes, std::make_shared<GatheredTypes>(&classes),
+      true, 0, &stores[0].get_name(), 0, DebugInfoKind::NoCustomSymbolication,
+      nullptr, config, mapper.get(), nullptr, nullptr);
+  output.prepare(SortMode::DEFAULT, {SortMode::DEFAULT}, config, "dex\n035");
+  output.write();
+  // string_ids_size is the little-endian word at offset 0x38 of the header.
+  std::ifstream dex(dex_path, std::ios::binary);
+  dex.seekg(0x38);
+  uint32_t num_strings = 0;
+  dex.read(reinterpret_cast<char*>(&num_strings), sizeof(num_strings));
+  ASSERT_GT(num_strings, static_cast<uint32_t>(kStrings));
+  const uint32_t first = num_strings - kStrings;
+  ASSERT_LT(first, 0x10000u);
+  size_t wrong = 0;
+  size_t widened_high = 0;
+  size_t kept_high = 0;
+  size_t narrowed_low = 0;
+  size_t kept_low = 0;
+  // Writing moved each method's code into its `DexCode`.
+  walk::methods(classes, [&](DexMethod* method) {
+    for (auto* insn : method->get_dex_code()->get_instructions()) {
+      if (!is_string_load(insn)) {
+        continue;
+      }
+      const uint32_t number = string_number(insn);
+      const bool started_jumbo = number % 2 == 0;
+      const bool needs_jumbo = first + number >= 0x10000;
+      const bool is_jumbo = insn->opcode() == DOPCODE_CONST_STRING_JUMBO;
+      if (is_jumbo != needs_jumbo) {
+        ++wrong;
+      } else if (needs_jumbo) {
+        ++(started_jumbo ? kept_high : widened_high);
+      } else {
+        ++(started_jumbo ? narrowed_low : kept_low);
+      }
+    }
+  });
+  EXPECT_EQ(wrong, 0u);
+  EXPECT_EQ(widened_high + kept_high + narrowed_low + kept_low,
+            static_cast<size_t>(kStrings));
+  EXPECT_GT(widened_high, 0u);
+  EXPECT_GT(kept_high, 0u);
+  EXPECT_GT(narrowed_low, 0u);
+  EXPECT_GT(kept_low, 0u);
+}
+
 class DexIoTest : public RedexTest {
  public:
   DexClasses classes;

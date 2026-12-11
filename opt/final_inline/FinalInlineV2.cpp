@@ -145,10 +145,8 @@ class encoding_visitor
 // is zero (no value, or 0, false, null or 0.0, but not -0.0). Then, whatever
 // order the fields end up in, ART stores into the same fields as it would
 // without this encoding, so the encoding never makes ART overwrite, or stop
-// overwriting, a value those initializers wrote
-// (`website/docs/fb/faq/specbreaker.md`, Limit "Static initializers still run
-// in some order"). This does not stop a later pass that renames, removes or
-// adds fields from changing those stores.
+// overwriting, a value those initializers wrote. Keeps L22. This does not stop
+// a later pass that renames, removes or adds fields from changing those stores.
 // Example: a superclass initializer writes 7 to `A0`. Encoding `A = 5` would
 // store nothing into `A0` while `A` sorts first, but would store 0 into it
 // once renaming moves `A` after `A0`.
@@ -193,6 +191,9 @@ namespace final_inline {
  *
  * Additionally, for static final fields, it returns, as a WholeProgramState,
  * the values that code outside the <clinit> can see.
+ *
+ * Relies on L02: app code that a library call in the <clinit> runs may see a
+ * field's encoded value before the <clinit> would have stored it.
  */
 cp::WholeProgramState analyze_and_simplify_clinits(
     const Scope& scope,
@@ -297,7 +298,8 @@ cp::WholeProgramState analyze_and_simplify_clinits(
     // The initializers that run before this one read the fields before ART
     // installs their encoded values, so they see the default values. That
     // holds whatever the encoded values are, so those reads do not prevent
-    // encoding.
+    // encoding. Keeps L22: joining 0 keeps those reads from being folded to the
+    // values the <clinit> stores.
     const auto read_before_clinit = analysis.analyze_reads_before_clinit(cls);
     for (const auto* field : read_before_clinit.elements()) {
       field_env.update(field, [](const ConstantValue& value) {
@@ -319,6 +321,11 @@ cp::WholeProgramState analyze_and_simplify_clinits(
  * for class with multiple <init>, the outcome of ifields might be different
  * based on which constructor was used when initializing the instance. So
  * we are only considering class with only one <init>.
+ *
+ * The recorded values are those at the end of the constructor.
+ * Relies on L17, L18: no read outside the constructor sees a field's default
+ * value, neither a racy read nor a read of an object created without a
+ * constructor.
  */
 cp::WholeProgramState analyze_and_simplify_inits(
     const Scope& scope,
@@ -404,10 +411,10 @@ cp::WholeProgramState analyze_and_simplify_inits(
     return env.get_field_environment();
   };
   for (const auto& level : group_by_init_deps(scope, possible_cycles)) {
-    std::vector<std::optional<FieldEnvironment>> field_envs(level.size());
-    workqueue_run_for<size_t>(0, level.size(), [&](size_t i) {
-      field_envs[i] = analyze_and_simplify_init(level[i]);
-    });
+    auto field_envs = workqueue_map<std::optional<FieldEnvironment>>(
+        level.size(), [&](size_t i, std::optional<FieldEnvironment>& env) {
+          env = analyze_and_simplify_init(level[i]);
+        });
     // Recording after the whole level keeps `wps` unchanged while it is read.
     for (size_t i = 0; i < level.size(); ++i) {
       if (field_envs[i]) {

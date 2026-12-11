@@ -29,15 +29,17 @@ namespace constant_propagation {
 /*
  * The static fields that a method and the code it runs -- the methods it
  * calls and the class initializers it starts -- may read, or may write.
+ * Relies on L12: the fields that class-loader code reads or
+ * writes when an instruction resolves a type are not counted.
  *
  * These may read any of the fields: a call into a class that is not part of
  * the app (`is_external_call`) unless it runs no app code
  * (`CallsRunningNoAppCode`), which Redex assumes of methods of classes that
- * are not part of the app (liberty "Static Initializers") but not of a call
- * that may dispatch to a method of the app that overrides one; a native method
- * of the app, through JNI; a method excluded from optimization, since it may
- * run other code at run time than the code Redex sees; and code decided at run
- * time. A method allowed to be opaque is assumed to read none.
+ * are not part of the app, relying on L02, but not of a call that may dispatch
+ * to a method of the app that overrides one; a native method of the app,
+ * through JNI; a method excluded from optimization, since it may run other code
+ * at run time than the code Redex sees; and code decided at run time. A method
+ * allowed to be opaque is assumed to read none.
  *
  * For writes, every kind of code above, and methods allowed to be opaque, may
  * write any field: the analysis does not look at their code, so a write
@@ -68,6 +70,10 @@ class StaticFieldAccessAnalysis {
    * Keeping a field unencoded only when such a read can actually precede the
    * write would take a dominance check, and static fields are rarely read
    * while their class initializer runs, so it is not attempted.
+   *
+   * Keeps L22: if A's initializer starts B's, and B's reads a field of A,
+   * `at_insn` and `read_during_clinit` include that field: B's initializer may
+   * read it before A's finishes.
    */
   struct ClinitReads {
     UnorderedMap<const IRInstruction*, Result> at_insn;

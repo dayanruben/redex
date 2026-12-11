@@ -1007,6 +1007,27 @@ TEST_F(SourceBlocksTest, uncovered_throw_delineated_blocks_counts_segments) {
     )
   )"),
             0u);
+  // In a try region the call ends its block, so the `return-void` after it is
+  // in the next block, which has its own source block, and the end of the
+  // call's block has no code to cover. Neither does a move-result, which
+  // belongs to the instruction before it.
+  EXPECT_EQ(count(R"(
+    (
+      (.src_block "LThrowSegments;.bar:()V" 0 (1.0 1.0))
+      (.try_start a)
+      (invoke-static () "LThrowSegments;.baz:()V")
+      (.src_block "LThrowSegments;.bar:()V" 3 (1.0 1.0))
+      (const-class "LThrowSegments;")
+      (move-result-pseudo-object v0)
+      (.try_end a)
+      (.src_block "LThrowSegments;.bar:()V" 1 (1.0 1.0))
+      (return-void)
+      (.catch (a))
+      (.src_block "LThrowSegments;.bar:()V" 2 (1.0 1.0))
+      (return-void)
+    )
+  )"),
+            0u);
 }
 
 // Instrumented builds chain consecutive source blocks. The invoke may throw,
@@ -1693,6 +1714,73 @@ TEST_F(SourceBlocksTest, get_last_source_block_before_non_entry) {
   }
 }
 
+// The code of a block from a position on needs a source block in front of its
+// first instruction that is not a move-result, unless a source block comes
+// first.
+TEST_F(SourceBlocksTest, first_uncovered_insn) {
+  auto* foo_method = create_method("LFoo");
+  foo_method->set_code(assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (invoke-static () "LFoo;.baz:()I")
+      (move-result v1)
+      (.src_block "LFoo;.bar:()V" 1)
+      (const v2 2)
+      (invoke-static () "LFoo;.baz:()I")
+      (move-result v3)
+      (const v4 4)
+      (return-void)
+    )
+  )"));
+  foo_method->get_code()->build_cfg();
+  auto* b = foo_method->get_code()->cfg().entry_block();
+  auto find = [b](IROpcode op, size_t n) {
+    for (auto it = b->begin(); it != b->end(); ++it) {
+      if (it->type == MFLOW_OPCODE && it->insn->opcode() == op && n-- == 0) {
+        return it;
+      }
+    }
+    return b->end();
+  };
+  auto first_invoke = find(OPCODE_INVOKE_STATIC, 0);
+  auto first_move_result = find(OPCODE_MOVE_RESULT, 0);
+  auto second_move_result = find(OPCODE_MOVE_RESULT, 1);
+
+  EXPECT_EQ(source_blocks::first_uncovered_insn(b, b->begin()),
+            std::optional(find(OPCODE_CONST, 0)));
+  // A move-result belongs to the instruction before it: the source block after
+  // it covers the code from it on.
+  EXPECT_EQ(source_blocks::first_uncovered_insn(b, first_move_result),
+            std::nullopt);
+  EXPECT_EQ(
+      source_blocks::first_uncovered_insn(b, first_invoke, first_invoke->insn),
+      std::nullopt);
+  EXPECT_EQ(source_blocks::first_uncovered_insn(b, second_move_result),
+            std::optional(find(OPCODE_CONST, 2)));
+  // Instructions are left, but none from `from` on.
+  EXPECT_EQ(source_blocks::first_uncovered_insn(b, b->end()),
+            std::optional(b->end()));
+}
+
+// A block without any instruction other than the ignored one has no code to
+// cover.
+TEST_F(SourceBlocksTest, first_uncovered_insn_no_instruction_left) {
+  auto* foo_method = create_method("LFoo");
+  foo_method->set_code(assembler::ircode_from_string(R"(
+    (
+      (return-void)
+    )
+  )"));
+  foo_method->get_code()->build_cfg();
+  auto* b = foo_method->get_code()->cfg().entry_block();
+  auto ret = b->get_last_insn();
+
+  EXPECT_EQ(source_blocks::first_uncovered_insn(b, b->begin()),
+            std::optional(ret));
+  EXPECT_EQ(source_blocks::first_uncovered_insn(b, b->begin(), ret->insn),
+            std::nullopt);
+}
+
 // dedup the diamond test code from the DedupBlocks unit tests
 TEST_F(SourceBlocksTest, dedup_diamond_with_interactions) {
   g_redex->instrument_mode = true;
@@ -1959,6 +2047,40 @@ TEST_F(SourceBlocksTest, create_synth_sb_from_val_list) {
 
   EXPECT_EQ(get_blocks_as_txt(bar_method->get_code()->cfg().blocks()),
             R"(B0: LFoo;.bar:()V@4294967295(1:1|0:1|1:0.4))");
+}
+
+// The string load and the call may throw, so the code after each is a
+// throw-delineated segment of its own and gets a source block too.
+TEST_F(SourceBlocksTest, synthetic_source_blocks_cover_every_segment) {
+  auto run = [&]() {
+    auto* method = create_method("LSegments", R"(
+      (
+        (const-string "a")
+        (move-result-pseudo-object v0)
+        (invoke-static (v0) "LSegments;.use:(Ljava/lang/String;)V")
+        (return-void)
+      )
+    )");
+    method->get_code()->build_cfg();
+    SourceBlock sb(DexString::make_string("LSegments;.bar:()V"), 0,
+                   std::vector<SourceBlock::Val>{SourceBlock::Val(1, 1)});
+    source_blocks::insert_synthetic_source_blocks_in_method(
+        method, [&]() { return clone_as_synthetic(&sb, method); });
+    auto& cfg = method->get_code()->cfg();
+    size_t num_sbs = 0;
+    for (auto* b : cfg.blocks()) {
+      num_sbs += source_blocks::gather_source_blocks(b).size();
+    }
+    return std::make_pair(
+        num_sbs,
+        source_blocks::compute(
+            ViolationsHelper::Violation::kUncoveredThrowDelineatedBlocks, cfg));
+  };
+  EXPECT_EQ(run(), std::make_pair(size_t(3), size_t(0)));
+
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  EXPECT_EQ(run(), std::make_pair(size_t(1), size_t(2)));
 }
 
 TEST_F(SourceBlocksTest, metadata_indegrees_test) {
@@ -2435,6 +2557,131 @@ TEST_F(SourceBlocksTest,
   EXPECT_FLOAT_EQ(*sb->get_appear100(0), 90.0f);
   EXPECT_FLOAT_EQ(*sb->get_appear100(1), 50.0f);
 }
+
+// Float addition is not associative: 2^24 + 1 rounds back to 2^24, so adding
+// two counts of 1 to 2^24 one at a time loses both, while adding them first
+// keeps them. The sum must not depend on the order the inputs come in.
+TEST_F(SourceBlocksTest, clone_as_synthetic_summing_ignores_input_order) {
+  const auto* s = DexString::make_string("x");
+  using Val = SourceBlock::Val;
+  SourceBlock big(s, 1, std::vector<Val>{Val(16777216, 10), Val::none()});
+  SourceBlock one_a(s, 2, std::vector<Val>{Val(1, 50), Val(3, 20)});
+  SourceBlock one_b(s, 3, std::vector<Val>{Val(1, 30), Val::none()});
+  std::vector<SourceBlock*> many{&big, &one_a, &one_b};
+  std::sort(many.begin(), many.end());
+  do {
+    auto summed =
+        source_blocks::clone_as_synthetic_summing(many.front(), nullptr, many);
+    ASSERT_TRUE(summed->get_val(0).has_value());
+    EXPECT_EQ(*summed->get_val(0), 16777218.0f);
+    EXPECT_EQ(*summed->get_appear100(0), 50.0f);
+    ASSERT_TRUE(summed->get_val(1).has_value());
+    EXPECT_EQ(*summed->get_val(1), 3.0f);
+    EXPECT_EQ(*summed->get_appear100(1), 20.0f);
+  } while (std::next_permutation(many.begin(), many.end()));
+}
+
+// A method created for call sites gets the same counts whatever order its call
+// sites come in: adding the two counts of 1 to 2^24 one at a time would lose
+// both. A call that never ran still adds no appearance.
+TEST_F(SourceBlocksTest,
+       insert_source_blocks_summing_call_sites_ignores_input_order) {
+  const auto* s = DexString::make_string("x");
+  using Val = SourceBlock::Val;
+  SourceBlock big(s, 1, std::vector<Val>{Val(16777216, 10), Val::none()});
+  SourceBlock one_a(s, 2, std::vector<Val>{Val(1, 50), Val(3, 20)});
+  SourceBlock one_b(s, 3, std::vector<Val>{Val(1, 30), Val::none()});
+  SourceBlock never_ran(s, 4, std::vector<Val>{Val(0, 90), Val(0, 60)});
+  std::vector<SourceBlock*> many{&big, &one_a, &one_b, &never_ran};
+  std::sort(many.begin(), many.end());
+  do {
+    auto* method = create_method("LBar");
+    method->set_code(assembler::ircode_from_string("((return-void))"));
+    method->get_code()->build_cfg();
+    source_blocks::insert_source_blocks_summing_call_sites(method, many);
+    auto* sb = source_blocks::get_first_source_block_of_method(method);
+    ASSERT_NE(sb, nullptr);
+    EXPECT_EQ(sb->get_val(0), std::optional<float>(16777218.0f));
+    EXPECT_EQ(sb->get_appear100(0), std::optional<float>(50.0f));
+    EXPECT_EQ(sb->get_val(1), std::optional<float>(3.0f));
+    EXPECT_EQ(sb->get_appear100(1), std::optional<float>(20.0f));
+  } while (std::next_permutation(many.begin(), many.end()));
+}
+
+namespace {
+
+using CountAndAppear = std::pair<float, float>;
+
+// The count and appear100 of interaction `i` of `sb`, -1 for an unknown value.
+CountAndAppear count_and_appear(const SourceBlock& sb, size_t i) {
+  return {sb.get_val(i).value_or(-1), sb.get_appear100(i).value_or(-1)};
+}
+
+} // namespace
+
+// Each interaction is summed at once, not only the first: ordering whole blocks
+// by their first interaction would add 1 and 1 to 2^24 one at a time in the
+// second one, which gives 2^24.
+TEST_F(SourceBlocksTest, summing_call_sites_sums_every_interaction_at_once) {
+  constexpr float kBig = 16777216.0f; // 2^24
+  const auto* s = DexString::make_string("x");
+  using Val = SourceBlock::Val;
+  SourceBlock a(s, 1, std::vector<Val>{Val(1, 10), Val(kBig, 10)});
+  SourceBlock b(s, 2, std::vector<Val>{Val(2, 20), Val(1, 20)});
+  SourceBlock c(s, 3, std::vector<Val>{Val(3, 30), Val(1, 30)});
+  std::vector<SourceBlock*> many{&a, &b, &c};
+  std::sort(many.begin(), many.end());
+  do {
+    auto summed =
+        source_blocks::clone_as_synthetic_summing(many.front(), nullptr, many);
+    EXPECT_EQ(count_and_appear(*summed, 0), CountAndAppear(6, 30));
+    EXPECT_EQ(count_and_appear(*summed, 1), CountAndAppear(kBig + 2, 30));
+
+    auto* method = create_method("LBar");
+    method->set_code(assembler::ircode_from_string("((return-void))"));
+    method->get_code()->build_cfg();
+    source_blocks::insert_source_blocks_summing_call_sites(method, many);
+    auto* sb = source_blocks::get_first_source_block_of_method(method);
+    ASSERT_NE(sb, nullptr);
+    EXPECT_EQ(count_and_appear(*sb, 0), CountAndAppear(6, 30));
+    EXPECT_EQ(count_and_appear(*sb, 1), CountAndAppear(kBig + 2, 30));
+  } while (std::next_permutation(many.begin(), many.end()));
+
+  // So does `disable_violation_fixes`, which sums the call sites as they are.
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  do {
+    auto* method = create_method("LBar");
+    method->set_code(assembler::ircode_from_string("((return-void))"));
+    method->get_code()->build_cfg();
+    source_blocks::insert_source_blocks_summing_call_sites(method, many);
+    auto* sb = source_blocks::get_first_source_block_of_method(method);
+    ASSERT_NE(sb, nullptr);
+    EXPECT_EQ(count_and_appear(*sb, 1), CountAndAppear(kBig + 2, 30));
+  } while (std::next_permutation(many.begin(), many.end()));
+}
+
+// A method that runs at most once, whichever of two code points makes it run,
+// runs about as often as the more frequent of them.
+TEST_F(SourceBlocksTest, insert_source_blocks_maxing) {
+  const auto* s = DexString::make_string("x");
+  SourceBlock s1(s, 7, std::vector<SourceBlock::Val>{SourceBlock::Val(1, 5)});
+  SourceBlock s2(s, 8,
+                 std::vector<SourceBlock::Val>{SourceBlock::Val(0.5, 90)});
+  auto* method = create_method("LBar");
+  method->set_code(assembler::ircode_from_string("((return-void))"));
+  method->get_code()->build_cfg();
+
+  source_blocks::insert_source_blocks_maxing(method, {});
+  EXPECT_EQ(source_blocks::get_first_source_block_of_method(method), nullptr);
+
+  source_blocks::insert_source_blocks_maxing(method, {&s1, &s2});
+  auto* sb = source_blocks::get_first_source_block_of_method(method);
+  ASSERT_NE(sb, nullptr);
+  EXPECT_EQ(sb->id, SourceBlock::kSyntheticId);
+  EXPECT_FLOAT_EQ(*sb->get_val(0), 1.0f);
+  EXPECT_FLOAT_EQ(*sb->get_appear100(0), 90.0f);
+}
 TEST_F(SourceBlocksTest, violation_name_round_trip) {
   for (size_t i = 0;
        i != static_cast<size_t>(ViolationsHelper::Violation::ViolationSize);
@@ -2454,9 +2701,8 @@ TEST_F(SourceBlocksTest, violation_name_to_enum_rejects_unknown_names) {
   EXPECT_EQ(violation_name_to_enum(""), std::nullopt);
 }
 
-// Reporting no top-N list at all is a reasonable thing to configure. Before
-// `top_n` became configurable it was the literal 10, so the ranking code never
-// saw an empty list; now `top_n: 0` reaches `back()` on one.
+// Reporting no top-N list at all is a reasonable thing to configure:
+// violations still count, but no method appears in `top_changes`.
 TEST_F(SourceBlocksTest, violations_helper_tolerates_zero_top_n) {
   constexpr const char* kCode = R"(
     (
@@ -2489,8 +2735,7 @@ TEST_F(SourceBlocksTest, violations_helper_tolerates_zero_top_n) {
       0u);
   code->clear_cfg();
 
-  // The regressed method has nowhere to be ranked. Without the guard this
-  // dereferences back() on an empty vector, whose data() is null.
+  // The regressed method has nowhere to be ranked.
   vh.process(nullptr);
 }
 namespace {
@@ -2572,6 +2817,76 @@ TEST_F(SourceBlocksTest, violations_helper_reports_to_metrics_sink) {
   auto name = show(method);
   EXPECT_EQ(sink.get("top_changes.0.delta." + name), expected_violations);
   EXPECT_TRUE(sink.get("top_changes.0.size." + name).has_value());
+}
+
+// `top_changes` lists the `top_n` most regressed methods in `MethodDelta`'s
+// order, whatever order the parallel workers deliver them in. Four methods of
+// one size gain 1, 2, 3 and 4 violations; with `top_n` 3 the report is the
+// gain-4, gain-3 and gain-2 methods, in that order. The order the workers hand
+// methods over can vary from run to run, so the check repeats.
+TEST_F(SourceBlocksTest, violations_helper_ranks_top_changes_in_one_order) {
+  constexpr size_t kMethods = 4;
+  constexpr size_t kTopN = 3;
+  for (size_t round = 0; round != 20; ++round) {
+    // `methods[gain - 1]` gains `gain` uncovered blocks.
+    std::vector<DexMethod*> methods;
+    ::Scope scope;
+    for (size_t gain = 1; gain <= kMethods; ++gain) {
+      auto* method = create_method("LTopChanges", kBranchWithSourceBlocks);
+      ASSERT_NE(method, nullptr);
+      methods.push_back(method);
+      // @lint-ignore NULLSAFECLANG (guarded by ASSERT_NE above)
+      scope.push_back(type_class(method->get_class()));
+    }
+
+    ViolationsHelper::Params params;
+    params.kinds = {ViolationsHelper::Violation::kUncoveredSourceBlocks};
+    params.top_n = kTopN;
+    ViolationsHelper vh(params, scope);
+
+    for (size_t gain = 1; gain <= kMethods; ++gain) {
+      auto* code = methods[gain - 1]->get_code();
+      ASSERT_NE(code, nullptr);
+      // @lint-ignore NULLSAFECLANG (guarded by ASSERT_NE above)
+      code->build_cfg();
+      size_t removed = 0;
+      for (auto* b : code->cfg().blocks()) {
+        if (removed == gain) {
+          break;
+        }
+        for (auto it = b->begin(); it != b->end(); ++it) {
+          if (it->type == MFLOW_SOURCE_BLOCK) {
+            b->remove_mie(it);
+            ++removed;
+            break;
+          }
+        }
+      }
+      ASSERT_EQ(compute(ViolationsHelper::Violation::kUncoveredSourceBlocks,
+                        code->cfg()),
+                gain);
+      code->clear_cfg();
+    }
+
+    RecordingSink sink;
+    vh.process(&sink);
+
+    for (size_t i = 0; i != kTopN; ++i) {
+      auto* expected = methods[kMethods - 1 - i];
+      EXPECT_EQ(sink.get("top_changes." + std::to_string(i) + ".delta." +
+                         show(expected)),
+                static_cast<int64_t>(kMethods - i))
+          << "round " << round << ", rank " << i;
+    }
+    size_t reported = 0;
+    for (const auto& [key, value] : sink.metrics) {
+      if (key.starts_with("top_changes.") &&
+          key.find(".delta.") != std::string::npos) {
+        ++reported;
+      }
+    }
+    EXPECT_EQ(reported, kTopN) << "round " << round;
+  }
 }
 
 TEST_F(SourceBlocksTest, violations_helper_reports_nothing_without_a_sink) {
@@ -2757,6 +3072,107 @@ TEST_F(SourceBlocksTest, coverage_tracking_leaves_linear_code_linear) {
   EXPECT_FALSE(code->cfg_built());
   EXPECT_EQ(sink.get("~blocks~count"), 4);
   EXPECT_EQ(sink.get("~blocks~with~source~blocks"), 4);
+}
+
+// The members of a chain run together, so a later member must not claim more
+// runs than an earlier one. The values compare as in the ChainAndDom check: a
+// missing value is cold, so it is no violation before a member that never ran
+// but one before a member that ran, and counts within float noise of each other
+// are equal.
+TEST_F(SourceBlocksTest, in_chain_violations_compare_like_chain_and_dom) {
+  auto count = [&](const SourceBlock::Val& head, const SourceBlock::Val& tail) {
+    auto* method = create_method("LInChain");
+    method->set_code(assembler::ircode_from_string(R"(
+      (
+        (.src_block "LInChain;.bar:()V" 0 (1.0 1.0))
+        (return-void)
+      )
+    )"));
+    auto* code = method->get_code();
+    code->build_cfg();
+    auto* sb = source_blocks::get_first_source_block(code->cfg().entry_block());
+    sb->set_at(0, head);
+    sb->next = std::make_unique<SourceBlock>(
+        DexString::make_string("LInChain;.bar:()V"), 1,
+        std::vector<SourceBlock::Val>{tail});
+    auto stores = make_stores(type_class(method->get_class()));
+    RecordingSink sink;
+    track_source_block_coverage(sink, stores);
+    EXPECT_EQ(sink.get("~flow~violation~in~chain"),
+              sink.get("~flow~violation~in~chain~one"));
+    return sink.get("~flow~violation~in~chain").value_or(-1);
+  };
+  const auto none = SourceBlock::Val::none();
+  EXPECT_EQ(count(none, SourceBlock::Val(0, 0)), 0);
+  EXPECT_EQ(count(none, SourceBlock::Val(2, 50)), 1);
+  EXPECT_EQ(count(SourceBlock::Val(0, 0), SourceBlock::Val(2, 50)), 1);
+  EXPECT_EQ(count(SourceBlock::Val(1, 50), SourceBlock::Val(3, 50)), 1);
+  EXPECT_EQ(count(SourceBlock::Val(3, 50), SourceBlock::Val(1, 50)), 0);
+  EXPECT_EQ(count(SourceBlock::Val(3, 50), SourceBlock::Val(3.0000002f, 50)),
+            0);
+}
+
+// A static method without parameters whose code starts with a loop: the loop
+// header is the entry block, and the latch's back edge is its only edge in.
+// The method's start enters it too, which no edge records. Values are count
+// and appear100.
+static std::string loop_at_entry(const std::string& entry_vals,
+                                 const std::string& latch_vals) {
+  return R"(
+    (
+      (:head)
+      (.src_block "LFoo;.bar:()V" 0 ()" +
+         entry_vals + R"())
+      (invoke-static () "LFoo;.a:()Z")
+      (move-result v0)
+      (if-nez v0 :exit)
+
+      (.src_block "LFoo;.bar:()V" 1 ()" +
+         latch_vals + R"())
+      (invoke-static () "LFoo;.b:()Z")
+      (move-result v0)
+      (if-nez v0 :head)
+
+      (:exit)
+      (.src_block "LFoo;.bar:()V" 2 (1.0 1.0))
+      (return-void)
+    )
+  )";
+}
+
+// The method ran once and `a()` returned true, so the latch never ran. The
+// entry block's count comes from the method's start, not from the latch.
+TEST_F(SourceBlocksTest, hot_no_hot_pred_skips_entry_block_with_back_edge) {
+  auto* method = create_method("LLoopAtEntryPred");
+  method->set_code(
+      assembler::ircode_from_string(loop_at_entry("1.0 1.0", "0.0 1.0")));
+  auto* code = method->get_code();
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  ASSERT_EQ(1u, cfg.entry_block()->preds().size());
+
+  EXPECT_EQ(0u, compute(ViolationsHelper::Violation::kHotNoHotPred, cfg));
+}
+
+// The method appeared in the profile, but its entry block has count 0. The
+// per-block coverage counter finds the entry block by identity, as the
+// per-method count does, though the back edge gives it a predecessor.
+TEST_F(SourceBlocksTest,
+       hot_method_cold_entry_finds_entry_block_with_back_edge) {
+  auto* method = create_method("LLoopAtEntryCold");
+  method->set_code(
+      assembler::ircode_from_string(loop_at_entry("0.0 1.0", "0.0 1.0")));
+  auto* code = method->get_code();
+  code->build_cfg();
+  ASSERT_EQ(1u, code->cfg().entry_block()->preds().size());
+  auto stores = make_stores(type_class(method->get_class()));
+
+  RecordingSink sink;
+  track_source_block_coverage(sink, stores);
+
+  EXPECT_EQ(sink.get("~flow~violation~seen~method~cold~entry"), 1);
+  EXPECT_EQ(1u, compute(ViolationsHelper::Violation::kHotMethodColdEntry,
+                        code->cfg()));
 }
 
 TEST_F(SourceBlocksTest, parse_source_block_descriptor_round_trips_show) {
@@ -3203,7 +3619,7 @@ TEST_F(SourceBlocksTest, add_source_blocks_pairwise) {
   other->build_cfg();
   auto* block = into->cfg().entry_block();
 
-  EXPECT_TRUE(add_source_blocks_pairwise(block, from->cfg().entry_block()));
+  EXPECT_TRUE(add_source_blocks_pairwise(block, {from->cfg().entry_block()}));
   auto sbs = gather_source_blocks(block);
   ASSERT_EQ(sbs.size(), 2);
   EXPECT_FLOAT_EQ(sbs[0]->get_val(0).value(), 4);
@@ -3214,21 +3630,66 @@ TEST_F(SourceBlocksTest, add_source_blocks_pairwise) {
   EXPECT_TRUE(have_same_source_block_counts(block, from->cfg().entry_block()));
   EXPECT_FALSE(
       have_same_source_block_counts(block, other->cfg().entry_block()));
-  EXPECT_FALSE(add_source_blocks_pairwise(block, other->cfg().entry_block()));
+  EXPECT_FALSE(add_source_blocks_pairwise(
+      block, {from->cfg().entry_block(), other->cfg().entry_block()}));
   EXPECT_FLOAT_EQ(sbs[0]->get_val(0).value(), 4);
+  EXPECT_FLOAT_EQ(sbs[1]->get_val(0).value(), 6);
+}
+
+// Adding several source blocks at once sums each interaction's known values in
+// one rounding, so the survivor and the order of the others do not matter:
+// 2^24 + 1 + 1 is 2^24 + 2, where adding 1 to 2^24 twice gives 2^24.
+TEST_F(SourceBlocksTest, add_of_several_does_not_depend_on_order) {
+  constexpr float kBig = 16777216.0f; // 2^24
+  const auto* name = DexString::make_string("LFoo;.bar:()V");
+  auto make = [&](const std::vector<SourceBlock::Val>& vals) {
+    return SourceBlock(name, 0, vals);
+  };
+  const auto none = SourceBlock::Val::none();
+  // Interaction 0 adds up 2^24, 1 and 1; interaction 1 has an unknown value,
+  // which adds nothing; interaction 2 is unknown everywhere and stays so.
+  std::vector<SourceBlock> blocks;
+  blocks.push_back(make({SourceBlock::Val(kBig, 10), none, none}));
+  blocks.push_back(
+      make({SourceBlock::Val(1, 30), SourceBlock::Val(2, 5), none}));
+  blocks.push_back(
+      make({SourceBlock::Val(1, 20), SourceBlock::Val(3, 7), none}));
+  for (size_t survivor = 0; survivor < blocks.size(); survivor++) {
+    SourceBlock into(blocks[survivor]);
+    std::vector<const SourceBlock*> others;
+    for (size_t i = 0; i < blocks.size(); i++) {
+      if (i != survivor) {
+        others.push_back(&blocks[i]);
+      }
+    }
+    into.add(others);
+    EXPECT_EQ(into.get_val(0).value(), kBig + 2) << "survivor " << survivor;
+    EXPECT_EQ(into.get_appear100(0).value(), 30) << "survivor " << survivor;
+    EXPECT_EQ(into.get_val(1).value(), 5) << "survivor " << survivor;
+    EXPECT_EQ(into.get_appear100(1).value(), 7) << "survivor " << survivor;
+    EXPECT_FALSE(into.get_val(2)) << "survivor " << survivor;
+  }
+
+  // An interaction past a block's `vals_size` gets nothing from it.
+  SourceBlock into = make({SourceBlock::Val(1, 1), SourceBlock::Val(1, 1)});
+  SourceBlock shorter = make({SourceBlock::Val(2, 2)});
+  into.add(std::vector<const SourceBlock*>{&shorter});
+  EXPECT_EQ(into.get_val(0).value(), 3);
+  EXPECT_EQ(into.get_val(1).value(), 1);
 }
 
 namespace {
 
-// Logs `method` the way `methods_to_vis` asks for, with the
-// `print_all_violations` listing when `print_all` is set, and returns the log.
-std::string log_hot_no_hot_pred(DexMethod* method,
+// Logs the method `entry` names in `scope` the way `methods_to_vis` asks for,
+// with the `print_all_violations` listing when `print_all` is set, and returns
+// the log.
+std::string log_hot_no_hot_pred(const ::Scope& scope,
+                                const std::string& entry,
                                 bool ignore_undefined = false,
                                 bool print_all = false) {
-  ::Scope scope{type_class(method->get_class())};
   ViolationsHelper::Params params;
   params.kinds = {ViolationsHelper::Violation::kHotNoHotPred};
-  params.to_vis = {show(method)};
+  params.to_vis = {entry};
   params.ignore_undefined = ignore_undefined;
   params.print_all_violations = print_all;
   testing::internal::CaptureStderr();
@@ -3236,6 +3697,23 @@ std::string log_hot_no_hot_pred(DexMethod* method,
   auto log = testing::internal::GetCapturedStderr();
   vh.silence();
   return log;
+}
+
+// Logs `method`, in a scope of its own class, by its current name.
+std::string log_hot_no_hot_pred(DexMethod* method,
+                                bool ignore_undefined = false,
+                                bool print_all = false) {
+  return log_hot_no_hot_pred(::Scope{type_class(method->get_class())},
+                             show(method), ignore_undefined, print_all);
+}
+
+size_t count_occurrences(const std::string& text, const std::string& what) {
+  size_t count = 0;
+  for (auto pos = text.find(what); pos != std::string::npos;
+       pos = text.find(what, pos + what.size())) {
+    ++count;
+  }
+  return count;
 }
 
 // The ids of the source blocks the HotNoHotPred printout in `log` marks as
@@ -3375,6 +3853,38 @@ TEST_F(SourceBlocksTest,
   EXPECT_EQ(count_hot_no_hot_pred(method, /*ignore_undefined=*/true), 1u);
   EXPECT_EQ(marked_hot_no_hot_pred(method, /*ignore_undefined=*/true),
             std::vector<uint32_t>{1});
+}
+
+// `methods_to_vis` names a method by the name its source blocks record, which
+// a class rename does not change. After the rename, the named method is logged
+// once, under its own heading and not as a carrier, and a method that carries
+// its source blocks is logged as their carrier.
+TEST_F(SourceBlocksTest, methods_to_vis_logs_method_once_after_class_rename) {
+  auto* method = create_method("LVisRenamed");
+  auto name = show(method);
+  auto code = "((.src_block \"" + name + "\" 0 (1.0 1.0)) (return-void))";
+  method->set_code(assembler::ircode_from_string(code));
+  auto* carrier = create_method("LVisCarrier");
+  carrier->set_code(assembler::ircode_from_string(code));
+
+  // What RenameClassesPassV2 does to each class it renames.
+  method->get_class()->set_name(DexString::make_string("LVisRenamedTo;"));
+  ASSERT_NE(show(method), name);
+  ASSERT_EQ(DexMethod::get_method(name), method);
+
+  auto log = log_hot_no_hot_pred(::Scope{type_class(method->get_class()),
+                                         type_class(carrier->get_class())},
+                                 name);
+
+  EXPECT_EQ(count_occurrences(log, "=== " + show(method) + " ==="), 1u) << log;
+  EXPECT_EQ(count_occurrences(log, "### METHOD " + show(method) + " "), 0u)
+      << log;
+  EXPECT_EQ(count_occurrences(log, "=== " + show(carrier) + " ==="), 1u) << log;
+  EXPECT_EQ(
+      count_occurrences(log, "### METHOD " + show(carrier) +
+                                 " HAS SOURCE BLOCKS FROM " + name + " ###"),
+      1u)
+      << log;
 }
 
 namespace {

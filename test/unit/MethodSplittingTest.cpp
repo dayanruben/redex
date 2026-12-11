@@ -24,6 +24,7 @@
 #include "SplittableClosures.h"
 
 #include "ConfigFiles.h"
+#include "CppUtil.h"
 #include "Creators.h"
 #include "Debug.h"
 #include "DeterministicContainers.h"
@@ -31,6 +32,7 @@
 #include "DexLimits.h"
 #include "IRAssembler.h"
 #include "IRTypeChecker.h"
+#include "RedexContext.h"
 #include "RedexTest.h"
 #include "Show.h"
 #include "SourceBlocks.h"
@@ -971,6 +973,7 @@ TEST_F(MethodSplitterTest, SplitHotColdSwitch) {
       (.pos:dbg_0 "LFoo;.bar:(I)I" RedexGenerated 0)
       (invoke-static (v0) "LFoo;.bar$split$hot_cold0:(I)I")
       (move-result v0)
+      (.src_block "LFoo;.bar:(I)I" 4294967295 (0.0 0.0))
       (return v0)
     (:c 2)
       (.src_block "LFoo;.bar:()V" 5 (0.5 0.5))
@@ -2377,6 +2380,45 @@ TEST_F(MethodSplitterTest,
   }
 }
 
+// With `disable_violation_fixes` set, the split's copies of the blocks it
+// shares with the host keep the host's values in every interaction, also where
+// the cold path has only an unknown value or zeros.
+TEST_F(MethodSplitterTest, SharedCopiesKeepHostValuesWithFixesDisabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto [cls, method] = create("(I)I", shared_copy_fixture());
+  method->get_code()->build_cfg();
+  auto* head = profile_block(method, 3);
+  auto* private_block = profile_block(method, 5);
+  auto* join = profile_block(method, 4);
+  auto* tail = profile_block(method, 6);
+  ASSERT_NE(head, nullptr);
+  ASSERT_NE(private_block, nullptr);
+  ASSERT_NE(join, nullptr);
+  ASSERT_NE(tail, nullptr);
+  replace_test_profile(head, {{0, 0}, {0, 0}});
+  replace_test_profile(private_block, {{0, 0}, {0, 0}});
+  replace_test_profile(join, {{10, 80}, {20, 81}});
+  replace_test_profile(tail, {{30, 90}, {40, 91}});
+  auto* head_sb = source_blocks::get_first_source_block(head);
+  head_sb->next = std::make_unique<SourceBlock>(
+      head_sb->src, 50,
+      std::vector<SourceBlock::Val>{SourceBlock::Val::none(), {0, 0}});
+  auto* split = make_source_block_copy(cls, method, {head});
+  ASSERT_NE(split, nullptr);
+  auto* copy_join = profile_block(split, 4);
+  auto* copy_tail = profile_block(split, 6);
+  ASSERT_NE(copy_join, nullptr);
+  ASSERT_NE(copy_tail, nullptr);
+  for (size_t i = 0; i < 2; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(source_blocks::get_first_source_block(copy_join)->get_val(i),
+              std::optional<float>{i == 0 ? 10.0f : 20.0f});
+    EXPECT_EQ(source_blocks::get_first_source_block(copy_tail)->get_val(i),
+              std::optional<float>{i == 0 ? 30.0f : 40.0f});
+  }
+}
+
 TEST_F(MethodSplitterTest, SharedLoopCopyDoesNotResurrectHotBackedgeCounts) {
   auto [cls, method] = create("(I)I", shared_copy_fixture(true));
   method->get_code()->build_cfg();
@@ -3205,4 +3247,54 @@ TEST_F(MethodSplitterTest, DexOutOfMethodRefsIsNotRevisited) {
         split_one_dex(classes, config, reserved_mrefs, /* reserved_trefs */ 0);
     EXPECT_EQ(res.stats.iterations, room == 1 ? 1u : 2u) << room;
   }
+}
+
+// A block that only returns is copied into a predecessor that goes only to
+// it, and the copy runs as often as that predecessor exits: as often as its
+// last source block says, the last of a chain. The source blocks chained in
+// the copy describe one point, so every one of them takes that count, not
+// only the first.
+TEST_F(MethodSplitterTest, ReturnCopyGivesEveryChainedSourceBlockItsCount) {
+  auto copied_chain = [&](bool disable_violation_fixes) {
+    auto [cls, m] = create("(I)I", R"(
+      (
+        (load-param v0)
+        (.src_block "LFoo;.bar:(I)I" 1 (10.0 100.0))
+        (if-eqz v0 :return)
+        (.src_block "LFoo;.bar:(I)I" 2 (4.0 100.0))
+        (add-int v0 v0 v0)
+        (goto :return)
+      (:return)
+        (.src_block "LFoo;.bar:(I)I" 3 (10.0 100.0))
+        (return v0)
+      ))");
+    m->get_code()->build_cfg();
+    auto chain = [](cfg::Block* b, uint32_t id, float val) {
+      source_blocks::get_last_source_block(b)->next =
+          std::make_unique<SourceBlock>(
+              DexString::make_string("LFoo;.baz:()V"), id,
+              std::vector<SourceBlock::Val>{SourceBlock::Val(val, 100.0)});
+    };
+    auto* pred = profile_block(m, 2);
+    auto* ret = profile_block(m, 3);
+    EXPECT_NE(pred, nullptr);
+    EXPECT_NE(ret, nullptr);
+    if (pred == nullptr || ret == nullptr) {
+      return std::vector<float>{};
+    }
+    chain(pred, 6, 3.0);
+    chain(ret, 7, 10.0);
+    g_redex->disable_violation_fixes = disable_violation_fixes;
+    method_splitting_impl::normalize_cfg_for_splitting(m);
+    g_redex->disable_violation_fixes = false;
+    std::vector<float> vals;
+    for (auto* sb = source_blocks::get_last_source_block(pred); sb != nullptr;
+         sb = sb->next.get()) {
+      vals.push_back(sb->get_val(0).value_or(-1));
+    }
+    m->get_code()->clear_cfg();
+    return vals;
+  };
+  EXPECT_EQ(copied_chain(false), (std::vector<float>{3.0f, 3.0f}));
+  EXPECT_EQ(copied_chain(true), (std::vector<float>{4.0f, 10.0f}));
 }

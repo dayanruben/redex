@@ -28,6 +28,7 @@ using ClassHierarchy =
  * This module builds a DAG that enables us to quickly answer the following
  * question: Given a method reference, what is the set of methods that it could
  * possibly resolve to at runtime?
+ * Relies on L10: no type missing from the input overrides a method of the app.
  */
 namespace method_override_graph {
 
@@ -251,6 +252,10 @@ bool any_overridden_methods(
     const std::function<bool(const DexMethod*)>& f = [](auto*) { return true; },
     bool include_interfaces = false);
 
+// The app classes that override Object.finalize(), and their app subclasses.
+// Relies on L01: an app class that inherits finalize() only from a class that
+// is not part of the app is not in this set, so a caller may remove its
+// allocation, and that finalizer then never runs.
 UnorderedSet<DexClass*> get_classes_with_overridden_finalize(
     const Graph& method_override_graph, const ClassHierarchy& class_hierarchy);
 
@@ -297,9 +302,9 @@ struct CallTargets {
  * method it resolves to from its own class), and that method's overrides.
  *
  * The call's targets are unknown when:
- * - a virtual or interface call's `callee` may have an implementation created
- *   at run time, such as a `Proxy`
- *   (`method::may_have_runtime_implementations`);
+ * - a virtual or interface call's `callee` is a method that a class created at
+ *   run time, such as a `Proxy`, may implement
+ *   (`may_be_implemented_at_runtime`);
  * - an override is external;
  * - `method_ref`'s class, for a virtual or interface call, is not in the input;
  * - a receiver class resolves to no method or to an external one, as when

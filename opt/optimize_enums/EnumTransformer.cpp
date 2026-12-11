@@ -89,6 +89,8 @@ using namespace optimize_enums;
 using namespace dex_asm;
 using EnumAttributeMap = UnorderedMap<const DexType*, EnumAttributes>;
 namespace ptrs = local_pointers;
+// The source blocks of a generated method's call sites.
+using CallSiteSourceBlocks = std::vector<std::unique_ptr<SourceBlock>>;
 
 /**
  * A structure holding the enum utils and constant values.
@@ -96,12 +98,10 @@ namespace ptrs = local_pointers;
 struct EnumUtil {
   std::vector<DexFieldRef*> m_fields;
 
-  // Store the needed helper methods for toString(), valueOf() and other
-  // invocations at Code transformation phase, then implement these methods
-  // later. Also stores the source block at the callsite to duplicate into these
-  // methods.
-  ConcurrentMap<DexMethodRef*, std::unique_ptr<SourceBlock>>
-      m_substitute_methods;
+  // Stores each substitute method's call-site source blocks. The `values(I)`
+  // substitute is created with the holders; the other substitutes are created
+  // after the walk. All get their combined source blocks after the walk.
+  ConcurrentMap<DexMethodRef*, CallSiteSourceBlocks> m_substitute_methods;
 
   // Store virtual and direct methods of candidate enums that will be
   // made static later.
@@ -115,6 +115,11 @@ struct EnumUtil {
   // are called from methods of another package, so that they are made public
   // later.
   InsertOnlyConcurrentSet<DexClass*> m_classes_to_make_public;
+
+  // The call-site source blocks of the methods in
+  // `m_get_instance_field_methods`, to combine into them.
+  ConcurrentMap<DexMethodRef*, CallSiteSourceBlocks>
+      m_get_instance_field_source_blocks;
 
   DexMethodRef* m_values_method_ref = nullptr;
   size_t m_num_holders{0};
@@ -172,9 +177,22 @@ struct EnumUtil {
 
   explicit EnumUtil(const Config& config) : m_config(config) {}
 
-  void create_util_class(DexStoresVector* stores, uint32_t fields_count) {
-    auto classes =
-        make_enumutils_classes(std::min(fields_count, m_config.max_enum_size));
+  /**
+   * A boxed enum's number of constants and a copy of the first source block of
+   * its `<clinit>`, taken before the pass changes that method.
+   * `entry_source_block` is never null: an enum whose `<clinit>` has no source
+   * block is left out.
+   */
+  struct BoxedEnumClinit {
+    uint32_t num_constants;
+    std::unique_ptr<SourceBlock> entry_source_block;
+  };
+
+  void create_util_class(DexStoresVector* stores,
+                         uint32_t fields_count,
+                         const std::vector<BoxedEnumClinit>& boxed_clinits) {
+    auto classes = make_enumutils_classes(
+        std::min(fields_count, m_config.max_enum_size), boxed_clinits);
     m_num_holders = classes.size();
     auto& dexen = (*stores)[0].get_dexen()[0];
     dexen.insert(dexen.end(), classes.begin(), classes.end());
@@ -187,28 +205,25 @@ struct EnumUtil {
 
   void collect_callsite_source_blocks(DexMethodRef* method,
                                       SourceBlock* prev_sb) {
-    m_substitute_methods.update(method, [method, prev_sb](auto&, auto& value,
-                                                          bool exists) {
-      if (!exists || value == nullptr) {
-        if (prev_sb == nullptr) {
-          value = nullptr;
-        } else if (g_redex->disable_violation_fixes) {
-          value = source_blocks::clone_as_synthetic(prev_sb, method->as_def());
-        } else {
-          value = source_blocks::clone_as_synthetic(prev_sb, method->as_def(),
-                                                    SourceBlock::Val::none());
-          source_blocks::add_call_site_source_block(*value, *prev_sb);
-        }
-      } else if (prev_sb != nullptr) {
-        // Distinct candidate methods' calls all reach the one substitute
-        // method, so their counts add up
-        if (g_redex->disable_violation_fixes) {
-          value->max(*prev_sb);
-        } else {
-          source_blocks::add_call_site_source_block(*value, *prev_sb);
-        }
-      }
-    });
+    collect_callsite_source_blocks(&m_substitute_methods, method, prev_sb);
+  }
+
+  static void collect_callsite_source_blocks(
+      ConcurrentMap<DexMethodRef*, CallSiteSourceBlocks>* callsite_sbs,
+      DexMethodRef* method,
+      SourceBlock* prev_sb) {
+    std::unique_ptr<SourceBlock> synthetic_block =
+        prev_sb == nullptr
+            ? nullptr
+            : source_blocks::clone_as_synthetic(prev_sb, method->as_def());
+    // Insert the entry even without a source block: substitutes are created
+    // for the keys of `m_substitute_methods`, and getters look up their entry.
+    callsite_sbs->update(
+        method, [&synthetic_block](auto&, auto& value, bool /* exists */) {
+          if (synthetic_block != nullptr) {
+            value.push_back(std::move(synthetic_block));
+          }
+        });
   }
 
   /**
@@ -346,22 +361,27 @@ struct EnumUtil {
   /**
    * Returns a method ref to LCandidateEnum;.redex$OE$get_iField:(Integer)X
    * where `X` is the type of the instance field `iField`.
-   * Store the method ref at the same time.
+   * Store the method ref and the call-site source block at the same time.
    */
-  DexMethodRef* add_get_ifield_method(DexType* enum_type, DexFieldRef* ifield) {
-    return *m_get_instance_field_methods
-                .get_or_create_and_assert_equal(
-                    ifield,
-                    [&](auto*) {
-                      auto* proto = DexProto::make_proto(
-                          ifield->get_type(),
-                          DexTypeList::make_type_list({INTEGER_TYPE}));
-                      const auto* method_name = DexString::make_string(
-                          "redex$OE$get_" + ifield->str());
-                      return DexMethod::make_method(enum_type, method_name,
-                                                    proto);
-                    })
-                .first;
+  DexMethodRef* add_get_ifield_method(DexType* enum_type,
+                                      DexFieldRef* ifield,
+                                      SourceBlock* prev_sb) {
+    auto* method =
+        *m_get_instance_field_methods
+             .get_or_create_and_assert_equal(
+                 ifield,
+                 [&](auto*) {
+                   auto* proto = DexProto::make_proto(
+                       ifield->get_type(),
+                       DexTypeList::make_type_list({INTEGER_TYPE}));
+                   const auto* method_name =
+                       DexString::make_string("redex$OE$get_" + ifield->str());
+                   return DexMethod::make_method(enum_type, method_name, proto);
+                 })
+             .first;
+    collect_callsite_source_blocks(&m_get_instance_field_source_blocks, method,
+                                   prev_sb);
+    return method;
   }
 
   /**
@@ -405,7 +425,9 @@ struct EnumUtil {
    * first reads one of its fields or values() needs its block. Otherwise one
    * class holds every value.
    */
-  std::vector<DexClass*> make_enumutils_classes(uint32_t fields_count) {
+  std::vector<DexClass*> make_enumutils_classes(
+      uint32_t fields_count,
+      const std::vector<BoxedEnumClinit>& boxed_clinits) {
     // Note that the EnumUtilsFieldAnalyzer recognizes the fXXX fields of these
     // classes through enum_utils, by their names and the holder flag that
     // `enum_utils::record_holder` sets.
@@ -425,7 +447,7 @@ struct EnumUtil {
                            ? fields_count
                            : std::min(split_size, fields_count - first);
       auto& holder = holders.emplace_back(make_holder_class(
-          enum_utils::holder_name(family, chunk), first, count));
+          enum_utils::holder_name(family, chunk), first, count, boxed_clinits));
       m_fields.insert(m_fields.end(), holder.fields.begin(),
                       holder.fields.end());
     }
@@ -443,7 +465,8 @@ struct EnumUtil {
 
   Holder make_holder_class(const std::string& name,
                            uint32_t first,
-                           uint32_t count) {
+                           uint32_t count,
+                           const std::vector<BoxedEnumClinit>& boxed_clinits) {
     DexType* type = DexType::make_type(name);
     ClassCreator cc(type);
     cc.set_access(ACC_PUBLIC | ACC_FINAL);
@@ -468,6 +491,20 @@ struct EnumUtil {
     clinit_code->push_back(dasm(OPCODE_RETURN_VOID));
     clinit_code->build_cfg();
     clinit_code->cfg().recompute_registers_size();
+    // The boxed enums with more than `first` constants use this holder's
+    // values. Its <clinit> runs at most once, the first time code reads one of
+    // those values. Each such read replaces a use of one of those enums, which
+    // ran that enum's <clinit> unless code had used the enum before. So each
+    // block here gets the largest counts among the first source blocks of
+    // those enums' <clinit>s; their sum would count one run several times.
+    std::vector<SourceBlock*> reader_source_blocks;
+    for (const auto& boxed : boxed_clinits) {
+      if (boxed.num_constants > first) {
+        reader_source_blocks.push_back(boxed.entry_source_block.get());
+      }
+    }
+    source_blocks::insert_source_blocks_maxing(clinit_method,
+                                               reader_source_blocks);
     return {cls, values_field, first, count, std::move(fields)};
   }
 
@@ -902,7 +939,7 @@ class CodeTransformer final {
     case OPCODE_IGET_BYTE:
     case OPCODE_IGET_CHAR:
     case OPCODE_IGET_SHORT:
-      update_iget(cfg, block, mie);
+      update_iget(cfg, block, mie, prev_sb);
       break;
     case OPCODE_INVOKE_VIRTUAL: {
       auto* method = insn->get_method();
@@ -940,7 +977,7 @@ class CodeTransformer final {
       if (method == m_enum_util->STRING_VALUEOF_METHOD) {
         update_invoke_string_valueof(env, cfg, block, mie, prev_sb);
       } else if (is_enum_values(method)) {
-        update_invoke_values(env, cfg, block, mie);
+        update_invoke_values(env, cfg, block, mie, prev_sb);
       } else if (is_enum_valueof(method)) {
         update_invoke_valueof(env, cfg, block, mie, prev_sb);
       }
@@ -985,9 +1022,9 @@ class CodeTransformer final {
    * did: a read of one of its constants or a call of its `values()`. Their
    * replacements read a `$EnumUtils` holder or call its `values(int)`, which
    * initialize only that holder. An initializer that has no effect outside its
-   * class may be skipped (specbreaker.md, "Static Initializers"); any other
-   * keeps running, through an `init-class` (InitClassesWithSideEffects, as
-   * FinalInlinePassV2 keeps the initialization of the fields it folds).
+   * class may be skipped, relying on L02; any other keeps running, through an
+   * `init-class` (InitClassesWithSideEffects, as FinalInlinePassV2 keeps the
+   * initialization of the fields it folds).
    * Inside the enum's own methods, InitClassLoweringPass prunes it.
    */
   std::vector<IRInstruction*> init_enum_insns(const DexType* enum_type) {
@@ -1032,6 +1069,8 @@ class CodeTransformer final {
       always_assert(
           m_enum_util->m_config.breaking_reference_equality_allowlist.count(
               field->get_type()));
+      // Relies on L14: `Integer.valueOf` may allocate where
+      // the `sget-object` it replaces did not.
       auto ordinal_reg = allocate_temp();
       new_insns.push_back(
           dasm(OPCODE_CONST, {{VREG, ordinal_reg}, {LITERAL, ordinal}}));
@@ -1054,7 +1093,8 @@ class CodeTransformer final {
    */
   void update_iget(cfg::ControlFlowGraph& cfg,
                    cfg::Block* block,
-                   MethodItemEntry* mie) {
+                   MethodItemEntry* mie,
+                   SourceBlock* prev_sb) {
     auto* insn = mie->insn;
     auto* ifield = insn->get_field();
     auto* enum_type = ifield->get_class();
@@ -1063,7 +1103,7 @@ class CodeTransformer final {
     }
     auto vObj = insn->src(0);
     auto* get_ifield_method =
-        m_enum_util->add_get_ifield_method(enum_type, ifield);
+        m_enum_util->add_get_ifield_method(enum_type, ifield, prev_sb);
     require_integer(insn, 0);
     m_replacements.emplace_back(
         cfg, block, mie,
@@ -1080,7 +1120,8 @@ class CodeTransformer final {
   void update_invoke_values(const optimize_enums::EnumTypeEnvironment&,
                             cfg::ControlFlowGraph& cfg,
                             cfg::Block* block,
-                            MethodItemEntry* mie) {
+                            MethodItemEntry* mie,
+                            SourceBlock* prev_sb) {
     auto* insn = mie->insn;
     auto* method = insn->get_method();
     auto* container = method->get_class();
@@ -1096,6 +1137,10 @@ class CodeTransformer final {
       new_insns.push_back(dasm(OPCODE_INVOKE_STATIC,
                                m_enum_util->m_values_method_ref,
                                {{VREG, reg}}));
+      if (!g_redex->disable_violation_fixes) {
+        m_enum_util->collect_callsite_source_blocks(
+            m_enum_util->m_values_method_ref, prev_sb);
+      }
       m_replacements.emplace_back(cfg, block, mie, new_insns);
     }
   }
@@ -1244,8 +1289,15 @@ class CodeTransformer final {
    * invoke-virtual v0, v1 LCandidateEnum;.equals:(Ljava/lang/Object;)Z =>
    * invoke-virtual v0, v1 Integer.equals(Ljava/lang/Object;)Z,
    *
-   * invoke-virtual v0, v1 LCandidateEnum;.compareTo:(Ljava/lang/Object;)I =>
+   * invoke-virtual v0, v1 LCandidateEnum;.compareTo:(Ljava/lang/Enum;)I =>
    * invoke-virtual v0, v1 Integer.compareTo(Ljava/lang/Integer;)I
+   *
+   * An Integer is not an `Enum`, so an argument the method declares as an
+   * `Enum` (`compareTo`'s) needs the rewrite as much as the receiver does:
+   * in `null.compareTo(Bar.Z)` only the argument holds the candidate, and the
+   * rewritten call, which takes it as an Integer, still throws
+   * NullPointerException. The usage analysis rejects a call whose receiver and
+   * argument hold different enums.
    */
   void update_invoke_virtual(const optimize_enums::EnumTypeEnvironment& env,
                              cfg::ControlFlowGraph& cfg,
@@ -1253,14 +1305,26 @@ class CodeTransformer final {
                              MethodItemEntry* mie,
                              DexMethodRef* integer_meth) {
     auto* insn = mie->insn;
-    auto* container = insn->get_method()->get_class();
-    auto src_reg = insn->src(0);
-    const auto* candidate_type =
-        infer_candidate_type(env.get(src_reg), container);
+    auto* method = insn->get_method();
+    auto* container = method->get_class();
+    std::vector<src_index_t> enum_srcs{0};
+    const auto* args = method->get_proto()->get_args();
+    for (size_t i = 0; i < args->size(); ++i) {
+      if (args->at(i) == m_enum_util->ENUM_TYPE) {
+        enum_srcs.push_back(i + 1);
+      }
+    }
+    auto types = env.get(insn->src(0));
+    for (const auto src_index : enum_srcs) {
+      types.join_with(env.get(insn->src(src_index)));
+    }
+    const auto* candidate_type = infer_candidate_type(types, container);
     if (candidate_type == nullptr) {
       return;
     }
-    require_integer(insn, 0);
+    for (const auto src_index : enum_srcs) {
+      require_integer(insn, src_index);
+    }
     auto* new_insn = new IRInstruction(OPCODE_INVOKE_VIRTUAL);
     new_insn->set_method(integer_meth)->set_srcs(insn->srcs());
     m_replacements.emplace_back(cfg, block, mie, new_insn);
@@ -1306,6 +1370,8 @@ class CodeTransformer final {
         !method->is_external() || is_static(method),
         "[%s] with candidate type %s resolved to external non-static method %s",
         SHOW(insn), SHOW(candidate_type), SHOW(method));
+    // Relies on L04 for a virtual method that does not use `this`: the static
+    // call no longer checks the receiver for null.
     require_integer(insn, 0);
     auto* new_insn = (new IRInstruction(*insn))
                          ->set_opcode(OPCODE_INVOKE_STATIC)
@@ -1647,12 +1713,23 @@ class EnumTransformer final {
   EnumTransformer(const Config& config, DexStoresVector* stores)
       : m_stores(*stores), m_int_objs(0) {
     m_enum_util = std::make_unique<EnumUtil>(config);
+    std::vector<EnumUtil::BoxedEnumClinit> boxed_clinits;
     for (const auto& enum_type : UnorderedIterable(config.candidate_enums)) {
       auto* enum_cls = type_class(enum_type);
       // check_transformable analyzed the candidate before the transformation
       // changed any code.
       const auto& attributes = config.enum_attributes.at(enum_type);
       size_t num_enum_constants = attributes.m_constants_map.size();
+      // Read the old entry before store_instance_fields prepends an allocation
+      // block. The holder gets the counts of the enum's original entry.
+      std::unique_ptr<SourceBlock> clinit_sb;
+      if (!g_redex->disable_violation_fixes) {
+        auto* entry_sb = source_blocks::get_first_source_block_of_method(
+            enum_cls->get_clinit());
+        if (entry_sb != nullptr) {
+          clinit_sb = source_blocks::clone_as_synthetic(entry_sb);
+        }
+      }
       // Recomputed rather than recorded: it reads only this enum's constructors
       // and instance fields, and earlier iterations, each of which changes only
       // its own enum, leave them as check_transformable saw them.
@@ -1664,6 +1741,10 @@ class EnumTransformer final {
           m_int_objs, static_cast<uint32_t>(num_enum_constants));
       m_enum_objs += static_cast<uint32_t>(num_enum_constants);
       m_enum_attributes_map.emplace(enum_type, attributes);
+      if (clinit_sb != nullptr) {
+        boxed_clinits.push_back(
+            {static_cast<uint32_t>(num_enum_constants), std::move(clinit_sb)});
+      }
       TRACE(ENUM, 2, "\tcleaning enum %s with num const values %zu",
             SHOW(enum_cls), num_enum_constants);
       clean_generated_methods_fields(enum_cls);
@@ -1673,7 +1754,7 @@ class EnumTransformer final {
         m_kotlin_enum_classes++;
       }
     }
-    m_enum_util->create_util_class(stores, m_int_objs);
+    m_enum_util->create_util_class(stores, m_int_objs, boxed_clinits);
   }
 
   EnumTransformer(const EnumTransformer&) = delete;
@@ -1726,7 +1807,16 @@ class EnumTransformer final {
     insert_unordered_iterable(field_to_method,
                               m_enum_util->m_get_instance_field_methods);
     for (auto& pair : field_to_method) {
-      create_get_instance_field_method(pair.second, pair.first);
+      auto* created_method =
+          create_get_instance_field_method(pair.second, pair.first);
+      // With `disable_violation_fixes`, getters get no source blocks, as
+      // before.
+      if (!g_redex->disable_violation_fixes) {
+        insert_callsite_source_blocks(
+            created_method,
+            m_enum_util->m_get_instance_field_source_blocks.at_unsafe(
+                pair.second));
+      }
     }
     post_update_enum_classes(scope);
     // Update all methods and fields references by replacing the candidate enum
@@ -1790,12 +1880,10 @@ class EnumTransformer final {
   }
 
   void create_substitute_methods(
-      const ConcurrentMap<DexMethodRef*, std::unique_ptr<SourceBlock>>&
-          methods) {
-    DexMethod* created_method = nullptr;
+      const ConcurrentMap<DexMethodRef*, CallSiteSourceBlocks>& methods) {
     for (const auto& entry : UnorderedIterable(methods)) {
       DexMethodRef* ref = entry.first;
-      SourceBlock* source_block = entry.second.get();
+      DexMethod* created_method = nullptr;
       if (ref->get_name() == m_enum_util->REDEX_NAME) {
         created_method = create_name_method(ref);
       } else if (ref->get_name() == m_enum_util->REDEX_HASHCODE) {
@@ -1804,42 +1892,58 @@ class EnumTransformer final {
         created_method = create_valueof_method(ref);
       } else if (ref->get_name() == m_enum_util->REDEX_STRING_VALUEOF) {
         created_method = create_stringvalueof_method(ref);
+      } else if (ref == m_enum_util->m_values_method_ref) {
+        // Created with the holders, before the transformation.
+        created_method = ref->as_def();
       }
-
       if (created_method != nullptr) {
-        if (source_block == nullptr) {
-          // If the source block is a nullptr, try to insert a hot source block
-          // instead
-          size_t interaction_size = 0;
-          if (g_redex != nullptr) {
-            interaction_size = g_redex->num_sb_interaction_indices();
-          }
-
-          if (interaction_size == 0) {
-            continue;
-          }
-          source_blocks::insert_synthetic_source_blocks_in_method(
-              created_method, [created_method, interaction_size]() {
-                std::vector<SourceBlock::Val> hot_values(
-                    interaction_size, SourceBlock::Val(1, 1));
-
-                return std::make_unique<SourceBlock>(
-                    &created_method->get_deobfuscated_name(),
-                    SourceBlock::kSyntheticId,
-                    hot_values);
-              });
-        } else {
-          // Otherwise duplicate the existing block
-          source_blocks::insert_synthetic_source_blocks_in_method(
-              created_method, [&]() {
-                return source_blocks::clone_as_synthetic(source_block,
-                                                         created_method);
-              });
-        }
-        if (g_redex->preserve_count_integrity) {
-          source_blocks::apportion::among_paths(created_method);
-        }
+        insert_callsite_source_blocks(created_method, entry.second);
       }
+    }
+  }
+
+  /**
+   * Give a created helper method the combined source block of its call sites.
+   * When none of them has a source block, the method gets none either: it has
+   * no profile data, like the code that calls it. With counts, each block then
+   * takes its share of the calls (`source_blocks::apportion::among_paths`).
+   */
+  void insert_callsite_source_blocks(DexMethod* created_method,
+                                     const CallSiteSourceBlocks& callsite_sbs) {
+    std::vector<SourceBlock*> sbs;
+    sbs.reserve(callsite_sbs.size());
+    for (const auto& sb : callsite_sbs) {
+      sbs.push_back(sb.get());
+    }
+    if (!g_redex->disable_violation_fixes) {
+      // Distinct candidate methods' source blocks accumulate into the one
+      // substitute method, so their counts sum (appear100 maxes).
+      source_blocks::insert_source_blocks_summing_call_sites(created_method,
+                                                             sbs);
+    } else if (!sbs.empty()) {
+      // With `disable_violation_fixes`, as before these fixes: the max of the
+      // call sites' counts, ...
+      source_blocks::insert_synthetic_source_blocks_in_method(
+          created_method, [&]() {
+            return source_blocks::clone_as_synthetic(sbs.front(),
+                                                     created_method, sbs);
+          });
+    } else if (g_redex->num_sb_interaction_indices() > 0) {
+      // ... or a count of 1 in every interaction when none of them has a
+      // source block.
+      const size_t interaction_size = g_redex->num_sb_interaction_indices();
+      source_blocks::insert_synthetic_source_blocks_in_method(
+          created_method, [created_method, interaction_size]() {
+            std::vector<SourceBlock::Val> hot_values(interaction_size,
+                                                     SourceBlock::Val(1, 1));
+            return std::make_unique<SourceBlock>(
+                &created_method->get_deobfuscated_name(),
+                SourceBlock::kSyntheticId,
+                hot_values);
+          });
+    }
+    if (g_redex->preserve_count_integrity) {
+      source_blocks::apportion::among_paths(created_method);
     }
   }
 
@@ -2076,8 +2180,8 @@ class EnumTransformer final {
    * A field whose values are kept in an array returns
    * redex$OE$<field>[obj.intValue()] instead.
    */
-  void create_get_instance_field_method(DexMethodRef* method_ref,
-                                        DexFieldRef* ifield_ref) {
+  DexMethod* create_get_instance_field_method(DexMethodRef* method_ref,
+                                              DexFieldRef* ifield_ref) {
     MethodCreator mc(method_ref, ACC_STATIC | ACC_PUBLIC);
     auto* method = mc.create();
     auto* cls = type_class(method_ref->get_class());
@@ -2100,7 +2204,7 @@ class EnumTransformer final {
                         dasm(opcode::move_result_pseudo_for(aget), {2_v}),
                         dasm(opcode::return_opcode(ifield_type), {2_v})});
       cfg.recompute_registers_size();
-      return;
+      return method;
     }
     std::vector<std::pair<int32_t, cfg::Block*>> cases;
     for (auto& pair :
@@ -2139,6 +2243,7 @@ class EnumTransformer final {
     cfg.create_branch(entry, dasm(OPCODE_SWITCH, {0_v}), cases.front().second,
                       cases);
     cfg.recompute_registers_size();
+    return method;
   }
 
   /**
@@ -2250,6 +2355,15 @@ class EnumTransformer final {
     for (auto* insn : allocations) {
       allocation_block->push_back(insn);
     }
+    // Every run of <clinit> runs the new block and then the old entry block, so
+    // the new block gets the counts of the old entry block's first source
+    // block.
+    auto* entry_sb = source_blocks::get_first_source_block(cfg.entry_block());
+    if (entry_sb != nullptr && !g_redex->disable_violation_fixes) {
+      allocation_block->insert_before(
+          allocation_block->get_first_insn(),
+          source_blocks::clone_as_synthetic(entry_sb, clinit));
+    }
     cfg.add_edge(allocation_block, cfg.entry_block(), cfg::EDGE_GOTO);
     cfg.set_entry_block(allocation_block);
     cfg.recompute_registers_size();
@@ -2302,6 +2416,8 @@ class EnumTransformer final {
    * after <clinit> assigns it, reads the boxed constant. Erase the put
    * instructions that write enum values and synthetic $VALUES array, then
    * erase the dead instructions.
+   * Relies on L14: loading the boxed constant replaces an
+   * enum allocation that could fail.
    *
    * The code before the transformation:
    *
