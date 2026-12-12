@@ -52,6 +52,12 @@ struct RefStats {
   // Only used for return type specialization
   RtypeCandidates rtype_candidates;
 
+  // The classes that must become public because a reference resolves to one
+  // of their members. The parallel walks only collect them: other workers read
+  // the access flags of these classes while a walk runs, so
+  // `make_classes_public` changes the flags after it.
+  UnorderedSet<DexClass*> classes_to_make_public;
+
   void print(PassManager* mgr) {
     TRACE(RESO, 1, "[ref reso] method ref simple resolved %zu",
           num_mref_simple_resolved);
@@ -142,9 +148,17 @@ struct RefStats {
     num_failed_infer_to_external += that.num_failed_infer_to_external;
     num_failed_infer_cannot_access += that.num_failed_infer_cannot_access;
     rtype_candidates += that.rtype_candidates;
+    insert_unordered_iterable(classes_to_make_public,
+                              that.classes_to_make_public);
     return *this;
   }
 };
+
+void make_classes_public(const RefStats& stats) {
+  for (auto* cls : UnorderedIterable(stats.classes_to_make_public)) {
+    set_public(cls);
+  }
+}
 
 bool is_array_clone(IRInstruction* insn) {
   if (!opcode::is_invoke_virtual(insn->opcode())) {
@@ -251,7 +265,7 @@ std::optional<DexMethod*> get_inferred_method_def(
     return std::nullopt;
   }
   if (!is_external && !is_public(resolved_cls)) {
-    set_public(resolved_cls);
+    stats.classes_to_make_public.insert(resolved_cls);
   }
   if (is_interface(inferred_cls) && !opcode::is_invoke_interface(invoke_op)) {
     // An invoke-virtual whose inferred type is an interface. Its search finds
@@ -316,7 +330,7 @@ void ResolveRefsPass::resolve_method_refs(const DexMethod* caller,
     return;
   }
   if (!is_public(cls)) {
-    set_public(cls);
+    stats.classes_to_make_public.insert(cls);
   }
   TRACE(RESO, 3, "Resolving %s\n\t=>%s", SHOW(mref), SHOW(mdef));
   insn->set_method(mdef);
@@ -354,7 +368,7 @@ void ResolveRefsPass::resolve_field_refs(IRInstruction* insn,
   }
   redex_assert(cls != nullptr || !cls->is_external());
   if (!is_public(cls)) {
-    set_public(cls);
+    stats.classes_to_make_public.insert(cls);
   }
 
   TRACE(RESO, 2, "Resolving %s\n\t=>%s", SHOW(fref), SHOW(fdef));
@@ -537,13 +551,14 @@ void ResolveRefsPass::run_pass(DexStoresVector& stores,
     subtype_maps = build_subtype_maps(scope);
   }
   const auto* rtype_subtype_maps = subtype_maps ? &*subtype_maps : nullptr;
-  impl::RefStats stats = walk::parallel::methods<impl::RefStats>(
+  impl::RefStats stats = walk::parallel::methods_individually<impl::RefStats>(
       scope, [this, &xstores, rtype_subtype_maps](DexMethod* method) {
         auto local_stats = resolve_refs(method);
         local_stats += refine_virtual_callsites(xstores, method, m_desuperify,
                                                 rtype_subtype_maps);
         return local_stats;
       });
+  make_classes_public(stats);
   stats.print(&mgr);
 
   if (!m_specialize_rtype) {
@@ -555,13 +570,14 @@ void ResolveRefsPass::run_pass(DexStoresVector& stores,
 
   // Resolve virtual method refs again based on the new rtypes. But further
   // rtypes collection is disabled.
-  stats =
-      walk::parallel::methods<impl::RefStats>(scope, [&](DexMethod* method) {
+  stats = walk::parallel::methods_individually<impl::RefStats>(
+      scope, [&](DexMethod* method) {
         auto local_stats =
             refine_virtual_callsites(xstores, method, false /* desuperfy */,
                                      nullptr /* rtype_subtype_maps */);
         return local_stats;
       });
+  make_classes_public(stats);
   stats.print(&mgr);
 }
 
