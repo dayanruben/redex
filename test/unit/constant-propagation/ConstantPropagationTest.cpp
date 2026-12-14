@@ -1011,9 +1011,12 @@ TEST_F(ConstantPropagationTest, BranchWithBothSuccessorsInfeasible) {
             cp::intraprocedural::make_default_no_throw_analyzer(
                 &null_check_methods));
         intra_cp.run(ConstantEnvironment());
-        cp::Transform tf(cp::Transform::Config(), null_check_methods);
-        tf.legacy_apply_constants_and_prune_unreachable(
-            intra_cp, cp::WholeProgramState(), code->cfg(), nullptr, nullptr);
+        cp::Transform::Config config;
+        config.swap_kotlin_areequal = false;
+        config.forward_targets = false;
+        cp::Transform tf(config, null_check_methods);
+        tf.apply(intra_cp, cp::WholeProgramState(), code->cfg(), nullptr,
+                 /* is_static */ false, nullptr, nullptr);
         return tf.get_stats();
       };
 
@@ -2730,8 +2733,8 @@ TEST_F(ConstantPropagationTest, CheckNotNullEnablesNullCheckElimination) {
 
 namespace {
 
-// Applies branch forwarding to `code` as the body of the static method
-// `LFoo;.bar` with prototype `proto`.
+// Applies the transform, branch forwarding included, to `code` as the body of
+// the static method `LFoo;.bar` with prototype `proto`.
 void forward_targets_in_static_method(IRCode* code, std::string_view proto) {
   auto* foo = DexType::make_type("LFoo;");
   ClassCreator creator(foo);
@@ -2748,8 +2751,8 @@ void forward_targets_in_static_method(IRCode* code, std::string_view proto) {
       cp::intraprocedural::make_default_no_throw_analyzer(&state));
   intra_cp.run(ConstantEnvironment());
   cp::Transform tf(cp::Transform::Config(), state);
-  tf.legacy_apply_forward_targets(intra_cp, code->cfg(), /* is_static */ true,
-                                  foo, DexProto::make_proto(proto), &xstores);
+  tf.apply(intra_cp, cp::WholeProgramState(), code->cfg(), &xstores,
+           /* is_static */ true, foo, DexProto::make_proto(proto));
   code->clear_cfg();
 }
 
@@ -2789,6 +2792,44 @@ TEST_F(ConstantPropagationTest, NoForwardingWithUnavailableMethodHandleResult) {
 
   forward_targets_in_static_method(
       code.get(), "(Ljava/lang/invoke/MethodHandle;I)LUnavailable;");
+
+  EXPECT_CODE_EQ(code.get(), expected_code.get());
+}
+
+// The same holds for an element read from an array whose element class is
+// missing from the input.
+TEST_F(ConstantPropagationTest, NoForwardingWithUnavailableArrayElement) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (load-param v1)
+      (.try_start a)
+      (const v5 0)
+      (aget-object v0 v5)
+      (move-result-pseudo-object v2)
+      (.try_end a)
+      (if-eqz v1 :L1)
+      (const v3 1)
+      (goto :L2)
+      (:L1)
+      (const v3 0)
+      (:L2)
+      (if-eqz v3 :L3)
+      (const v4 0)
+      (:L3)
+      (return-object v2)
+      (.catch (a))
+      (const v2 0)
+      (return-object v2)
+    )
+  )");
+  auto expected_code = std::make_unique<IRCode>(*code);
+  // Only the round trip through the CFG.
+  expected_code->build_cfg();
+  expected_code->clear_cfg();
+
+  forward_targets_in_static_method(code.get(),
+                                   "([LUnavailable;I)LUnavailable;");
 
   EXPECT_CODE_EQ(code.get(), expected_code.get());
 }
