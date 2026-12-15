@@ -11,6 +11,7 @@
 #include <boost/functional/hash.hpp>
 #include <functional>
 #include <iosfwd>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -19,6 +20,10 @@
 #include "DexAccess.h"
 
 namespace keep_rules {
+namespace conditional {
+class CompiledCondition;
+class CompiledKeepTemplate;
+} // namespace conditional
 
 // To hold the value in -assumenosideeffects with value.
 struct AssumeReturnValue {
@@ -41,6 +46,9 @@ struct MemberSpecification {
   std::string name;
   std::string descriptor;
   AssumeReturnValue return_value;
+  // Order in which this member spec appeared in the original rule.
+  // Used to preserve capture order when fields and methods are interleaved.
+  std::optional<int> order;
 
   friend bool operator==(const MemberSpecification& lhs,
                          const MemberSpecification& rhs);
@@ -87,6 +95,8 @@ struct ClassSpecification {
 
 size_t hash_value(const ClassSpecification&);
 
+std::ostream& operator<<(std::ostream&, const ClassSpecification&);
+
 struct KeepSpec {
   // Also keeps the classes named in the descriptors of the fields and methods
   // the rule keeps.
@@ -114,6 +124,32 @@ struct KeepSpec {
 };
 
 size_t hash_value(const KeepSpec&);
+
+struct ConditionalKeepSpec {
+  ClassSpecification if_spec;
+  std::unique_ptr<KeepSpec> keep_spec;
+  const conditional::CompiledCondition& condition() const;
+  const conditional::CompiledKeepTemplate& keep_template() const;
+
+  ConditionalKeepSpec(ClassSpecification condition,
+                      std::unique_ptr<KeepSpec> consequent);
+  ~ConditionalKeepSpec();
+  ConditionalKeepSpec(ConditionalKeepSpec&&) noexcept;
+  ConditionalKeepSpec& operator=(ConditionalKeepSpec&&) noexcept;
+  ConditionalKeepSpec(const ConditionalKeepSpec&) = delete;
+  ConditionalKeepSpec& operator=(const ConditionalKeepSpec&) = delete;
+
+ private:
+  std::unique_ptr<const conditional::CompiledCondition> m_compiled_condition;
+  std::unique_ptr<const conditional::CompiledKeepTemplate> m_compiled_keep;
+};
+
+// These APIs accept conditional keep-family rules without assumed returns.
+// Conditional identity includes capture order; resolved effects do not.
+bool conditional_rule_identity_equal(const ConditionalKeepSpec& lhs,
+                                     const ConditionalKeepSpec& rhs);
+bool resolved_keep_effect_equal(const KeepSpec& lhs, const KeepSpec& rhs);
+size_t hash_resolved_keep_effect(const KeepSpec& spec);
 
 /*
  * The rules of one kind, in insertion order. Despite the name this is a list,
@@ -166,6 +202,7 @@ inline KeepSpecSet::iterator KeepSpecSet::stable_partition(Pred p) {
 }
 
 struct ProguardConfiguration {
+  bool evaluate_if_rules{false};
   bool ok;
   std::vector<std::string> includes;
   std::set<std::string> already_included;
@@ -191,6 +228,7 @@ struct ProguardConfiguration {
   KeepSpecSet assumenosideeffects_rules;
   KeepSpecSet assumevalues_rules;
   KeepSpecSet whyareyoukeeping_rules;
+  std::vector<ConditionalKeepSpec> conditional_rules; // -if conditional rules
   std::vector<std::string> optimization_filters;
   std::vector<std::string> keepattributes;
   std::vector<std::string> dontwarn;

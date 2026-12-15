@@ -10,6 +10,9 @@
 #include <algorithm>
 #include <boost/functional/hash.hpp>
 
+#include "Debug.h"
+#include "ProguardConditional.h"
+
 namespace keep_rules {
 
 namespace {
@@ -77,35 +80,17 @@ std::string show_access_flags(const DexAccessFlags flags,
   return ss.str();
 }
 
-std::string show_fields(
-    const std::vector<keep_rules::MemberSpecification>& fields) {
-  std::ostringstream ss;
-  for (const auto& field : fields) {
-    if (!(field.annotationType.empty())) {
-      ss << "@" << field.annotationType << " ";
-    }
-    ss << show_access_flags(
-        field.requiredSetAccessFlags, field.requiredUnsetAccessFlags, false);
-    auto name = field.name.empty() ? "*" : field.name;
-    ss << field.descriptor << " " << name << field.return_value << "; ";
+void show_member(std::ostream& text,
+                 const MemberSpecification& member,
+                 bool is_method) {
+  if (!member.annotationType.empty()) {
+    text << "@" << member.annotationType << " ";
   }
-  return ss.str();
-}
-
-std::string show_methods(
-    const std::vector<keep_rules::MemberSpecification>& methods) {
-  std::ostringstream ss;
-  for (const auto& method : methods) {
-    if (!(method.annotationType.empty())) {
-      ss << "@" << method.annotationType << " ";
-    }
-    ss << show_access_flags(
-        method.requiredSetAccessFlags, method.requiredUnsetAccessFlags, true);
-    auto name = method.name.empty() ? "*" : method.name;
-    ss << method.descriptor << " " << name << "()" << method.return_value
-       << "; ";
-  }
-  return ss.str();
+  text << show_access_flags(member.requiredSetAccessFlags,
+                            member.requiredUnsetAccessFlags, is_method);
+  auto name = member.name.empty() ? "*" : member.name;
+  text << member.descriptor << " " << name << (is_method ? "()" : "")
+       << member.return_value << "; ";
 }
 } // namespace
 
@@ -162,6 +147,65 @@ bool operator==(const KeepSpec& lhs, const KeepSpec& rhs) {
          lhs.class_spec == rhs.class_spec;
 }
 
+ConditionalKeepSpec::ConditionalKeepSpec(ClassSpecification condition,
+                                         std::unique_ptr<KeepSpec> consequent)
+    : if_spec(std::move(condition)), keep_spec(std::move(consequent)) {
+  always_assert(keep_spec != nullptr);
+  m_compiled_condition =
+      std::make_unique<conditional::CompiledCondition>(if_spec);
+  m_compiled_keep = std::make_unique<conditional::CompiledKeepTemplate>(
+      *keep_spec, m_compiled_condition->capture_count());
+}
+const conditional::CompiledCondition& ConditionalKeepSpec::condition() const {
+  return *m_compiled_condition;
+}
+const conditional::CompiledKeepTemplate& ConditionalKeepSpec::keep_template()
+    const {
+  return *m_compiled_keep;
+}
+ConditionalKeepSpec::~ConditionalKeepSpec() = default;
+ConditionalKeepSpec::ConditionalKeepSpec(ConditionalKeepSpec&&) noexcept =
+    default;
+ConditionalKeepSpec& ConditionalKeepSpec::operator=(
+    ConditionalKeepSpec&&) noexcept = default;
+
+namespace {
+bool member_orders_equal(const ClassSpecification& lhs,
+                         const ClassSpecification& rhs) {
+  auto same_order = [](const MemberSpecification& l,
+                       const MemberSpecification& r) {
+    return l.order == r.order;
+  };
+  const auto& lf = lhs.fieldSpecifications;
+  const auto& rf = rhs.fieldSpecifications;
+  const auto& lm = lhs.methodSpecifications;
+  const auto& rm = rhs.methodSpecifications;
+  return std::equal(lf.begin(), lf.end(), rf.begin(), rf.end(), same_order) &&
+         std::equal(lm.begin(), lm.end(), rm.begin(), rm.end(), same_order);
+}
+} // namespace
+
+bool resolved_keep_effect_equal(const KeepSpec& lhs, const KeepSpec& rhs) {
+  return lhs == rhs && lhs.mark_classes == rhs.mark_classes &&
+         lhs.mark_conditionally == rhs.mark_conditionally;
+}
+
+size_t hash_resolved_keep_effect(const KeepSpec& spec) {
+  size_t seed = hash_value(spec);
+  boost::hash_combine(seed, spec.mark_classes);
+  boost::hash_combine(seed, spec.mark_conditionally);
+  return seed;
+}
+
+bool conditional_rule_identity_equal(const ConditionalKeepSpec& lhs,
+                                     const ConditionalKeepSpec& rhs) {
+  return lhs.if_spec == rhs.if_spec &&
+         resolved_keep_effect_equal(*lhs.keep_spec, *rhs.keep_spec) &&
+         member_orders_equal(lhs.if_spec, rhs.if_spec) &&
+         member_orders_equal(lhs.keep_spec->class_spec,
+                             rhs.keep_spec->class_spec);
+}
+
 std::ostream& operator<<(std::ostream& oss, const AssumeReturnValue& asr) {
   switch (asr.value_type) {
   case AssumeReturnValue::ValueType::ValueNone:
@@ -173,13 +217,13 @@ std::ostream& operator<<(std::ostream& oss, const AssumeReturnValue& asr) {
   return oss;
 }
 
-std::ostream& operator<<(std::ostream& text, const KeepSpec& keep_rule) {
-  const auto class_spec = keep_rule.class_spec;
+std::ostream& operator<<(std::ostream& text,
+                         const ClassSpecification& class_spec) {
   if (!(class_spec.annotationType.empty())) {
     text << "@" << class_spec.annotationType << " ";
   }
-  text << show_access_flags(
-      class_spec.setAccessFlags, class_spec.unsetAccessFlags, false);
+  text << show_access_flags(class_spec.setAccessFlags,
+                            class_spec.unsetAccessFlags, false);
   // `show_access_flags` above already emits the kind for a rule that names one
   // - "enum", "@interface". A rule that names none is a plain class rule, and
   // has to say so: written as nested ifs, this printed a kind only for a rule
@@ -204,12 +248,32 @@ std::ostream& operator<<(std::ostream& text, const KeepSpec& keep_rule) {
   }
   if (!class_spec.fieldSpecifications.empty() ||
       !class_spec.methodSpecifications.empty()) {
+    std::vector<std::pair<const MemberSpecification*, bool>> members;
+    members.reserve(class_spec.fieldSpecifications.size() +
+                    class_spec.methodSpecifications.size());
+    for (const auto& field : class_spec.fieldSpecifications) {
+      members.emplace_back(&field, false);
+    }
+    for (const auto& method : class_spec.methodSpecifications) {
+      members.emplace_back(&method, true);
+    }
+    std::stable_sort(members.begin(), members.end(),
+                     [](const auto& lhs, const auto& rhs) {
+                       const auto& a = lhs.first->order;
+                       const auto& b = rhs.first->order;
+                       return a && (!b || *a < *b);
+                     });
     text << "{ ";
-    text << show_fields(class_spec.fieldSpecifications);
-    text << show_methods(class_spec.methodSpecifications);
+    for (const auto& [member, is_method] : members) {
+      show_member(text, *member, is_method);
+    }
     text << "}";
   }
   return text;
+}
+
+std::ostream& operator<<(std::ostream& text, const KeepSpec& keep_rule) {
+  return text << keep_rule.class_spec;
 }
 
 size_t hash_value(const KeepSpec& spec) {

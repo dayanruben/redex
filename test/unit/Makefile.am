@@ -131,6 +131,7 @@ check_PROGRAMS = \
     instruction_sequence_outliner_test \
     instrument_test \
     int_type_patcher_test \
+    interdex_reshuffle_test \
     interprocedural_constant_propagation_test \
     ipcp_stringbuilder_append_chain_test \
     intraprocedural_constant_propagation_test \
@@ -250,6 +251,7 @@ check_PROGRAMS = \
     rename_classes_v2_test \
     renamer_test \
     resolver_test \
+    resolve_absent_class_lookups_test \
     resolve_proguard_value_test \
     resource_inlining_test \
     resource_value_merging \
@@ -572,6 +574,8 @@ instruction_sequence_outliner_test_SOURCES = InstructionSequenceOutlinerTest.cpp
 
 instrument_test_SOURCES = InstrumentTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 
+interdex_reshuffle_test_SOURCES = InterDexReshuffleTest.cpp
+
 interprocedural_constant_propagation_test_SOURCES = constant-propagation/IPConstantPropagationTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 
 ipcp_stringbuilder_append_chain_test_SOURCES = constant-propagation/IPCPStringBuilderAppendChainTest.cpp
@@ -884,6 +888,7 @@ rename_classes_v2_test_SOURCES = RenameClassesV2Test.cpp
 renamer_test_SOURCES = RenamerTest.cpp VirtScopeHelper.cpp ScopeHelper.cpp
 
 resolver_test_SOURCES = ResolverTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
+resolve_absent_class_lookups_test_SOURCES = ResolveAbsentClassLookupsTest.cpp ScopeHelper.cpp
 resolve_proguard_value_test_SOURCES = ResolveProguardAssumeValuesTest.cpp ScopeHelper.cpp
 
 resource_inlining_test_SOURCES = ResourceInliningTest.cpp ScopeHelper.cpp arsc/TestStructures.cpp

@@ -978,6 +978,30 @@ TEST_F(IRTypeCheckerTest, zeroReadAsFloatIsNoLongerNull) {
                         "instead"));
 }
 
+// A checker that discards its types reaches the same verdict, with the same
+// message.
+TEST_F(IRTypeCheckerTest, discardTypesKeepsTheVerdict) {
+  auto insns = assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (add-float v1 v0 v13)
+      (return-object v0)
+    )
+  )");
+  add_code_ret_obj(std::move(insns));
+  // Both checkers then see the same CFG, and the message names the same
+  // instruction address.
+  m_method_ret_obj->get_code()->build_cfg();
+  IRTypeChecker keeping(m_method_ret_obj);
+  keeping.run();
+  IRTypeChecker discarding(m_method_ret_obj);
+  discarding.discard_types();
+  discarding.run();
+  EXPECT_TRUE(keeping.fail());
+  EXPECT_TRUE(discarding.fail());
+  EXPECT_EQ(discarding.what(), keeping.what());
+}
+
 // An int read leaves the zero ZERO, so a later float read is still accepted:
 // Dalvik refines a zero to FLOAT only on the float read, and ART never
 // refines on a read.
@@ -3567,6 +3591,40 @@ TEST_F(IRTypeCheckerTest, synchronizedThrowOutsideCatchAllInTry) {
   IRTypeChecker checker(method);
   checker.run();
   EXPECT_TRUE(checker.fail());
+}
+
+// The monitor checks are skipped for code without monitor instructions, so a
+// monitor-enter or a monitor-exit alone must still reach them.
+TEST_F(IRTypeCheckerTest, monitorEnterWithoutExit) {
+  auto* method = DexMethod::make_method("LFoo;.enterOnly:()V;")
+                     ->make_concrete(ACC_PUBLIC, /* is_virtual */ true);
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (monitor-enter v0)
+      (return-void)
+    )
+  )"));
+  IRTypeChecker checker(method);
+  checker.run();
+  EXPECT_TRUE(checker.fail());
+  EXPECT_THAT(checker.what(), HasSubstr("Monitor-stack mismatch"));
+}
+
+TEST_F(IRTypeCheckerTest, monitorExitWithoutEnter) {
+  auto* method = DexMethod::make_method("LFoo;.exitOnly:()V;")
+                     ->make_concrete(ACC_PUBLIC, /* is_virtual */ true);
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (monitor-exit v0)
+      (return-void)
+    )
+  )"));
+  IRTypeChecker checker(method);
+  checker.run();
+  EXPECT_TRUE(checker.fail());
+  EXPECT_THAT(checker.what(), HasSubstr("Monitor-stack mismatch"));
 }
 
 TEST_F(IRTypeCheckerTest, invokePolymorphic) {

@@ -1286,7 +1286,8 @@ void process_proguard_rules(
     bool dump_proguard_lens,
     const keep_rules::proguard_parser::Stats& parser_stats,
     const keep_rules::proguard_parser::Diagnostics& parser_diagnostics,
-    size_t blocklisted_rules) {
+    size_t blocklisted_rules,
+    Json::Value& stats) {
   bool keep_all_annotation_classes;
   conf.get_json_config().get("keep_all_annotation_classes", true,
                              keep_all_annotation_classes);
@@ -1300,6 +1301,12 @@ void process_proguard_rules(
   auto proguard_rule_recorder =
       process_proguard_rules(conf.get_proguard_map(), scope, external_classes,
                              pg_config, keep_all_annotation_classes);
+  stats["proguard"]["conditional_effects"] =
+      (Json::UInt64)proguard_rule_recorder.conditional_effects;
+  stats["proguard"]["conditional_class_scans"] =
+      (Json::UInt64)proguard_rule_recorder.conditional_class_scans;
+  stats["proguard"]["conditional_binding_limit_rules"] =
+      (Json::UInt64)proguard_rule_recorder.conditional_binding_limit_rules;
   if (record_used_rules) {
     proguard_rule_recorder.record_accessed_rules(
         conf.metafile("redex-used-proguard-rules.txt"),
@@ -1507,7 +1514,8 @@ void redex_frontend(ConfigFiles& conf, /* input */
 
   auto ignore_no_keep_rules =
       args.config.get("ignore_no_keep_rules", false).asBool();
-  if (pg_config.keep_rules.empty() && !ignore_no_keep_rules) {
+  if (pg_config.keep_rules.empty() && pg_config.conditional_rules.empty() &&
+      !ignore_no_keep_rules) {
     std::cerr << "error: No ProGuard keep rules provided. Redex optimizations "
                  "will not preserve semantics without accurate keep rules."
               << '\n';
@@ -1521,6 +1529,7 @@ void redex_frontend(ConfigFiles& conf, /* input */
     d["unknown_tokens"] = (u64)parser_stats.unknown_tokens;
     d["unimplemented"] = (u64)parser_stats.unimplemented;
     d["skipped_if_rules"] = (u64)parser_stats.skipped_if_rules;
+    d["if_rules"] = (u64)parser_stats.if_rules;
     d["unknown_commands"] = (u64)parser_stats.unknown_commands;
     d["ok"] = (u64)(pg_config.ok ? 1 : 0);
     d["blocklisted_rules"] = (u64)blocklisted_rules;
@@ -1579,6 +1588,15 @@ void redex_frontend(ConfigFiles& conf, /* input */
   });
   DexStoreClassesIterator it(stores);
   Scope scope = build_class_scope(it);
+  // A run that ships its input dexes unchanged records their class names in
+  // the class rename map here, before a pass can rename a class in memory. A
+  // run that stops before a pass (`--stop-pass`) skips this, and the dex
+  // writer records the class names in the intermediate dexes it writes.
+  if (json_config.get("preserve_input_dexes", false) &&
+      args.stop_pass_idx == std::nullopt) {
+    Timer::scope("Writing class rename map of the input dexes",
+                 [&] { write_class_rename_map(conf, scope); });
+  }
   // From here on, Redex relies on the class hierarchy properties that the JVM
   // specification and ART guarantee.
   auto class_hierarchy_errors = check_class_hierarchy(scope);
@@ -1596,15 +1614,9 @@ void redex_frontend(ConfigFiles& conf, /* input */
     init_reachable_classes(scope, ReachableClassesConfig(json_config));
   });
   Timer::scope("Processing proguard rules", [&] {
-    process_proguard_rules(conf,
-                           stores,
-                           scope,
-                           external_classes,
-                           pg_config,
-                           dump_proguard_lens,
-                           parser_stats,
-                           parser_diagnostics,
-                           blocklisted_rules);
+    process_proguard_rules(conf, stores, scope, external_classes, pg_config,
+                           dump_proguard_lens, parser_stats, parser_diagnostics,
+                           blocklisted_rules, stats);
   });
 
   TRACE(NATIVE, 2, "Blanket native classes: %zu",
@@ -1798,8 +1810,9 @@ void redex_backend(ConfigFiles& conf,
   bool should_preserve_input_dexes =
       conf.get_json_config().get("preserve_input_dexes", false);
   if (should_preserve_input_dexes) {
+    // redex_frontend already wrote the class rename map, with the names that
+    // the shipped input dexes use.
     TRACE(MAIN, 1, "Skipping writing output dexes as configured");
-    write_empty_class_rename_map(conf);
   } else {
     always_assert(!stores.empty());
     const auto& dex_magic = stores[0].get_dex_magic();
@@ -2214,6 +2227,7 @@ int main(int argc, char* argv[]) {
     {
       // We cannot use GlobalConfig here, it is too early.
       ProguardConfig pg_conf = load_early_pg_config(conf);
+      pg_config->evaluate_if_rules = pg_conf.evaluate_if_rules;
       if (!pg_conf.frozen_basedirectory.empty()) {
         pg_config->basedirectory = pg_conf.frozen_basedirectory;
         pg_config->frozen_basedirectory = true;

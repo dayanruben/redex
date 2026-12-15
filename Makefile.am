@@ -214,6 +214,7 @@ libredex_la_SOURCES = \
 	service/points-to-semantics/PointsToSemantics.cpp \
 	service/points-to-semantics/PointsToSemanticsUtils.cpp \
 	libredex/PrintSeeds.cpp \
+	libredex/ProguardConditional.cpp \
 	libredex/ProguardConfiguration.cpp \
 	libredex/ProguardLexer.cpp \
 	libredex/ProguardLineRange.cpp \
@@ -534,6 +535,7 @@ libopt_la_SOURCES = \
 	opt/resolve-refs/ExternalRefsManglingPass.cpp \
 	opt/resolve-refs/SpecializeRtype.cpp \
 	opt/result-propagation/ResultPropagation.cpp \
+	opt/resolve-absent-class-lookups/ResolveAbsentClassLookups.cpp \
 	opt/resolve-proguard-values/ResolveProguardAssumeValues.cpp \
 	opt/resources-inlining-pass/ResourcesInliningPass.cpp \
 	opt/resource-value-merging-pass/ResourceValueMergingPass.cpp \

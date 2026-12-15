@@ -622,10 +622,12 @@ Result check_structure(DexMethod* method,
   for (cfg::Block* block : cfg.blocks()) {
     bool has_seen_non_load_param_opcode{false};
     auto ii = InstructionIterable(block);
-    for (auto it = ii.begin(); it != ii.end(); it++) {
+    // Advanced with `it` rather than converted from it, as a conversion scans
+    // the whole block when ControlFlowGraph::s_DEBUG is set.
+    auto cfg_it = block->to_cfg_instruction_iterator(ii.begin());
+    for (auto it = ii.begin(); it != ii.end(); ++it, ++cfg_it) {
       auto* insn = it->insn;
       auto op = insn->opcode();
-      auto cfg_it = block->to_cfg_instruction_iterator(it);
       if ((block != entry_block || has_seen_non_load_param_opcode) &&
           opcode::is_a_load_param(op)) {
         return Result::make_error("Encountered " + show(*it) +
@@ -720,6 +722,18 @@ Result check_positions_cfg(cfg::ControlFlowGraph& cfg) {
   return Result::Ok();
 }
 
+// Whether `cfg` has a monitor-enter or a monitor-exit, the only instructions
+// that change the monitor stack depth.
+bool has_monitor_instruction(const cfg::ControlFlowGraph& cfg) {
+  for (const auto& mie : cfg::ConstInstructionIterable(cfg)) {
+    auto op = mie.insn->opcode();
+    if (op == OPCODE_MONITOR_ENTER || op == OPCODE_MONITOR_EXIT) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /*
  * For now, we only check if there are...
  * - mismatches in the monitor stack depth
@@ -728,6 +742,11 @@ Result check_positions_cfg(cfg::ControlFlowGraph& cfg) {
  */
 Result check_monitors(const DexMethod* method) {
   const auto* code = method->get_code();
+  // Without monitor instructions the monitor stack stays empty, and neither
+  // check can fail.
+  if (!has_monitor_instruction(code->cfg())) {
+    return Result::Ok();
+  }
   monitor_count::Analyzer monitor_analyzer(code->cfg());
   auto blocks = monitor_analyzer.get_monitor_mismatches();
   if (!blocks.empty()) {
@@ -1191,29 +1210,34 @@ void IRTypeChecker::run() {
   }
 
   m_type_inference = std::make_unique<TypeInference>(*cfg);
-  m_type_inference->run(m_dex_method);
+  if (m_keep_types || traceEnabled(TYPE, 9)) {
+    m_type_inference->run(m_dex_method);
+  } else {
+    m_type_inference->run_without_type_environments(m_dex_method);
+  }
 
   // Finally, we use the inferred types to type-check each instruction in the
-  // method. We stop at the first type error encountered.
-  auto& type_envs = m_type_inference->get_type_environments();
-  for (const MethodItemEntry& mie : InstructionIterable(*cfg)) {
-    IRInstruction* insn = mie.insn;
-    try {
-      auto it = type_envs.find(insn);
-      always_assert_log(it != type_envs.end(), "%s in:\n%s", SHOW(mie),
-                        SHOW(*cfg));
-      check_instruction(insn, &it->second);
-    } catch (const TypeCheckingException& e) {
-      m_good = false;
-      m_error_insn = insn;
-      std::ostringstream out;
-      out << "Type error in method "
-          << m_dex_method->get_deobfuscated_name_or_empty()
-          << " at instruction '" << SHOW(insn) << "' @ " << std::hex
-          << static_cast<const void*>(&mie) << " for " << e.what();
-      m_what = out.str();
-      m_complete = true;
-      return;
+  // method. We stop at the first type error encountered. Each block is replayed
+  // from its entry state, so this needs no recorded types.
+  for (cfg::Block* block : cfg->blocks()) {
+    auto current_state = m_type_inference->get_entry_state_at(block);
+    for (const MethodItemEntry& mie : InstructionIterable(block)) {
+      IRInstruction* insn = mie.insn;
+      try {
+        check_instruction(insn, &current_state);
+      } catch (const TypeCheckingException& e) {
+        m_good = false;
+        m_error_insn = insn;
+        std::ostringstream out;
+        out << "Type error in method "
+            << m_dex_method->get_deobfuscated_name_or_empty()
+            << " at instruction '" << SHOW(insn) << "' @ " << std::hex
+            << static_cast<const void*>(&mie) << " for " << e.what();
+        m_what = out.str();
+        m_complete = true;
+        return;
+      }
+      m_type_inference->analyze_instruction(insn, &current_state, block);
     }
   }
 
@@ -2013,6 +2037,7 @@ void IRTypeChecker::check_instruction(IRInstruction* insn,
 
 IRType IRTypeChecker::get_type(IRInstruction* insn, reg_t reg) const {
   check_completion();
+  check_types_kept();
   auto& type_envs = m_type_inference->get_type_environments();
   auto it = type_envs.find(insn);
   if (it == type_envs.end()) {
@@ -2026,6 +2051,7 @@ IRType IRTypeChecker::get_type(IRInstruction* insn, reg_t reg) const {
 std::optional<const DexType*> IRTypeChecker::get_dex_type(IRInstruction* insn,
                                                           reg_t reg) const {
   check_completion();
+  check_types_kept();
   auto& type_envs = m_type_inference->get_type_environments();
   auto it = type_envs.find(insn);
   if (it == type_envs.end()) {
@@ -2037,6 +2063,7 @@ std::optional<const DexType*> IRTypeChecker::get_dex_type(IRInstruction* insn,
 }
 
 std::ostream& operator<<(std::ostream& output, const IRTypeChecker& checker) {
+  checker.check_types_kept();
   checker.m_type_inference->print(output);
   return output;
 }
@@ -2045,6 +2072,13 @@ void IRTypeChecker::check_completion() const {
   always_assert_log(
       m_complete,
       "The type checker did not run on method %s.\n",
+      m_dex_method->get_deobfuscated_name_or_empty_copy().c_str());
+}
+
+void IRTypeChecker::check_types_kept() const {
+  always_assert_log(
+      m_keep_types,
+      "The type checker discarded the types of method %s.\n",
       m_dex_method->get_deobfuscated_name_or_empty_copy().c_str());
 }
 
@@ -2173,6 +2207,7 @@ IRTypeChecker make_ir_type_checker(DexMethod* method,
                                    bool check_no_overwrite_this) {
   IRTypeChecker checker(method, validate_access, config.validate_invoke_super);
   checker.set_input_dex_version(config.input_dex_version);
+  checker.discard_types();
   if (config.verify_moves) {
     checker.verify_moves();
   }
