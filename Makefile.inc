@@ -23,6 +23,7 @@ COMMON_INCLUDES = \
 	-I$(top_srcdir)/opt/builder_pattern \
 	-I$(top_srcdir)/opt/callsite-never-inline-cloning \
 	-I$(top_srcdir)/opt/check_breadcrumbs \
+	-I$(top_srcdir)/opt/check-recursion \
 	-I$(top_srcdir)/opt/class-merging \
 	-I$(top_srcdir)/opt/class-reordering \
 	-I$(top_srcdir)/opt/clinit-batching \
@@ -128,6 +129,7 @@ COMMON_INCLUDES = \
 	-I$(top_srcdir)/service/field-ops \
 	-I$(top_srcdir)/service/init-classes \
 	-I$(top_srcdir)/service/init-deps \
+	-I$(top_srcdir)/service/library-summaries \
 	-I$(top_srcdir)/service/local-dce \
 	-I$(top_srcdir)/service/method-dedup \
 	-I$(top_srcdir)/service/method-inliner \

@@ -1,0 +1,332 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "DeterministicContainers.h"
+#include "DexAccess.h"
+
+class DexClass;
+using Scope = std::vector<DexClass*>;
+
+/*
+ * Stable names for compiler-numbered classes.
+ *
+ * Compilers number the classes they synthesize, and the number is a position:
+ * javac's `Feed$1` and `Feed$1Local`, kotlinc's `Feed$bind$1`, D8's
+ * `Feed$$ExternalSyntheticLambda0`. A lambda added above another one renumbers
+ * it, and the old name now denotes a different class. Lists built from
+ * profiles that are merged by class name over many builds (betamaps, class
+ * lists, class frequencies, the dead-class list) therefore drift. A stable
+ * name names such a class by its code instead.
+ *
+ * Format: `<prefix>#` and 86 fixed-width characters, read by position. `kind`
+ * is one lowercase letter (`Kind`); the other four fields are unsigned numbers
+ * in the fixed-width lowercase base32 of `util/StableHash.h` (most significant
+ * bit first, zero bits on the left):
+ *
+ *   <prefix>#<body:13><kind:1><site:7><host:13><sketch:52>
+ *
+ * - prefix: the deobfuscated internal name up to, not including, the `$` of
+ *   its first segment that carries a compiler ordinal (`ordinal_prefix`):
+ *   `com/x/Feed$bind$1` -> `com/x/Feed$bind`; a D8 synthetic keeps the `$`
+ *   before its own segment: `com/x/Feed$$ExternalSyntheticLambda3` ->
+ *   `com/x/Feed$`. Its bytes are the name's bytes as Redex holds them, not
+ *   recoded: from a dex, modified UTF-8, where a supplementary character is
+ *   two 3-byte surrogates (UTF-8 spells it in 4 bytes); from a ProGuard map,
+ *   the map's bytes.
+ * - body: FNV-1a 64 of the class's canonical rendering (below).
+ * - kind: `d` D8-style synthetic, `k` Kotlin function or continuation, `a`
+ *   anonymous, `o` other (`Kind`).
+ * - site: FNV-1a 32 of the normalized name of the method the class's
+ *   `EnclosingMethod` annotation names (empty when there is none).
+ * - host: FNV-1a 64 of the rendering without its origin annotations.
+ * - sketch: 32 slots of 8 bits, a MinHash of the rendering's tokens without
+ *   origin; the fraction of equal slots of two names estimates how much of
+ *   their renderings they share (`similarity`).
+ *
+ * Why five fields: group exact matches by `prefix#body`, not by body alone.
+ * Within a prefix, kind and site narrow the search after an edit; overloaded
+ * methods can still share a site. Compare sketches to rank similar candidates.
+ * Compare host hashes when only the enclosing declaration changed. One hash
+ * cannot do both exact and edit-tolerant matching: a fine one loses every
+ * edited class, a coarse one merges siblings. The five fields cost 86
+ * characters per name.
+ *
+ * Contract (the invariant every reader relies on): every field is computed only
+ * from the prefix and the canonical rendering, so two classes with the same
+ * prefix and the same rendering get byte-identical names, in any build, in any
+ * class, method or thread order. Readers group rows by `prefix#body`. For a
+ * fixed prefix, two classes that the renderer spells identically get the same
+ * remaining fields. Equal 64-bit body hashes stand for equal text unless the
+ * hash collides. Equal names do not mean identical code: the rendering leaves
+ * out what the rules below say, such as the prototype of another class's
+ * method, so two callbacks calling `Sink.put(false)` and `Sink.put(0)` render
+ * alike.
+ *
+ * Canonical rendering (`Renderer::render`), computed on the input as decoded,
+ * in linear (non-CFG) IR, with names as the input spells them (a CFG round
+ * trip lays code out anew):
+ * - Types by simple name; a primitive is `:` and its Java keyword (`:int`), the
+ *   class's own type `:SELF`, and a type whose name carries a compiler ordinal
+ *   `NUM:<simple prefix>`. Neither dex nor a ProGuard map lets a name contain
+ *   `:`, so no class name can collide with these, not even a Kotlin class named
+ *   `int` or a class named `SELF`. An array is its rank in `[` and its element
+ *   type rendered by these rules. A prototype lists its parameter types each
+ *   followed by `,`.
+ * - A method by simple owner and normalized name, a field by simple owner and
+ *   name. The owner is the class the reference names; the prototype or field
+ *   type is added only when that class is the rendered class itself. A member's
+ *   name comes from its resolved definition's deobfuscated simple name, so
+ *   obfuscated names that swap between builds do not matter; a reference
+ *   without a definition keeps its own name.
+ * - Normalized member names (`normalize_member_name`): a numbered synthetic
+ *   member (`lambda$f$N`, `$r8$lambda$...`, `...$lambda$N`, `...$lambda-N`,
+ *   `access$N`) ends in `#`. D8's `lambda$f$N$<owner>` and kotlinc's
+ *   `f$lambda$N$<part>` lose the suffix naming their own class, tried as the
+ *   dex or deobfuscated name, whole or simple, but only when what is left is
+ *   numbered. A Kotlin module suffix becomes `$MOD` only on a known instance
+ *   method: the definition decides, else the use (`invoke-static` or a static
+ *   method handle: static; `invoke-polymorphic` and annotation references:
+ *   unknown; any other invoke: instance). A `$default` helper follows the
+ *   method whose receiver, arguments and return type it forwards; an
+ *   `$annotations` helper follows the methods of its member's name; if those
+ *   differ in kind, the helper keeps its suffix. Every other name is kept as
+ *   spelled. `EnclosingMethod` names its method's declaration, not an inherited
+ *   method. Field names keep their numbers: kotlinc numbers the
+ *   `$EnumSwitchMapping$N` fields of a `$WhenMappings` class in the order it
+ *   compiles `when`s over different enums, so swapping two such `when`s changes
+ *   the rendering of each class that reads those fields.
+ * - A reference in code (an instruction's operand, also inside a method handle
+ *   or a call site's arguments) to a numbered synthetic member or `$r8$lambda$`
+ *   bridge renders that member's name as `L:` and its base32 body digest, when
+ *   the definition the reference resolves to has code in the scope. First hash
+ *   each numbered method with its callees written by normalized name. Then hash
+ *   it again using those first hashes for numbered callees. A D8 `$r8$lambda$`
+ *   bridge thus reflects its `lambda$f$N` body, without following a third body
+ *   or recursing around a cycle. A member without code (native, abstract, or
+ *   outside the scope) keeps its normalized name, as does the `EnclosingMethod`
+ *   origin.
+ * - Code: IR instructions, with `p<i>` for the i-th parameter (receiver first)
+ *   and `v<n>` for other registers, plus literals and every reference
+ *   (`invoke-polymorphic` also adds its call site's prototype). Strings render
+ *   as `s:<length>:<bytes>`, so no string can mimic other items. Branch,
+ *   switch, try and catch targets are ordinals over rendered instructions. A
+ *   conditional branch over a `goto` that nothing else targets renders as the
+ *   inverted branch to the `goto`'s target, the form D8 writes when the target
+ *   is in range. Positions, debug entries, source blocks and parameter loads
+ *   are left out.
+ * - Plumbing: when the class has a behavioral method (one with code that is
+ *   not a constructor or static initializer), constructors,
+ *   static initializers and field declarations are left out; accesses to the
+ *   class's own fields still name the field and its type.
+ * - `static-values 1` when some static field has a nonzero static value, else
+ *   `static-values 0`, even when field declarations are left out.
+ * - Origin: only `EnclosingMethod` (simple owner and normalized name),
+ *   `EnclosingClass` and `InnerClass`; never Kotlin `@Metadata` or any other
+ *   annotation.
+ * - Members and origin entries in sorted order of their rendered text.
+ *
+ * If a rule change alters a class's body hash, list rows written with the old
+ * name stop matching that class exactly. So change a rule only together with a
+ * re-measurement on build pairs.
+ *
+ * Twins: classes with the same prefix and rendering (identical lambdas in one
+ * method) share a name; a reader applies a row to all of them.
+ */
+namespace stable_class_key {
+
+inline constexpr char SEPARATOR = '#';
+inline constexpr size_t SKETCH_SLOTS = 32;
+inline constexpr size_t SKETCH_SLOT_BITS = 8;
+// Field widths in characters; the .cpp checks the four base32 widths against
+// `stable_hash::base32_width`.
+inline constexpr size_t BODY_WIDTH = 13;
+inline constexpr size_t KIND_WIDTH = 1;
+inline constexpr size_t SITE_WIDTH = 7;
+inline constexpr size_t HOST_WIDTH = 13;
+inline constexpr size_t SKETCH_WIDTH = 52;
+// Characters after `#`.
+inline constexpr size_t SUFFIX_WIDTH =
+    BODY_WIDTH + KIND_WIDTH + SITE_WIDTH + HOST_WIDTH + SKETCH_WIDTH;
+
+enum class Kind : char {
+  // A D8 synthetic (its prefix ends in `$`), or a synthetic class without an
+  // `InnerClass` annotation.
+  D8_LAMBDA = 'd',
+  // A subclass of Kotlin's `Lambda`, a `SuspendLambda` or continuation, or an
+  // implementation of a Kotlin `FunctionN`/`SuspendFunctionN` interface.
+  KOTLIN = 'k',
+  // An `InnerClass` annotation without a name.
+  ANONYMOUS = 'a',
+  OTHER = 'o',
+};
+
+/*
+ * The name of `descriptor` (`La/b/C$1;`) up to, not including, the `$` that
+ * starts its first segment carrying a compiler ordinal: a segment that starts
+ * with a digit (javac, kotlinc), or that contains `ExternalSynthetic` or
+ * `InternalSynthetic` and ends in a digit (D8). The first segment of the
+ * simple name is never one, even when it starts with `$`. The class name ends
+ * before a `#`, so a stable name's suffix is not searched. nullopt when there
+ * is no such segment.
+ *
+ * The rule goes by spelling, not provenance: a nested class a developer names
+ * `Feed$MyExternalSynthetic2` gets the prefix `Feed` too, and is then named by
+ * its code like a compiler-numbered class.
+ */
+std::optional<std::string_view> ordinal_prefix(std::string_view descriptor);
+
+inline bool has_compiler_ordinal(std::string_view descriptor) {
+  return ordinal_prefix(descriptor).has_value();
+}
+
+// What the input shows of how a method is declared.
+enum class MethodKind { UNKNOWN, INSTANCE, STATIC };
+
+// Whether the method with the given simple name, in the member's class, is an
+// instance or a static method, or `UNKNOWN` when the input does not show it.
+using MethodKindOf = std::function<MethodKind(std::string_view)>;
+
+// Returns `name`, a method's simple name, with compiler ordinals and Kotlin
+// module suffixes normalized. A numbered synthetic member (`lambda$f$N`,
+// `...$lambda$N`, `...$lambda-N`, `access$N`) has its number replaced by `#`;
+// any `$r8$lambda$...` becomes `$r8$lambda$#`. A trailing `$<owner>` (`/`
+// spelled `-`, as in D8's `lambda$f$N$<owner>` or kotlinc's multifile
+// `f$lambda$N$<part>`) is stripped first, when what is left is still numbered.
+// Otherwise a Kotlin module suffix becomes `$MOD`.
+//
+// kotlinc appends the module name, which the build chooses, to an `internal`
+// member (`getItems$feed_release`), so the name changes between builds of
+// unchanged code. It also lifts a local function out of `f` as a static method
+// named `f$<local>` (`doFling$toOffset`). Because spelling alone cannot
+// separate the two, only an instance method (`kind_of(name)` is `INSTANCE`)
+// gets `$MOD`; a `@JvmStatic` copy of an `internal` member keeps its suffix.
+// `$MOD` also requires a single `$` not at index 0, a suffix that is neither
+// all digits nor another compiler suffix (`$delegate`, `$p`, ...), and a name
+// not starting with `access$` or `lambda$`. The static helpers
+// `<member>$default` and `<member>$annotations` keep the member's suffix before
+// their own and follow `kind_of(<member>)`. The caller supplies `kind_of` for
+// the declaration the helper belongs to (or `UNKNOWN` if ambiguous), so
+// `draw$ui_graphics$default` becomes `draw$MOD$default` when `draw$ui_graphics`
+// is an instance method. `UNKNOWN` or no `kind_of` keeps the suffix. JLS 3.8
+// recommends reserving `$` for generated names. Redex cannot tell who wrote a
+// name: a handwritten instance method matching the rule also gets `$MOD`.
+// `owner`: the spelling of the member's class that a suffix may name, or empty
+// when unknown.
+std::string normalize_member_name(std::string_view name,
+                                  std::string_view owner = {},
+                                  const MethodKindOf& kind_of = {});
+
+// Whether `name`, of a member of `owner` (as for `normalize_member_name`), is a
+// numbered synthetic member or a `$r8$lambda$` bridge, whose suffix
+// `normalize_member_name` replaces with `#`.
+bool is_numbered_synthetic_member(std::string_view name,
+                                  std::string_view owner = {});
+
+struct StableName {
+  // Internal form without `L` and `;`: `com/x/Feed$bind`.
+  std::string prefix;
+  uint64_t body{0};
+  Kind kind{Kind::OTHER};
+  uint32_t site{0};
+  uint64_t host{0};
+  std::array<uint8_t, SKETCH_SLOTS> sketch{};
+
+  // `prefix#` and the 86 characters.
+  std::string str() const;
+  // `L` + `str()` + `;`, the form list readers compare after normalizing their
+  // rows (a betamap's `com/x/Feed#....class` and a dead-class row's
+  // `com.x.Feed#...` both become `Lcom/x/Feed#...;`).
+  std::string descriptor() const;
+
+  // Parses a name `descriptor()` writes, or returns nullopt. Rejects a missing
+  // `#`; a prefix that cannot start a class name Redex holds (empty, an empty
+  // `/` segment, or any of `. ; [ ( ) : ,`, space, newline, NUL); a suffix of
+  // the wrong length; non-canonical or non-lowercase base32; and a kind other
+  // than `d`, `k`, `a`, `o`. Every prefix `ordinal_prefix` takes from the name
+  // of a class Redex holds parses, including one with a character dex forbids,
+  // which a ProGuard map can spell.
+  static std::optional<StableName> parse_descriptor(std::string_view text);
+
+  // Equal slots / SKETCH_SLOTS.
+  double similarity(const StableName& other) const;
+
+  friend bool operator==(const StableName&, const StableName&) = default;
+};
+
+// A class's canonical rendering and the facts its name is derived from.
+struct Rendering {
+  // The whole rendering; the body digest covers exactly these bytes. Origin
+  // lines come last, from `origin_offset` on.
+  std::string text;
+  size_t origin_offset{0};
+  // Normalized name of the `EnclosingMethod`, or empty.
+  std::string enclosing_name;
+  // Tokens of the rendering without origin: supertype, interfaces, fields,
+  // method signatures and one per rendered instruction (left-out instructions
+  // add none).
+  std::vector<std::string> sketch_tokens;
+  DexAccessFlags access{};
+  std::string super_name;
+  std::vector<std::string> interface_names;
+  bool has_inner_class{false};
+  bool inner_class_is_anonymous{false};
+};
+
+/*
+ * Renders classes of one scope. The constructor scans every class of `scope`
+ * once to decide what each class's rendering leaves out. A rendering is
+ * deterministic for fixed linear input, deobfuscated names and loaded
+ * definitions of app and external classes: references resolve through the
+ * loaded hierarchy, which can hold classes outside `scope`. Call before
+ * building a control-flow graph. The constructor and `render` reject code still
+ * in graph form; neither detects an instruction list reordered by an earlier
+ * graph round trip. Thread-safe after construction. The constructor also
+ * computes the body digests of numbered synthetic members, in two rounds.
+ */
+class Renderer {
+ public:
+  explicit Renderer(const Scope& scope);
+  ~Renderer();
+  Renderer(const Renderer&) = delete;
+  Renderer& operator=(const Renderer&) = delete;
+
+  // Requires `cls` to be a class of the scope.
+  Rendering render(const DexClass* cls) const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> m_impl;
+};
+
+StableName derive(std::string_view prefix, const Rendering& rendering);
+
+// The prefix `compute` uses, taken from the deobfuscated class name if there is
+// one, else from the dex name.
+std::optional<std::string_view> class_prefix(const DexClass* cls);
+
+// The stable name of `cls`, or nullopt when its name carries no compiler
+// ordinal.
+std::optional<StableName> compute(const Renderer& renderer,
+                                  const DexClass* cls);
+
+// Stable names of every class of `scope` whose name carries a compiler
+// ordinal. Requires linear code.
+UnorderedMap<const DexClass*, StableName> compute_all(const Scope& scope);
+
+} // namespace stable_class_key

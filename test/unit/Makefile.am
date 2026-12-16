@@ -67,6 +67,7 @@ check_PROGRAMS = \
     class_order_sample_test \
     class_util_test \
     check_breadcrumbs_test \
+    check_recursion_test \
     check_cast_analysis_test \
     clinit_batching_pass_test \
     concurrent_containers_test \
@@ -146,6 +147,7 @@ check_PROGRAMS = \
     kotlin_instance_rewriter_method_handle_test \
     kotlin_lambda_analyzer_test \
     kotlin_lambda_dedup_pass_test \
+    library_summaries_test \
     literals_test \
     live_range_test \
     local_dce_test \
@@ -268,6 +270,8 @@ check_PROGRAMS = \
     split_net_saving_test \
     synthetic_block_counts_test \
     split_huge_switch_test \
+    stable_class_key_test \
+    stable_hash_test \
     static_field_access_analysis_test \
     static_field_dependency_graph_test \
     static_relo_v2_test \
@@ -389,6 +393,8 @@ cfg_positions_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 chrome_trace_writer_test_SOURCES = ChromeTraceWriterTest.cpp
 
 check_breadcrumbs_test_SOURCES = CheckBreadCrumbsTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
+
+check_recursion_test_SOURCES = CheckRecursionTest.cpp
 
 check_cast_analysis_test_SOURCES = CheckCastAnalysisTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 
@@ -609,6 +615,9 @@ kotlin_lambda_analyzer_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 kotlin_lambda_dedup_pass_test_SOURCES = KotlinLambdaDeduplicationPassTest.cpp
 kotlin_lambda_dedup_pass_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
+
+library_summaries_test_SOURCES = LibrarySummariesTest.cpp
+library_summaries_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 literals_test_SOURCES = LiteralsTest.cpp
 
@@ -922,6 +931,10 @@ split_net_saving_test_SOURCES = SplitNetSavingTest.cpp
 synthetic_block_counts_test_SOURCES = SyntheticBlockCountsTest.cpp
 
 split_huge_switch_test_SOURCES = SplitHugeSwitchTest.cpp
+
+stable_class_key_test_SOURCES = StableClassKeyTest.cpp
+
+stable_hash_test_SOURCES = StableHashTest.cpp
 
 static_field_access_analysis_test_SOURCES = constant-propagation/StaticFieldAccessAnalysisTest.cpp
 

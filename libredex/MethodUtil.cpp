@@ -203,6 +203,20 @@ bool is_argless_init(const DexMethodRef* method) {
   return is_init(method) && method->get_proto()->get_args()->empty();
 }
 
+bool is_array_clone(const DexMethodRef* method) {
+  return type::is_array(method->get_class()) &&
+         signatures_match(method, java_lang_Objects_clone());
+}
+
+const DexType* get_param_type(bool is_static,
+                              const DexMethodRef* method,
+                              ParamIndex index) {
+  if (!is_static && index-- == 0) {
+    return method->get_class();
+  }
+  return method->get_proto()->get_args()->at(index);
+}
+
 bool is_trivial_clinit(const IRCode& code) {
   if (!code.cfg_built()) {
     auto ii = InstructionIterable(code);
@@ -772,6 +786,29 @@ gather_possible_targets_of_unknown_calls(const Scope& scope) {
     }
   });
   return targets;
+}
+
+SignaturePins gather_signature_pins(const Scope& scope) {
+  SignaturePins pins(gather_method_handle_pins(scope),
+                     gather_possible_targets_of_unknown_calls(scope));
+  auto insert_method = [&pins](const DexMethod* method) {
+    if (!method->is_external()) {
+      pins.m_methods.insert(method);
+    }
+  };
+  walk::parallel::opcodes(scope, [&](DexMethod* caller, IRInstruction* insn) {
+    if (!caller->rstate.no_optimizations() ||
+        !opcode::is_a_method_invoke(insn->opcode())) {
+      return;
+    }
+    if (auto* named = insn->get_method()->as_def()) {
+      insert_method(named);
+    }
+    if (auto* resolved = resolve_invoke_method(insn, caller)) {
+      insert_method(resolved);
+    }
+  });
+  return pins;
 }
 
 #define DEFINE_CACHED_METHOD(func_name, _)                 \

@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <iterator>
 #include <json/reader.h>
 #include <json/value.h>
 #include <map>
@@ -35,8 +36,14 @@
 
 namespace {
 
+// A fixture location for the tests' input classes, which no test loads from
+// disk: ClassCreator's default is the empty location of a class Redex creates.
+const DexLocation* input_location() {
+  return DexLocation::make_location("dex", "classes.dex");
+}
+
 DexClass* create_foo_class() {
-  ClassCreator cc(DexType::make_type("LFoo;"));
+  ClassCreator cc(DexType::make_type("LFoo;"), input_location());
   cc.set_super(type::java_lang_Object());
   cc.add_method(assembler::method_from_string(R"(
     (method (public) "LFoo;.bar:()I"
@@ -77,7 +84,7 @@ ConfigFiles make_config() {
 // call graph records a real caller edge (exercises caller-set
 // capture/interning).
 DexClass* create_caller_class() {
-  ClassCreator cc(DexType::make_type("LCallers;"));
+  ClassCreator cc(DexType::make_type("LCallers;"), input_location());
   cc.set_super(type::java_lang_Object());
   cc.add_method(assembler::method_from_string(R"(
     (method (public static) "LCallers;.callee:()V"
@@ -1301,4 +1308,584 @@ TEST_F(DexVtTest, unicodeNamesAreUtf8InTheExport) {
   EXPECT_EQ(names, (std::set<std::string>{"LUnicode;." + kUtfA + ":()V",
                                           "LUnicode;." + kUtfB + ":()V"}));
   EXPECT_TRUE(call_found);
+}
+
+namespace {
+// A base class with a static field, a subclass that inherits it, and a method
+// that references members, types and strings in several blocks, on both sides
+// of a branch and in a protected call: what xrefs record.
+std::vector<DexClass*> create_xref_classes() {
+  ClassCreator base(DexType::make_type("LXBase;"));
+  base.set_super(type::java_lang_Object());
+  base.add_field(DexField::make_field("LXBase;.flag:Z")
+                     ->make_concrete(ACC_PUBLIC | ACC_STATIC));
+  auto* base_cls = base.create();
+  ClassCreator sub(DexType::make_type("LXSub;"));
+  sub.set_super(DexType::make_type("LXBase;"));
+  auto* sub_cls = sub.create();
+
+  ClassCreator cc(DexType::make_type("LXrefs;"));
+  cc.set_super(type::java_lang_Object());
+  cc.add_field(DexField::make_field("LXrefs;.count:I")
+                   ->make_concrete(ACC_PUBLIC | ACC_STATIC));
+  cc.add_method(assembler::method_from_string(R"(
+    (method (public static) "LXrefs;.m:(Z)Ljava/lang/Class;"
+      (
+        (load-param v3)
+        (const v0 1)
+        (sput-boolean v0 "LXSub;.flag:Z")
+        (sput v0 "LXrefs;.count:I")
+        (sput v0 "LXrefs;.count:I")
+        (const-class "LXSub;")
+        (move-result-pseudo-object v1)
+        (const-class "LXBase;")
+        (move-result-pseudo-object v1)
+        (invoke-static () "Ljava/lang/System;.currentTimeMillis:()J")
+        (move-result-wide v1)
+        (if-eqz v3 :other)
+        (.try_start t)
+        (invoke-static () "LXrefs;.n:()V")
+        (.try_end t)
+        (new-array v0 "[LXSub;")
+        (move-result-pseudo-object v2)
+        (const-string "hi")
+        (move-result-pseudo-object v2)
+        (const-class "LXrefs;")
+        (move-result-pseudo-object v2)
+        (return-object v2)
+        (:other)
+        (sput v0 "LXrefs;.count:I")
+        (const v2 0)
+        (return-object v2)
+        (:handler)
+        (.catch (t) "Ljava/io/IOException;")
+        (move-exception v2)
+        (return-object v2)
+      )
+    )
+  )"));
+  cc.add_method(assembler::method_from_string(R"(
+    (method (public static) "LXrefs;.n:()V"
+      (
+        (return-void)
+      )
+    )
+  )"));
+  return {base_cls, sub_cls, cc.create()};
+}
+} // namespace
+
+namespace {
+// An xref's target, formatted for test assertions: "#<id>" for a member id,
+// else the decoded header text at position -(1 + ref) of `xref_names`.
+std::string written_target(const Json::Value& manifest,
+                           const Json::Value& ref) {
+  const auto value = ref.asInt64();
+  if (value >= 0) {
+    return "#" + std::to_string(value);
+  }
+  const auto& names = manifest["xref_names"];
+  const Json::Int64 at = -1 - value;
+  EXPECT_LT(at, static_cast<Json::Int64>(names.size()));
+  if (at >= static_cast<Json::Int64>(names.size())) {
+    return "<out of range>";
+  }
+  return names[static_cast<Json::ArrayIndex>(at)].asString();
+}
+} // namespace
+
+// The inherited write names `LXBase;.flag`; the repeated writes to
+// `LXrefs;.count` in one block share an entry. The unread class literals,
+// `new-array` and string literal are marked unused. The `currentTimeMillis`
+// call is recorded by name and is not marked. The throw edge records the type
+// it catches.
+TEST_F(DexVtTest, emitsXrefs) {
+  DexStoresVector stores;
+  DexStore store("classes");
+  store.add_classes(create_xref_classes());
+  stores.emplace_back(std::move(store));
+  auto conf = make_config();
+  auto tmp = redex::make_tmp_dir("dexvt_xrefs%%%%%%%%");
+  conf.set_outdir(tmp.path);
+
+  dexvt::Exporter exporter;
+  exporter.capture_pre_lowering(stores, conf);
+  enhanced_dex_stats_t totals;
+  exporter.emit(conf, totals);
+  auto [manifest, methods] = read_emitted(tmp.path);
+
+  EXPECT_EQ(manifest["features"]["xrefs"].asInt(), 2);
+  std::vector<std::string> kinds;
+  for (const auto& k : manifest["xref_kinds"]) {
+    kinds.push_back(k.asString());
+  }
+  ASSERT_EQ(kinds.size(), dexvt::kXrefKindNames.size());
+
+  // Field ids, as the export numbers them.
+  std::ifstream nd(conf.metafile("redex-dexvt.ndjson"));
+  std::string line;
+  std::map<std::string, uint32_t> field_ids;
+  while (std::getline(nd, line)) {
+    Json::Value r;
+    Json::Reader().parse(line, r);
+    if (r["kind"].asString() == "field") {
+      field_ids[r["obfuscated_name"].asString()] = r["id"].asUInt();
+    }
+  }
+  ASSERT_EQ(field_ids.count("LXBase;.flag:Z"), 1u);
+
+  const auto& x = methods.at("LXrefs;.m:(Z)Ljava/lang/Class;")["xrefs"];
+  std::set<Json::ArrayIndex> unused;
+  for (const auto& i : x["unused"]) {
+    unused.insert(i.asUInt());
+  }
+  const auto n = std::to_string(methods.at("LXrefs;.n:()V")["id"].asUInt());
+  std::vector<std::string> rows;
+  rows.reserve(x["blk"].size());
+  for (Json::ArrayIndex i = 0; i < x["blk"].size(); ++i) {
+    rows.push_back(kinds.at(x["kind"][i].asUInt()) + " " +
+                   written_target(manifest, x["ref"][i]) +
+                   (unused.count(i) != 0 ? " unused" : ""));
+  }
+  const auto flag = "#" + std::to_string(field_ids.at("LXBase;.flag:Z"));
+  const auto count = "#" + std::to_string(field_ids.at("LXrefs;.count:I"));
+  EXPECT_EQ(rows, (std::vector<std::string>{
+                      "sput " + flag,
+                      "sput " + count,
+                      "const-class LXSub; unused",
+                      "const-class LXBase; unused",
+                      "invoke-static Ljava/lang/System;.currentTimeMillis:()J",
+                      "invoke-static #" + n,
+                      "catch Ljava/io/IOException;",
+                      "new-array [LXSub; unused",
+                      "const-string hi unused",
+                      "const-class LXrefs;",
+                      "sput " + count,
+                  }));
+  // The rows of one block precede those of a block with a larger id.
+  for (Json::ArrayIndex i = 1; i < x["blk"].size(); ++i) {
+    EXPECT_LE(x["blk"][i - 1].asUInt(), x["blk"][i].asUInt());
+  }
+}
+
+namespace {
+// The xrefs of each method of `classes`, one "kind ref[ unused]" string per
+// entry.
+std::map<std::string, std::vector<std::string>> emitted_xrefs(
+    const std::vector<DexClass*>& classes) {
+  DexStoresVector stores;
+  DexStore store("classes");
+  store.add_classes(classes);
+  stores.emplace_back(std::move(store));
+  auto conf = make_config();
+  auto tmp = redex::make_tmp_dir("dexvt_xrefs%%%%%%%%");
+  conf.set_outdir(tmp.path);
+  dexvt::Exporter exporter;
+  exporter.capture_pre_lowering(stores, conf);
+  enhanced_dex_stats_t totals;
+  exporter.emit(conf, totals);
+  auto [manifest, methods] = read_emitted(tmp.path);
+  std::map<std::string, std::vector<std::string>> out;
+  for (const auto& [name, r] : methods) {
+    const auto& x = r["xrefs"];
+    std::set<Json::ArrayIndex> unused;
+    for (const auto& i : x["unused"]) {
+      unused.insert(i.asUInt());
+    }
+    for (Json::ArrayIndex i = 0; i < x["blk"].size(); ++i) {
+      const auto target = written_target(manifest, x["ref"][i]);
+      out[name].push_back(
+          manifest["xref_kinds"][x["kind"][i].asUInt()].asString() + " " +
+          (target[0] == '#' ? "#" : target) +
+          (unused.count(i) != 0 ? " unused" : ""));
+    }
+  }
+  return out;
+}
+} // namespace
+
+// In a try region an instruction that can throw ends its block and its
+// move-result-pseudo starts the next one; its value is still found unused.
+TEST_F(DexVtTest, marksUnusedValuesInsideTryRegions) {
+  ClassCreator cc(DexType::make_type("LTry;"));
+  cc.set_super(type::java_lang_Object());
+  cc.add_field(DexField::make_field("LTry;.f:Ljava/lang/Object;")
+                   ->make_concrete(ACC_PUBLIC | ACC_STATIC));
+  cc.add_method(assembler::method_from_string(R"(
+    (method (public static) "LTry;.m:()V"
+      (
+        (.try_start t)
+        (const-class "LTry;")
+        (move-result-pseudo-object v0)
+        (sget-object "LTry;.f:Ljava/lang/Object;")
+        (move-result-pseudo-object v0)
+        (.try_end t)
+        (return-void)
+        (:h)
+        (.catch (t) "Ljava/lang/Exception;")
+        (return-void)
+      )
+    )
+  )"));
+  const auto rows = emitted_xrefs({cc.create()}).at("LTry;.m:()V");
+  EXPECT_EQ(rows, (std::vector<std::string>{
+                      "const-class LTry; unused",
+                      "catch Ljava/lang/Exception;",
+                      "sget # unused",
+                      "catch Ljava/lang/Exception;",
+                  }));
+}
+
+// A member without an export id is written by its deobfuscated name: the
+// abstract method a call resolves to by the method's own name, and a native
+// method without one by its class's.
+TEST_F(DexVtTest, writesNamedMembersDeobfuscated) {
+  ClassCreator lc(DexType::make_type("LX/0Ab;"));
+  lc.set_super(type::java_lang_Object());
+  lc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* abstract_method = DexMethod::make_method("LX/0Ab;.a:()V")
+                              ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT,
+                                              /* is_virtual */ true);
+  abstract_method->set_deobfuscated_name("Lcom/foo/Listener;.onEvent:()V");
+  lc.add_method(abstract_method);
+  auto* listener = lc.create();
+  listener->set_deobfuscated_name("Lcom/foo/Listener;");
+
+  ClassCreator nc(DexType::make_type("LX/0Nc;"));
+  nc.set_super(type::java_lang_Object());
+  nc.add_method(DexMethod::make_method("LX/0Nc;.b:()V")
+                    ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_NATIVE,
+                                    /* is_virtual */ false));
+  auto* native = nc.create();
+  native->set_deobfuscated_name("Lcom/foo/Native;");
+
+  ClassCreator cc(DexType::make_type("LCall;"));
+  cc.set_super(type::java_lang_Object());
+  cc.add_method(assembler::method_from_string(R"(
+    (method (public static) "LCall;.m:(LX/0Ab;)V"
+      (
+        (load-param-object v0)
+        (invoke-interface (v0) "LX/0Ab;.a:()V")
+        (invoke-static () "LX/0Nc;.b:()V")
+        (return-void)
+      )
+    )
+  )"));
+  EXPECT_EQ(
+      emitted_xrefs({listener, native, cc.create()}).at("LCall;.m:(LX/0Ab;)V"),
+      (std::vector<std::string>{
+          "invoke-interface Lcom/foo/Listener;.onEvent:()V",
+          "invoke-static Lcom/foo/Native;.b:()V",
+      }));
+}
+
+// Strings are written decoded, so strings the disasm escapes alike (a
+// newline, and the six characters of its escape) keep apart.
+TEST_F(DexVtTest, writesStringsDecoded) {
+  ClassCreator cc(DexType::make_type("LStr;"));
+  cc.set_super(type::java_lang_Object());
+  auto* m = assembler::method_from_string(R"(
+    (method (public static) "LStr;.m:()V"
+      (
+        (const-string "x")
+        (move-result-pseudo-object v0)
+        (const-string "y")
+        (move-result-pseudo-object v0)
+        (return-void)
+      )
+    )
+  )");
+  const std::vector<const DexString*> strings = {
+      DexString::make_string("\n"), DexString::make_string("\\u000a")};
+  size_t i = 0;
+  for (auto& mie : InstructionIterable(m->get_code())) {
+    if (mie.insn->opcode() == OPCODE_CONST_STRING) {
+      mie.insn->set_string(strings.at(i++));
+    }
+  }
+  cc.add_method(m);
+  EXPECT_EQ(emitted_xrefs({cc.create()}).at("LStr;.m:()V"),
+            (std::vector<std::string>{"const-string \n unused",
+                                      "const-string \\u000a unused"}));
+}
+
+// Two strings written alike (a lone surrogate and U+FFFD are both written as
+// U+FFFD) share one entry, whose value is read when either is.
+TEST_F(DexVtTest, mergesStringsWrittenAlike) {
+  ClassCreator cc(DexType::make_type("LSur2;"));
+  cc.set_super(type::java_lang_Object());
+  auto* m = assembler::method_from_string(R"(
+    (method (public static) "LSur2;.m:()Ljava/lang/String;"
+      (
+        (const-string "x")
+        (move-result-pseudo-object v0)
+        (const-string "y")
+        (move-result-pseudo-object v1)
+        (return-object v1)
+      )
+    )
+  )");
+  const std::vector<const DexString*> strings = {
+      DexString::make_string("a\xED\xA0\x80"
+                             "b"),
+      DexString::make_string("a\xEF\xBF\xBD"
+                             "b")};
+  size_t i = 0;
+  for (auto& mie : InstructionIterable(m->get_code())) {
+    if (mie.insn->opcode() == OPCODE_CONST_STRING) {
+      mie.insn->set_string(strings.at(i++));
+    }
+  }
+  cc.add_method(m);
+  EXPECT_EQ(emitted_xrefs({cc.create()}).at("LSur2;.m:()Ljava/lang/String;"),
+            (std::vector<std::string>{"const-string a\xEF\xBF\xBD"
+                                      "b"}));
+}
+
+// A string reference target is written as UTF-8: a supplementary character
+// (U+1F9D9, a surrogate pair in MUTF-8) as one code point, and a lone
+// surrogate, which UTF-8 cannot encode and a Java string may hold, as U+FFFD.
+TEST_F(DexVtTest, writesSurrogatesOfStringsAsUtf8) {
+  ClassCreator cc(DexType::make_type("LSur;"));
+  cc.set_super(type::java_lang_Object());
+  auto* m = assembler::method_from_string(R"(
+    (method (public static) "LSur;.m:()V"
+      (
+        (const-string "x")
+        (move-result-pseudo-object v0)
+        (const-string "y")
+        (move-result-pseudo-object v0)
+        (return-void)
+      )
+    )
+  )");
+  const std::vector<const DexString*> strings = {
+      DexString::make_string("\xED\xA0\xBE\xED\xB7\x99"),
+      DexString::make_string("a\xED\xA0\x80"
+                             "b")};
+  size_t i = 0;
+  for (auto& mie : InstructionIterable(m->get_code())) {
+    if (mie.insn->opcode() == OPCODE_CONST_STRING) {
+      mie.insn->set_string(strings.at(i++));
+    }
+  }
+  cc.add_method(m);
+  EXPECT_EQ(emitted_xrefs({cc.create()}).at("LSur;.m:()V"),
+            (std::vector<std::string>{"const-string \xF0\x9F\xA7\x99 unused",
+                                      "const-string a\xEF\xBF\xBD"
+                                      "b unused"}));
+}
+
+// Every name a reference targets is written once, in the manifest's
+// `xref_names`; each named entry names it by position, and every name is used.
+TEST_F(DexVtTest, writesEachXrefNameOnce) {
+  DexStoresVector stores;
+  DexStore store("classes");
+  store.add_classes(create_xref_classes());
+  stores.emplace_back(std::move(store));
+  auto conf = make_config();
+  auto tmp = redex::make_tmp_dir("dexvt_xrefs%%%%%%%%");
+  conf.set_outdir(tmp.path);
+  dexvt::Exporter exporter;
+  exporter.capture_pre_lowering(stores, conf);
+  enhanced_dex_stats_t totals;
+  exporter.emit(conf, totals);
+  auto [manifest, methods] = read_emitted(tmp.path);
+  const auto& names = manifest["xref_names"];
+  ASSERT_TRUE(names.isArray());
+  std::set<std::string> distinct;
+  for (const auto& name : names) {
+    distinct.insert(name.asString());
+  }
+  EXPECT_EQ(distinct.size(), names.size());
+  std::set<Json::ArrayIndex> used;
+  for (const auto& [name, r] : methods) {
+    for (const auto& ref : r["xrefs"]["ref"]) {
+      ASSERT_TRUE(ref.isIntegral());
+      if (ref.asInt64() < 0) {
+        const Json::Int64 at = -1 - ref.asInt64();
+        ASSERT_LT(at, static_cast<Json::Int64>(names.size()));
+        used.insert(static_cast<Json::ArrayIndex>(at));
+      }
+    }
+  }
+  EXPECT_EQ(used.size(), names.size());
+  EXPECT_EQ(distinct.count("Ljava/io/IOException;"), 1u);
+  EXPECT_EQ(distinct.count("hi"), 1u);
+}
+
+// Method records are written in id order, each at the byte offset the sidecar
+// gives it, and those offsets increase. (40 methods fit in one emit batch.)
+TEST_F(DexVtTest, writesMethodRecordsInIdOrderAtTheirSidecarOffsets) {
+  ClassCreator cc(DexType::make_type("LMany;"));
+  cc.set_super(type::java_lang_Object());
+  for (int i = 0; i < 40; ++i) {
+    cc.add_method(assembler::method_from_string(
+        "(method (public static) \"LMany;.m" + std::to_string(i) +
+        ":()V\" ((const-string \"s" + std::to_string(i % 7) +
+        "\") (move-result-pseudo-object v0) (return-void)))"));
+  }
+  DexStoresVector stores;
+  DexStore store("classes");
+  store.add_classes({cc.create()});
+  stores.emplace_back(std::move(store));
+  auto conf = make_config();
+  auto tmp = redex::make_tmp_dir("dexvt_order%%%%%%%%");
+  conf.set_outdir(tmp.path);
+  dexvt::Exporter exporter;
+  exporter.capture_pre_lowering(stores, conf);
+  enhanced_dex_stats_t totals;
+  exporter.emit(conf, totals);
+  std::ifstream nd(conf.metafile("redex-dexvt.ndjson"));
+  std::string all((std::istreambuf_iterator<char>(nd)),
+                  std::istreambuf_iterator<char>());
+  std::ifstream side(conf.metafile("redex-dexvt.sidecar.tsv"));
+  std::string row;
+  int64_t last_id = -1;
+  uint64_t last_off = 0;
+  size_t seen = 0;
+  while (std::getline(side, row)) {
+    std::istringstream cols(row);
+    int64_t id = 0;
+    uint64_t off = 0;
+    cols >> id >> off;
+    const auto end = all.find('\n', off);
+    ASSERT_NE(end, std::string::npos);
+    Json::Value r;
+    ASSERT_TRUE(Json::Reader().parse(all.substr(off, end - off), r));
+    EXPECT_EQ(r["id"].asInt64(), id);
+    if (r["kind"].asString() == "method") {
+      EXPECT_GT(id, last_id);
+      if (last_id >= 0) {
+        EXPECT_GT(off, last_off);
+      }
+      last_id = id;
+      last_off = off;
+      ++seen;
+    }
+  }
+  EXPECT_EQ(seen, 40u);
+}
+
+namespace {
+// Emits LFoo; and LCallers; with the given config, and returns the manifest
+// and every class record by name.
+std::pair<Json::Value, std::map<std::string, Json::Value>> emit_class_records(
+    const Json::Value& config, const std::vector<DexClass*>& more = {}) {
+  DexStoresVector stores;
+  DexStore store("classes");
+  store.add_classes({create_foo_class(), create_caller_class()});
+  store.add_classes(more);
+  stores.emplace_back(std::move(store));
+  ConfigFiles conf(config);
+  auto tmp = redex::make_tmp_dir("dexvt_class_records%%%%%%%%");
+  conf.set_outdir(tmp.path);
+  dexvt::Exporter exporter;
+  exporter.capture_pre_lowering(stores, conf);
+  enhanced_dex_stats_t totals;
+  exporter.emit(conf, totals);
+  std::ifstream nd(conf.metafile("redex-dexvt.ndjson"));
+  std::string line;
+  Json::Value manifest;
+  std::map<std::string, Json::Value> classes;
+  if (std::getline(nd, line)) {
+    Json::Reader().parse(line, manifest);
+  }
+  while (std::getline(nd, line)) {
+    Json::Value r;
+    Json::Reader().parse(line, r);
+    if (r["kind"].asString() == "class") {
+      classes[r["class"].asString()] = r;
+    }
+  }
+  return {manifest, classes};
+}
+} // namespace
+
+// A listed input class carries its row, without its trailing zeros; an
+// unlisted input class carries none. The manifest names the interactions.
+TEST_F(DexVtTest, emitsClassFrequencies) {
+  auto tmp = redex::make_tmp_dir("dexvt_class_freqs%%%%%%%%");
+  const auto path = (std::filesystem::path(tmp.path) / "freqs.txt").string();
+  {
+    std::ofstream out(path);
+    out << "ColdStart BackgroundSet 123 456\n";
+    out << "LFoo;,100 0 3 0\n";
+    out << "LGone;,7 7 7\n";
+  }
+  Json::Value config;
+  config["class_frequencies"] = path;
+  auto [manifest, classes] = emit_class_records(config);
+
+  EXPECT_EQ(manifest["features"]["class_frequencies"].asInt(), 2);
+  ASSERT_EQ(manifest["class_frequency_interactions"].size(), 4u);
+  EXPECT_EQ(manifest["class_frequency_interactions"][0].asString(),
+            "ColdStart");
+  const auto& foo = classes.at("LFoo;")["frequencies"];
+  ASSERT_EQ(foo.size(), 3u);
+  EXPECT_EQ(foo[0].asUInt(), 100u);
+  EXPECT_EQ(foo[1].asUInt(), 0u);
+  EXPECT_EQ(foo[2].asUInt(), 3u);
+  EXPECT_FALSE(classes.at("LCallers;").isMember("frequencies"));
+}
+
+// A listed input class whose values are all zero carries an empty row, which
+// tells it apart from a class the file does not list.
+TEST_F(DexVtTest, emitsAnEmptyRowForAListedClassWithOnlyZeros) {
+  auto tmp = redex::make_tmp_dir("dexvt_class_freqs_zero%%%%%%%%");
+  const auto path = (std::filesystem::path(tmp.path) / "freqs.txt").string();
+  {
+    std::ofstream out(path);
+    out << "ColdStart BackgroundSet\n";
+    out << "LFoo;,0 0\n";
+  }
+  Json::Value config;
+  config["class_frequencies"] = path;
+  auto [manifest, classes] = emit_class_records(config);
+
+  const auto& foo = classes.at("LFoo;");
+  ASSERT_TRUE(foo.isMember("frequencies"));
+  EXPECT_TRUE(foo["frequencies"].isArray());
+  EXPECT_EQ(foo["frequencies"].size(), 0u);
+  EXPECT_FALSE(classes.at("LCallers;").isMember("frequencies"));
+}
+
+// A class Redex creates can carry a name another class had in the build the
+// class frequencies file was recorded on. This test uses `ClassCreator`'s
+// default DEX location, which has an empty file name; the class is marked as
+// created by Redex and gets no `frequencies`, even when the file lists its
+// name.
+TEST_F(DexVtTest, aClassRedexCreatedGetsNoClassFrequencies) {
+  auto tmp = redex::make_tmp_dir("dexvt_class_freqs_made%%%%%%%%");
+  const auto path = (std::filesystem::path(tmp.path) / "freqs.txt").string();
+  {
+    std::ofstream out(path);
+    out << "ColdStart\n";
+    out << "LFoo;,90\n";
+    out << "LOutlined$0$13$0;,84\n";
+  }
+  ClassCreator made(DexType::make_type("LOutlined$0$13$0;"));
+  made.set_super(type::java_lang_Object());
+  Json::Value config;
+  config["class_frequencies"] = path;
+  auto [manifest, classes] = emit_class_records(config, {made.create()});
+
+  const auto& outlined = classes.at("LOutlined$0$13$0;");
+  EXPECT_FALSE(outlined.isMember("frequencies"));
+  EXPECT_TRUE(outlined["created_by_redex"].asBool());
+  EXPECT_EQ(classes.at("LFoo;")["frequencies"][0].asUInt(), 90u);
+  EXPECT_FALSE(classes.at("LFoo;").isMember("created_by_redex"));
+}
+
+// A build without class frequencies records none, and says so by leaving the
+// feature out.
+TEST_F(DexVtTest, noClassFrequenciesWithoutTheFile) {
+  ClassCreator made(DexType::make_type("LOutlined$1;"));
+  made.set_super(type::java_lang_Object());
+  auto [manifest, classes] = emit_class_records(Json::Value(), {made.create()});
+  EXPECT_FALSE(manifest["features"].isMember("class_frequencies"));
+  EXPECT_FALSE(manifest.isMember("class_frequency_interactions"));
+  EXPECT_FALSE(classes.at("LFoo;").isMember("frequencies"));
+  // Without the feature, nothing says which classes Redex created.
+  EXPECT_FALSE(classes.at("LOutlined$1;").isMember("created_by_redex"));
 }

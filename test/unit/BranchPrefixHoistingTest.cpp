@@ -8,6 +8,9 @@
 #include <functional>
 #include <gtest/gtest.h>
 #include <map>
+#include <sstream>
+#include <string>
+#include <vector>
 
 #include "BranchPrefixHoisting.h"
 #include "CppUtil.h"
@@ -72,6 +75,89 @@ void test(const std::string& code_str,
 // so they run exactly as often as it does -- one SourceBlock carrying the
 // parent's count. Copying every successor's verbatim annotated the prefix once
 // per arm, each copy claiming the whole of it.
+// Arms that end in the same return, with source blocks `arm_ids` (one per
+// arm). Runs branch prefix hoisting and returns how many instructions it
+// hoisted and whether the entry block ends in a return afterwards, that is,
+// whether the return was hoisted and the arms dropped with their source blocks
+std::pair<size_t, bool> hoist_same_return_arms(const std::string& name,
+                                               const std::string& arm_ids) {
+  DexType* type = DexType::make_type(DexString::make_string("L" + name + ";"));
+  auto* cls = create_class(type, type::java_lang_Object(), {}, ACC_PUBLIC);
+  auto* args = DexTypeList::make_type_list({type::_int()});
+  auto* proto = DexProto::make_proto(type::_void(), args);
+  auto* method =
+      DexMethod::make_method(type, DexString::make_string("test"), proto)
+          ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+  cls->add_method(method);
+  std::istringstream ids(arm_ids);
+  std::string id1;
+  std::string id2;
+  ids >> id1 >> id2;
+  const auto sb = [&](const std::string& id) {
+    return "(.src_block \"L" + name + ";.test:(I)V\" " + id + " (1.0 1.0))";
+  };
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      )" + sb("0") + R"(
+      (if-eqz v0 :true)
+      )" + sb(id1) + R"(
+      (const v1 1)
+      (return-void)
+      (:true)
+      )" + sb(id2) + R"(
+      (const v1 1)
+      (return-void)
+    )
+  )"));
+  auto* code = method->get_code();
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  Lazy<const constant_uses::ConstantUses> constant_uses([&] {
+    return std::make_unique<const constant_uses::ConstantUses>(
+        cfg, method, /* force_type_inference */ true);
+  });
+  auto hoisted = branch_prefix_hoisting_impl::process_cfg(cfg, constant_uses);
+  auto last = cfg.entry_block()->get_last_insn();
+  bool entry_returns = last != cfg.entry_block()->end() &&
+                       opcode::is_a_return(last->insn->opcode());
+  return {hoisted, entry_returns};
+}
+
+// An instrumented build records each arm by its source blocks. Hoisting the
+// shared return would leave the arms unreachable and drop their source blocks,
+// so only the `const` is hoisted and each arm keeps its return
+TEST_F(BranchPrefixHoistingTest,
+       instrumented_build_keeps_return_whose_arms_have_source_blocks) {
+  g_redex->instrument_mode = true;
+  ScopeGuard restore{[]() { g_redex->instrument_mode = false; }};
+  auto [hoisted, entry_returns] =
+      hoist_same_return_arms("HoistRetInstr", "1 2");
+  EXPECT_EQ(hoisted, 1u);
+  EXPECT_FALSE(entry_returns);
+}
+
+TEST_F(BranchPrefixHoistingTest,
+       release_build_hoists_return_whose_arms_have_source_blocks) {
+  auto [hoisted, entry_returns] =
+      hoist_same_return_arms("HoistRetRelease", "1 2");
+  EXPECT_EQ(hoisted, 2u);
+  EXPECT_TRUE(entry_returns);
+}
+
+// Synthetic source blocks are never recorded, so they do not keep the return
+TEST_F(
+    BranchPrefixHoistingTest,
+    instrumented_build_hoists_return_whose_arms_have_only_synthetic_source_blocks) {
+  g_redex->instrument_mode = true;
+  ScopeGuard restore{[]() { g_redex->instrument_mode = false; }};
+  auto synthetic = std::to_string(SourceBlock::kSyntheticId);
+  auto [hoisted, entry_returns] = hoist_same_return_arms(
+      "HoistRetInstrSynthetic", synthetic + " " + synthetic);
+  EXPECT_EQ(hoisted, 2u);
+  EXPECT_TRUE(entry_returns);
+}
+
 TEST_F(BranchPrefixHoistingTest, hoisted_prefix_carries_this_blocks_count) {
   g_redex->preserve_count_integrity = true;
   ScopeGuard restore_count_integrity{
@@ -1705,4 +1791,119 @@ TEST_F(BranchPrefixHoistingTest,
     )",
                                                2);
   EXPECT_EQ(vals, (std::map<uint32_t, float>{{1, 4}, {2, 6}, {3, 2}, {4, 5}}));
+}
+
+namespace {
+
+// Runs the pass on `if (v0 == 0) { <arm_true> } else { <arm_false> }`, whose
+// entry block ends with SourceBlock 0 holding `entry_vals`, and returns the
+// values of the entry block's SourceBlocks in order, an unknown value as "x".
+std::vector<std::string> hoist_and_read_entry_source_blocks(
+    const char* class_name,
+    const std::string& entry_vals,
+    const std::string& arm_false,
+    const std::string& arm_true) {
+  auto* method = make_position_test_method(class_name, R"(
+    (
+      (load-param v0)
+      (.src_block "LS;.test:(I)V" 0 )" + entry_vals + R"()
+      (if-eqz v0 :true)
+)" + arm_false + R"(
+      (:true)
+)" + arm_true + R"(
+    )
+  )");
+  auto* code = method->get_code();
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  Lazy<const constant_uses::ConstantUses> constant_uses([&] {
+    return std::make_unique<const constant_uses::ConstantUses>(
+        cfg, method, /* force_type_inference */ true);
+  });
+  EXPECT_EQ(branch_prefix_hoisting_impl::process_cfg(cfg, constant_uses), 2u);
+  std::vector<std::string> vals;
+  for (auto* sb : source_blocks::gather_source_blocks(cfg.entry_block())) {
+    std::ostringstream o;
+    sb->foreach_val([&o](const auto& val) {
+      if (val) {
+        o << val->val << ":" << val->appear100;
+      } else {
+        o << "x";
+      }
+      o << "|";
+    });
+    vals.push_back(o.str());
+  }
+  return vals;
+}
+
+const char* const kHotArm = R"(
+      (.src_block "LS;.test:(I)V" 1 (1.0 90.0))
+      (sget "LS;.f:I")
+      (move-result-pseudo v1)
+      (.src_block "LS;.test:(I)V" 3 (1.0 90.0))
+      (const v2 1)
+      (return-void)
+)";
+
+const char* const kColdArm = R"(
+      (.src_block "LS;.test:(I)V" 2 (0.0 0.0))
+      (sget "LS;.f:I")
+      (move-result-pseudo v1)
+      (.src_block "LS;.test:(I)V" 4 (0.0 0.0))
+      (const v2 2)
+      (return-void)
+)";
+
+} // namespace
+
+// Hoisting a field read, which may throw, out of a hot and a cold arm: the
+// read and the branch after it run as often as the entry block, so both its
+// SourceBlock for the read and the copy of it behind the read carry the entry
+// block's values, whichever arm comes last.
+TEST_F(BranchPrefixHoistingTest,
+       hoisted_throwing_prefix_carries_this_blocks_values) {
+  const std::vector<std::string> expected{"1:90|", "1:90|", "1:90|"};
+  EXPECT_EQ(hoist_and_read_entry_source_blocks("LHoistColdLastSB;",
+                                               "(1.0 90.0)", kHotArm, kColdArm),
+            expected);
+  EXPECT_EQ(hoist_and_read_entry_source_blocks("LHoistHotLastSB;", "(1.0 90.0)",
+                                               kColdArm, kHotArm),
+            expected);
+}
+
+// The same per interaction: an interaction the entry block has no value for
+// stays unknown, whatever the arms hold there, and a known value is not
+// replaced by an arm's.
+TEST_F(BranchPrefixHoistingTest,
+       hoisted_throwing_prefix_keeps_this_blocks_unknown_values) {
+  auto vals = hoist_and_read_entry_source_blocks("LHoistUnknownSB;",
+                                                 "(1.0 90.0) () (0.0 0.0)",
+                                                 R"(
+      (.src_block "LS;.test:(I)V" 1 (1.0 90.0) (1.0 50.0) (0.0 0.0))
+      (sget "LS;.f:I")
+      (move-result-pseudo v1)
+      (const v2 1)
+      (return-void)
+)",
+                                                 R"(
+      (.src_block "LS;.test:(I)V" 2 (0.0 0.0) (0.0 0.0) (1.0 10.0))
+      (sget "LS;.f:I")
+      (move-result-pseudo v1)
+      (const v2 2)
+      (return-void)
+)");
+  EXPECT_EQ(vals, (std::vector<std::string>{"1:90|x|0:0|", "1:90|x|0:0|",
+                                            "1:90|x|0:0|"}));
+}
+
+// With `disable_violation_fixes` set, the prefix gets a verbatim copy of every
+// arm's SourceBlock, as before.
+TEST_F(BranchPrefixHoistingTest,
+       hoisted_throwing_prefix_copies_every_arm_with_fixes_disabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  EXPECT_EQ(hoist_and_read_entry_source_blocks("LHoistLegacySB;", "(1.0 90.0)",
+                                               kHotArm, kColdArm),
+            (std::vector<std::string>{"1:90|", "1:90|", "0:0|"}));
 }

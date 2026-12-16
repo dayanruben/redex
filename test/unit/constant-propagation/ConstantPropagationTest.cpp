@@ -173,6 +173,114 @@ TEST_F(ConstantPropagationTest, DeadBranchCountStaysWhenKeptHasOtherInflow) {
 
 namespace {
 
+// Runs constant propagation on `code_str`, whose source blocks are coverage,
+// and returns each remaining source block's first appearance by id, or -1
+// where it is unknown
+std::map<uint32_t, float> coverage_appear100s(const std::string& code_str) {
+  auto code = assembler::ircode_from_string(code_str);
+  ConstantPropagationTest::do_const_prop(code.get());
+  code->build_cfg();
+  std::map<uint32_t, float> res;
+  for (auto* block : code->cfg().blocks()) {
+    for (auto* sb : source_blocks::gather_source_blocks(block)) {
+      res[sb->id] = sb->get_appear100(0).value_or(-1.0f);
+    }
+  }
+  return res;
+}
+
+// `v1` is 1, so the edge to `:chain` is dead, and nothing else reaches
+// `:chain`. `:join` then runs only after `:other`, which appears in 10% of the
+// traces, and `:hot`, which only `:join` reaches, only after `:join`.
+std::map<uint32_t, float> appear100s_after_dead_branch_cuts_off_join() {
+  return coverage_appear100s(R"(
+    (
+     (load-param v0)
+     (.src_block "LDead;.j:(I)V" 0 (1.0 100.0))
+     (const v1 1)
+     (if-eqz v0 :other)
+     (.src_block "LDead;.j:(I)V" 1 (1.0 100.0))
+     (if-eqz v1 :chain)
+     (:exit)
+     (.src_block "LDead;.j:(I)V" 2 (1.0 100.0))
+     (return-void)
+     (:chain)
+     (.src_block "LDead;.j:(I)V" 3 (1.0 30.0))
+     (invoke-static (v0) "LDead;.chain:(I)V")
+     (:join)
+     (.src_block "LDead;.j:(I)V" 4 (1.0 30.0))
+     (invoke-static () "LDead;.cond:()Z")
+     (move-result v2)
+     (if-eqz v2 :exit)
+     (:hot)
+     (.src_block "LDead;.j:(I)V" 5 (1.0 30.0))
+     (invoke-static (v0) "LDead;.hot:(I)V")
+     (goto :exit)
+     (:other)
+     (.src_block "LDead;.j:(I)V" 6 (1.0 10.0))
+     (invoke-static (v0) "LDead;.other:(I)V")
+     (goto :join)
+    )
+  )");
+}
+
+// `v1` is 1, so the edge from the branch to `:join` is dead, and `:join` keeps
+// only the inflow of `:b`, whose value is `b_val`. Returns `:join`'s appearance
+// afterwards.
+float join_appear100_after_dead_edge(const std::string& b_val) {
+  return coverage_appear100s(R"(
+    (
+     (load-param v0)
+     (.src_block "LDead;.k:(I)V" 0 (1.0 100.0))
+     (const v1 1)
+     (if-eqz v0 :b)
+     (.src_block "LDead;.k:(I)V" 1 (1.0 100.0))
+     (if-eqz v1 :join)
+     (.src_block "LDead;.k:(I)V" 2 (1.0 100.0))
+     (return-void)
+     (:b)
+     (.src_block "LDead;.k:(I)V" 3 )" +
+                             b_val + R"()
+     (invoke-static (v0) "LDead;.b:(I)V")
+     (:join)
+     (.src_block "LDead;.k:(I)V" 4 (1.0 60.0))
+     (return-void)
+    )
+  )")
+      .at(4);
+}
+
+} // namespace
+
+TEST_F(ConstantPropagationTest, DeadBranchBoundsBlocksThatLostTheirInflow) {
+  auto appear100s = appear100s_after_dead_branch_cuts_off_join();
+  EXPECT_EQ(appear100s.count(3), 0u);
+  EXPECT_EQ(appear100s.at(4), 10.0f);
+  EXPECT_EQ(appear100s.at(5), 10.0f);
+  // `:exit` keeps the inflow of the branch's other edge
+  EXPECT_EQ(appear100s.at(2), 100.0f);
+}
+
+// With `disable_violation_fixes` set, the blocks keep their values, as before.
+TEST_F(ConstantPropagationTest, DeadBranchBoundsNothingWithFixesDisabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto appear100s = appear100s_after_dead_branch_cuts_off_join();
+  EXPECT_EQ(appear100s.at(4), 30.0f);
+  EXPECT_EQ(appear100s.at(5), 30.0f);
+}
+
+TEST_F(ConstantPropagationTest, DeadBranchBoundsTargetOfTheDeadEdge) {
+  EXPECT_EQ(join_appear100_after_dead_edge("(1.0 20.0)"), 20.0f);
+}
+
+// A predecessor whose value is unknown may hand `:join` any number of runs.
+TEST_F(ConstantPropagationTest, DeadBranchKeepsTargetWithUnknownPredecessor) {
+  EXPECT_EQ(join_appear100_after_dead_edge("()"), 60.0f);
+}
+
+namespace {
+
 // With count-preserving source blocks, forwarding a branch past a block takes
 // from that block only the executions the moved edge brought. The entry block
 // `:head` also runs once per call, which no edge carries: of its 5
@@ -394,6 +502,174 @@ TEST_F(ConstantPropagationTest, SourceBlockCountsEachPredecessorOnce) {
   ASSERT_TRUE(value);
   EXPECT_EQ(value->val, 10);
   EXPECT_EQ(value->appear100, 50);
+}
+
+namespace {
+
+// `:pf` always sets v2 to 1, so its edge into `:join` is forwarded past the
+// branch to `:nz`, which leaves `:pk` as the only predecessor of `:join`. `:nz`
+// reads v2, so the entry block's edge cannot skip `:pf` too. The arguments are
+// the values of `:pf`, `:pk` and `:join`, written as in `.src_block`. Returns
+// `:join`'s source block afterwards.
+std::unique_ptr<SourceBlock> join_after_forwarding(
+    const std::string& pf_vals,
+    const std::string& pk_vals,
+    const std::string& join_vals) {
+  auto code = assembler::ircode_from_string(
+      R"((
+        (load-param v0)
+        (.src_block "LFoo;.bar:(I)V" 0 (10 100) (10 100))
+        (if-eqz v0 :pf)
+        (.src_block "LFoo;.bar:(I)V" 1 )" +
+      pk_vals + R"()
+        (invoke-static () "LFoo;.c:()I")
+        (move-result v2)
+        (goto :join)
+        (:pf)
+        (.src_block "LFoo;.bar:(I)V" 2 )" +
+      pf_vals + R"()
+        (const v2 1)
+        (:join)
+        (.src_block "LFoo;.bar:(I)V" 3 )" +
+      join_vals + R"()
+        (if-eqz v2 :z)
+        (:nz)
+        (.src_block "LFoo;.bar:(I)V" 4 (10 100) (10 100))
+        (invoke-static (v2) "LFoo;.e:(I)V")
+        (return-void)
+        (:z)
+        (.src_block "LFoo;.bar:(I)V" 5 (0 0) (0 0))
+        (return-void)
+      ))");
+
+  ConstantPropagationTest::do_const_prop(
+      code.get(), cp::ConstantPrimitiveAnalyzer(), cp::Transform::Config(),
+      ConstPropMode::OnlyForwardTargets);
+
+  code->build_cfg();
+  for (auto* block : code->cfg().blocks()) {
+    auto sbs = source_blocks::gather_source_blocks(block);
+    auto it = std::find_if(sbs.begin(), sbs.end(),
+                           [](const SourceBlock* sb) { return sb->id == 3; });
+    if (it == sbs.end()) {
+      continue;
+    }
+    // The edge from `:pf` was forwarded, and `:pk` is all that is left: it is
+    // `:join`'s only predecessor, or the CFG merged the two.
+    if (it == sbs.begin()) {
+      always_assert(block->preds().size() == 1);
+      const auto* pred_sb =
+          source_blocks::get_last_source_block(block->preds().front()->src());
+      always_assert(pred_sb != nullptr && pred_sb->id == 1);
+    } else {
+      always_assert((*std::prev(it))->id == 1);
+    }
+    return std::make_unique<SourceBlock>(**it);
+  }
+  not_reached();
+}
+
+} // namespace
+
+// `:pf` has an unknown value, so the 10 runs of `:join` may all have come from
+// it, and forwarding its edge may take them all away. `:join` is bounded by
+// what `:pk`, its only remaining predecessor, can send it.
+TEST_F(ConstantPropagationTest,
+       SourceBlockBoundedAfterForwardingPredWithUnknownValue) {
+  auto join =
+      join_after_forwarding("() ()", "(3 40) (3 40)", "(10 100) (10 100)");
+  for (size_t i = 0; i != 2; ++i) {
+    auto value = join->get_at(i);
+    ASSERT_TRUE(value);
+    EXPECT_EQ(value->val, 3);
+    EXPECT_EQ(value->appear100, 40);
+  }
+}
+
+// `:pf` is known never to have run, so no execution took the forwarded edge,
+// and `:join` keeps its count.
+TEST_F(ConstantPropagationTest, SourceBlockKeptAfterForwardingPredNeverRun) {
+  auto join = join_after_forwarding("(0 0) (0 0)", "(3 40) (3 40)",
+                                    "(10 100) (10 100)");
+  for (size_t i = 0; i != 2; ++i) {
+    auto value = join->get_at(i);
+    ASSERT_TRUE(value);
+    EXPECT_EQ(value->val, 10);
+    EXPECT_EQ(value->appear100, 100);
+  }
+}
+
+// `:pf` ran, so `:join` is bounded by what `:pk` can send it.
+TEST_F(ConstantPropagationTest, SourceBlockBoundedAfterForwardingPredThatRan) {
+  auto join = join_after_forwarding("(7 60) (7 60)", "(3 40) (3 40)",
+                                    "(10 100) (10 100)");
+  for (size_t i = 0; i != 2; ++i) {
+    auto value = join->get_at(i);
+    ASSERT_TRUE(value);
+    EXPECT_EQ(value->val, 3);
+    EXPECT_EQ(value->appear100, 40);
+  }
+}
+
+// The remaining predecessor `:pk` has no known value either, so nothing bounds
+// `:join`: it keeps its known count, and its unknown value stays unknown.
+TEST_F(ConstantPropagationTest,
+       SourceBlockNotBoundedByRemainingPredWithUnknownValue) {
+  auto join = join_after_forwarding("() ()", "() (3 40)", "(10 100) ()");
+  auto known = join->get_at(0);
+  ASSERT_TRUE(known);
+  EXPECT_EQ(known->val, 10);
+  EXPECT_EQ(known->appear100, 100);
+  EXPECT_FALSE(join->get_at(1));
+}
+
+// Interactions are bounded separately: in the first, `:pf` is unknown and
+// `:join` is bounded by `:pk`; in the second, `:pf` never ran, and `:join`,
+// already within what `:pk` sends it, keeps its count.
+TEST_F(ConstantPropagationTest,
+       SourceBlockBoundedAfterForwardingPredUnknownInOneInteraction) {
+  auto join =
+      join_after_forwarding("() (0 0)", "(3 40) (5 50)", "(10 100) (5 50)");
+  auto first = join->get_at(0);
+  ASSERT_TRUE(first);
+  EXPECT_EQ(first->val, 3);
+  EXPECT_EQ(first->appear100, 40);
+  auto second = join->get_at(1);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(second->val, 5);
+  EXPECT_EQ(second->appear100, 50);
+}
+
+// `:pf` has a value for the first interaction only. A missing interaction
+// shows nothing about the forwarded edge, so `:join` is bounded by `:pk` in
+// the second interaction too.
+TEST_F(ConstantPropagationTest,
+       SourceBlockBoundedAfterForwardingPredWithFewerInteractions) {
+  auto join = join_after_forwarding("(0 0)", "(3 40) (5 50)", "(3 40) (9 90)");
+  auto first = join->get_at(0);
+  ASSERT_TRUE(first);
+  EXPECT_EQ(first->val, 3);
+  EXPECT_EQ(first->appear100, 40);
+  auto second = join->get_at(1);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(second->val, 5);
+  EXPECT_EQ(second->appear100, 50);
+}
+
+// With `disable_violation_fixes` set, the skipped blocks are bounded only
+// when the forwarded predecessor is known to have run.
+TEST_F(ConstantPropagationTest,
+       SourceBlockKeptAfterForwardingPredWithUnknownValueWithFixesDisabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto join =
+      join_after_forwarding("() ()", "(3 40) (3 40)", "(10 100) (10 100)");
+  for (size_t i = 0; i != 2; ++i) {
+    auto value = join->get_at(i);
+    ASSERT_TRUE(value);
+    EXPECT_EQ(value->val, 10);
+    EXPECT_EQ(value->appear100, 100);
+  }
 }
 
 namespace {
