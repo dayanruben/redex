@@ -379,6 +379,9 @@ using ClInitHasNoSideEffectsPredicate = std::function<bool(const DexType*)>;
  * writes nothing that other code can observe, runs no app code, and cannot be
  * overridden, so the call runs it and nothing else. Null means that no method
  * is known to be pure.
+ *
+ * A method marked `no_optimizations` may have a different implementation at
+ * run time, so the analysis never uses its code to rule out side effects.
  */
 const DexClass* clinit_may_have_side_effects(
     const DexClass* cls,
@@ -433,8 +436,14 @@ inline bool has_code(const DexMethodRef* meth) {
 }
 
 /**
- * Whether passes may change the code of `method`: it has code, and it is not
- * marked `no_optimizations`.
+ * Whether `method` has code and is not marked `no_optimizations`. When the
+ * method is marked `no_optimizations`, the rules on
+ * ReferencedState::no_optimizations apply to its body: no copying it, no
+ * learning from it for use elsewhere, and no rewriting it except in the few
+ * ways listed there, such as register allocation and reference resolution.
+ * Before inlining the body into another method or using it to decide what a
+ * call to this method returns or does, also check `dont_inline`. `dont_inline`
+ * alone still allows optimizing the method's own code.
  */
 inline bool is_optimizable(const DexMethod* method) {
   return method->get_code() != nullptr && !method->rstate.no_optimizations();
