@@ -19,13 +19,63 @@
 #include "ClassUtil.h"
 #include "Debug.h"
 #include "DexClass.h"
+#include "DexUtil.h"
 #include "FrameworkApi.h"
 #include "GlobalConfig.h"
 #include "MethodProfiles.h"
 #include "ProguardMap.h"
+#include "Show.h"
+#include "StableClassKey.h"
+#include "Timer.h"
 #include "Trace.h"
 
 using namespace std::string_literals;
+
+namespace {
+
+// Converts a row in any reader's form (a descriptor, or slash or dotted,
+// `com.x.Feed#...`) to descriptor form, without checking that it is a stable
+// name. Replacing `.` is safe because the 86 characters after `#` contain none.
+std::string stable_name_descriptor(std::string_view row) {
+  if (row.size() >= 2 && row.front() == 'L' && row.back() == ';') {
+    return std::string(row);
+  }
+  std::string out = "L" + std::string(row) + ";";
+  std::replace(out.begin(), out.end(), '.', '/');
+  return out;
+}
+
+// Whether any string in `value` contains text with a stable name's suffix
+// pattern (`text_contains_stable_name`).
+bool json_contains_stable_name(const Json::Value& value) {
+  if (value.isString()) {
+    return stable_class_key::text_contains_stable_name(value.asString());
+  }
+  if (value.isArray() || value.isObject()) {
+    for (const auto& element : value) {
+      if (json_contains_stable_name(element)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool file_contains_stable_name(const std::string& path) {
+  if (path.empty()) {
+    return false;
+  }
+  std::ifstream input(path);
+  for (std::string line; std::getline(input, line);) {
+    if (stable_class_key::text_contains_stable_name(line)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+} // namespace
+
 using TypeSet = std::set<const DexType*, dextypes_comparator>;
 
 namespace {
@@ -268,15 +318,19 @@ const UnorderedSet<DexType*>& ConfigFiles::get_do_not_devirt_anon() {
   return m_no_devirtualize_annos;
 }
 
-UnorderedMap<const DexString*, std::vector<uint8_t>>
-ConfigFiles::load_class_frequencies() {
+ConfigFiles::ResolvedFrequencies ConfigFiles::load_class_frequencies() {
+  ResolvedFrequencies result;
   if (m_class_frequency_filename.empty()) {
-    return {};
+    return result;
   }
   Timer t("loading class frequencies");
   std::ifstream input(m_class_frequency_filename, std::ios_base::in);
 
-  UnorderedMap<const DexString*, std::vector<uint8_t>> class_freq_map;
+  auto& class_freq_map = result.named;
+  // Every stable-name row in file order, and the frequencies of each distinct
+  // one: of two rows with the same text, the later one wins, as for names.
+  std::vector<std::string> stable_rows;
+  UnorderedMap<std::string, std::vector<uint8_t>> stable_freqs;
 
   std::string line;
   std::getline(input, line);
@@ -297,10 +351,86 @@ ConfigFiles::load_class_frequencies() {
                    int_frequencies.begin(),
                    [](const std::string& val) { return std::stoi(val); });
 
-    class_freq_map[DexString::make_string(line.substr(0, comma))] =
-        int_frequencies;
+    auto class_name = line.substr(0, comma);
+    ++result.rows;
+    // A row is a stable-name row exactly when `is_stable_name_row` accepts its
+    // class field; any other row, including one that merely looks like a
+    // stable name, names a class.
+    if (is_stable_name_row(class_name)) {
+      auto row = stable_name_descriptor(class_name);
+      stable_freqs[row] = std::move(int_frequencies);
+      stable_rows.push_back(std::move(row));
+      continue;
+    }
+    const auto* name = DexString::make_string(class_name);
+    class_freq_map[name] = std::move(int_frequencies);
   }
-  return class_freq_map;
+  if (!stable_rows.empty()) {
+    auto resolutions =
+        resolve_stable_names("class_frequencies", stable_rows,
+                             stable_class_key::ResolveMode::ALL_STEPS);
+    for (const auto& [row, freqs] : UnorderedIterable(stable_freqs)) {
+      const auto& classes = resolutions.at(row).classes;
+      if (!classes.empty()) {
+        result.stable.emplace_back(classes, freqs);
+      }
+    }
+  }
+  return result;
+}
+
+const UnorderedMap<const DexString*, std::vector<uint8_t>>&
+ConfigFiles::get_class_frequencies() {
+  if (!m_class_frequencies) {
+    m_class_frequencies = load_class_frequencies();
+  }
+  auto& f = *m_class_frequencies;
+  if (f.stable.empty()) {
+    return f.named;
+  }
+  auto epoch = stable_class_key::naming_epoch();
+  if (f.materialized && f.naming_epoch == epoch) {
+    return f.by_name;
+  }
+  // Several distinct rows can reach one name (a name row and a stable-name row
+  // of one class, or stable-name rows of classes merged into one): it takes the
+  // element-wise maximum, in any order. A name row keeps its name; a
+  // stable-name row counts for the name its classes have now.
+  f.by_name.clear();
+  auto add = [&f](const DexString* name, const std::vector<uint8_t>& freqs) {
+    auto& entry = f.by_name[name];
+    if (entry.size() < freqs.size()) {
+      entry.resize(freqs.size(), 0);
+    }
+    for (size_t i = 0; i < freqs.size(); ++i) {
+      entry[i] = std::max(entry[i], freqs[i]);
+    }
+  };
+  for (const auto& [name, freqs] : UnorderedIterable(f.named)) {
+    add(name, freqs);
+  }
+  for (const auto& [classes, freqs] : f.stable) {
+    for (const auto* cls : classes) {
+      add(current_type(cls)->get_name(), freqs);
+    }
+  }
+  f.materialized = true;
+  f.naming_epoch = epoch;
+  return f.by_name;
+}
+
+size_t ConfigFiles::get_class_frequency_row_count() {
+  if (!m_class_frequencies) {
+    m_class_frequencies = load_class_frequencies();
+  }
+  return m_class_frequencies->rows;
+}
+
+const std::vector<std::string>& ConfigFiles::get_interactions() {
+  if (!m_class_frequencies) {
+    m_class_frequencies = load_class_frequencies();
+  }
+  return m_interactions;
 }
 
 /**
@@ -535,7 +665,7 @@ ConfigFiles::get_dead_class_list() {
   return m_dead_classes;
 }
 
-const std::vector<std::string>& ConfigFiles::get_halfnosis_block_list() {
+const HalfnosisBlockList& ConfigFiles::get_halfnosis_block_list() {
   build_halfnosis_block_list();
   return m_halfnosis_block_list;
 }
@@ -622,10 +752,50 @@ void ConfigFiles::build_halfnosis_block_list() {
                                 [](auto c) { return c > ' '; })
                        .base(),
                    line.end());
-        m_halfnosis_block_list.push_back(line);
+        m_halfnosis_block_list.prefixes.push_back(line);
       }
     }
   }
+}
+
+bool HalfnosisBlockList::is_blocked(const DexClass* cls) const {
+  // Entries are source names: match the deobfuscated name, which survives
+  // renames, or the current name when there is none.
+  if (is_blocked_by_prefix(show_deobfuscated(cls))) {
+    return true;
+  }
+  // Read merges at lookup time, so merges made after the list was read count.
+  for (const auto* member : stable_class_key::merged_members(cls->get_type())) {
+    if (is_blocked_by_prefix(show_deobfuscated(member))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HalfnosisBlockList::is_blocked(const std::string& internal_name) const {
+  // If the descriptor still resolves, check the class and its recorded merge
+  // inputs. Otherwise only the supplied name can be checked.
+  const auto* type = DexType::get_type(internal_name);
+  const auto* named = type == nullptr ? nullptr : type_class(type);
+  if (named != nullptr) {
+    return is_blocked(named);
+  }
+  return is_blocked_by_prefix(internal_name);
+}
+
+bool HalfnosisBlockList::is_blocked_by_prefix(
+    const std::string& internal_name) const {
+  for (const auto& blocker : prefixes) {
+    // The internal name is 2 chars longer than the external name: L and ;.
+    if (blocker.length() + 2 <= internal_name.length()) {
+      auto external_name = java_names::internal_to_external(internal_name);
+      if (external_name.compare(0, blocker.length(), blocker) == 0) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 const method_profiles::MethodProfiles& ConfigFiles::get_method_profiles()
@@ -819,11 +989,103 @@ void ConfigFiles::parse_global_config() {
   m_global_config->parse_config(m_json);
 }
 
+const DexType* ConfigFiles::current_type(const DexClass* cls) {
+  const auto* merger = stable_class_key::merger_of(cls);
+  return merger != nullptr ? merger : cls->get_type();
+}
+
+std::map<std::string, stable_class_key::Resolution>
+ConfigFiles::resolve_stable_names(const std::string& list,
+                                  const std::vector<std::string>& rows,
+                                  stable_class_key::ResolveMode mode) const {
+  if (rows.empty()) {
+    return {};
+  }
+  if (!m_stable_names_computed) {
+    // A tool that runs passes without the input as decoded (redex-opt) has
+    // no stable names: every row is unmatched.
+    fprintf(stderr,
+            "[warning] %s has stable-name rows, but no stable names were "
+            "computed on the input; its stable-name rows match nothing\n",
+            list.c_str());
+  }
+  // Without computed stable names, resolve against an empty index.
+  std::optional<stable_class_key::Index> no_names;
+  const auto& index =
+      m_stable_name_index != nullptr
+          ? *m_stable_name_index
+          : no_names.emplace(m_stable_names,
+                             UnorderedMap<const DexClass*, uint32_t>{});
+  auto resolutions = stable_class_key::resolve(rows, index, mode);
+  stable_class_key::ResolutionCounts counts;
+  counts.rows = rows.size();
+  counts.count(resolutions);
+  for (const auto& [_, res] : resolutions) {
+    for (const auto* cls : res.classes) {
+      if (stable_class_key::merger_of(cls) != nullptr) {
+        ++counts.merged;
+      }
+    }
+  }
+  TRACE(CF, 1,
+        "Stable names in %s: %zu rows, %zu exact, %zu site, %zu sketch, %zu "
+        "outer, %zu duplicate, %zu ambiguous, %zu unmatched",
+        list.c_str(), counts.rows, counts.exact, counts.site, counts.sketch,
+        counts.outer, counts.duplicate, counts.ambiguous, counts.unmatched);
+  {
+    std::lock_guard<std::mutex> lock(m_stable_name_mutex);
+    m_stable_name_counts.emplace_back(list, counts);
+  }
+  return resolutions;
+}
+
+bool ConfigFiles::is_stable_name_row(std::string_view row) {
+  return stable_class_key::StableName::parse_descriptor(
+             stable_name_descriptor(row))
+      .has_value();
+}
+
+std::vector<std::pair<std::string, stable_class_key::ResolutionCounts>>
+ConfigFiles::take_unreported_stable_name_counts() const {
+  std::lock_guard<std::mutex> lock(m_stable_name_mutex);
+  std::vector<std::pair<std::string, stable_class_key::ResolutionCounts>> out(
+      m_stable_name_counts.begin() +
+          static_cast<std::ptrdiff_t>(m_reported_stable_name_counts),
+      m_stable_name_counts.end());
+  m_reported_stable_name_counts = m_stable_name_counts.size();
+  return out;
+}
+
+bool ConfigFiles::lists_contain_stable_names() {
+  // Lists inline in the config.
+  if (json_contains_stable_name(m_json.unwrap())) {
+    return true;
+  }
+  if (file_contains_stable_name(m_class_frequency_filename)) {
+    return true;
+  }
+  return false;
+}
+
 void ConfigFiles::load(const Scope& scope, Architecture architecture) {
   auto* inliner_config =
       get_global_config().get_config_by_name<InlinerConfig>("inliner");
   inliner_config->set_architecture(architecture);
   inliner_config->populate(scope);
+}
+
+void ConfigFiles::compute_stable_names(const Scope& scope) {
+  if (emit_stable_class_keys() || lists_contain_stable_names()) {
+    Timer t("Computing stable names");
+    UnorderedMap<const DexClass*, uint32_t> sketch_items;
+    m_stable_names = stable_class_key::compute_all(scope, &sketch_items);
+    m_stable_name_input_classes.insert(scope.begin(), scope.end());
+    // Build the index before any pass renames a class: classes that a ProGuard
+    // map gives one name are ordered by their input dex names.
+    m_stable_name_index =
+        std::make_unique<stable_class_key::Index>(m_stable_names, sketch_items);
+    m_stable_names_computed = true;
+  }
 }
 
 void ConfigFiles::process_unresolved_method_profile_lines() {
@@ -866,6 +1128,11 @@ bool ConfigFiles::preserve_count_integrity() const {
 
 bool ConfigFiles::emit_incoming_hashes() const {
   return m_json.get("emit_incoming_hashes", false);
+}
+
+bool ConfigFiles::emit_stable_class_keys() const {
+  return m_json.get("emit_stable_class_keys", false) &&
+         !m_json.get("preserve_input_dexes", false);
 }
 
 bool ConfigFiles::emit_outgoing_hashes() const {

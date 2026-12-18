@@ -59,9 +59,9 @@
 #include "GlobalConfig.h"
 #include "IODIMetadata.h"
 #include "InstructionLowering.h"
-#include "JarLoader.h"
 #include "JemallocUtil.h"
 #include "KeepReason.h"
+#include "LibraryJars.h"
 #include "Macros.h"
 #include "MallocDebug.h"
 #include "MethodProfiles.h"
@@ -87,6 +87,7 @@
 #include "SanitizersConfig.h"
 #include "ScopedMemStats.h"
 #include "Show.h"
+#include "StableClassKey.h"
 #include "ThreadPool.h"
 #include "Timer.h"
 #include "ToolsCommon.h"
@@ -1348,74 +1349,15 @@ void process_proguard_rules(
 
 void load_library_jars(Arguments& args,
                        Scope& external_classes,
-                       const std::set<std::string>& library_jars,
-                       const std::string& base_dir) {
+                       const std::set<std::string>& library_jars) {
   args.entry_data["jars"] = Json::arrayValue;
   if (library_jars.empty()) {
     return;
   }
-
-  auto load = [&](const auto& allowed_fn) {
-    for (const auto& library_jar : library_jars) {
-      TRACE(MAIN, 1, "LIBRARY JAR: %s", library_jar.c_str());
-      if (load_jar_file(DexLocation::make_location("", library_jar),
-                        &external_classes, /*attr_hook=*/nullptr, allowed_fn)) {
-        auto abs_path = boost::filesystem::absolute(library_jar);
-        args.entry_data["jars"].append(abs_path.string());
-        continue;
-      }
-
-      // Try again with the basedir
-      std::string basedir_path = base_dir + "/" + library_jar;
-      if (load_jar_file(DexLocation::make_location("", basedir_path),
-                        /*classes=*/nullptr, /*attr_hook=*/nullptr,
-                        allowed_fn)) {
-        args.entry_data["jars"].append(basedir_path);
-        continue;
-      }
-
-      std::cerr << "error: library jar could not be loaded: " << library_jar
-                << '\n';
-      _exit(EXIT_FAILURE);
-    }
-  };
-
-  // We cannot use GlobalConfig here, it is too early.
-  JarLoaderConfig jar_conf{};
-  if (args.config.isMember("jar_loader")) {
-    jar_conf.parse_config(
-        JsonWrapper(args.config.get("jar_loader", Json::nullValue)));
-  }
-
   Timer t("Load library jars");
-
-  if (jar_conf.legacy_mode) {
-    load(jar_loader::default_duplicate_allow_fn);
-  } else {
-    load([&](auto* c, auto& jar_name [[maybe_unused]]) {
-      auto sv = c->get_name()->str();
-      for (const auto& prefix : jar_conf.allowed_prefixes) {
-        if (sv.substr(0, prefix.size()) == prefix) {
-          return true;
-        }
-      }
-      return false;
-    });
-  }
-}
-
-template <typename C>
-void split_string(const std::string& str, C& out) {
-  std::istringstream in_stream(str);
-  std::string val;
-  constexpr char kDelim =
-#if IS_WINDOWS
-      ';';
-#else
-      ':';
-#endif
-  while (std::getline(in_stream, val, kDelim)) {
-    out.emplace(val);
+  for (const auto& path :
+       library_jars::load(library_jars, args.config, &external_classes)) {
+    args.entry_data["jars"].append(path);
   }
 }
 
@@ -1539,15 +1481,9 @@ void redex_frontend(ConfigFiles& conf, /* input */
     stats["proguard"] = d;
   }
 
-  // Initialize with PG config libraryjars. The parser separated out any list
-  // items.
-  std::set<std::string> library_jars{pg_config.libraryjars.begin(),
-                                     pg_config.libraryjars.end()};
-  // For command line jar paths we accept lists delimited with an OS-specific
-  // separator.
-  for (const auto& jar_path : args.jar_paths) {
-    split_string(jar_path, library_jars);
-  }
+  auto library_jars = library_jars::collect(
+      {pg_config.libraryjars.begin(), pg_config.libraryjars.end()},
+      {args.jar_paths.begin(), args.jar_paths.end()});
   TRACE(MAIN, 2, "Library jars: %s", to_string(library_jars).c_str());
 
   DexStore root_store("classes");
@@ -1575,8 +1511,7 @@ void redex_frontend(ConfigFiles& conf, /* input */
   });
 
   Scope external_classes;
-  load_library_jars(args, external_classes, library_jars,
-                    pg_config.basedirectory);
+  load_library_jars(args, external_classes, library_jars);
 
   Timer::scope("Deobfuscating dex elements", [&] {
     for (auto& store : stores) {
@@ -1603,6 +1538,19 @@ void redex_frontend(ConfigFiles& conf, /* input */
   // The message argument is evaluated only when the assertion fails.
   always_assert_type_log(!class_hierarchy_errors, RedexError::INVALID_DEX, "%s",
                          class_hierarchy_errors->c_str());
+  // Remove an earlier run's key file even when this run writes none
+  // (`--stop-pass`, `preserve_input_dexes`, option off), so no reader gets
+  // stale keys.
+  {
+    std::error_code ec;
+    std::filesystem::remove(conf.metafile("redex-stable-class-keys.txt"), ec);
+    always_assert_log(!ec,
+                      "Cannot remove an earlier stable class keys file: %s",
+                      ec.message().c_str());
+  }
+  // Before reachability analysis, which builds and clears a CFG for every
+  // method with code and so can reorder it.
+  conf.compute_stable_names(scope);
   Timer::scope("No Optimizations Rules", [&] {
     // this will change rstate of methods
     keep_rules::process_no_optimizations_rules(
@@ -1706,6 +1654,30 @@ void collect_classes_for_full_jsonl(const DexStore& store,
       full_map_root->emplace_back(std::move(class_entry));
     }
   }
+}
+
+/*
+ * Writes `meta/redex-stable-class-keys.txt` in UTF-8
+ * (`stable_class_key::write_key_file`), beside `redex-class-id-map.txt`, whose
+ * class names it joins with. The first value identifies the listed output's own
+ * input, or is `-` if that input has no identifiable value. Later lines can
+ * still name inputs it absorbed. `stable_class_key::key_file_lines` defines
+ * which outputs get lines.
+ */
+void write_stable_class_keys(const ConfigFiles& conf, const Scope& scope) {
+  always_assert_log(conf.stable_names_computed(),
+                    "Stable class keys need ConfigFiles::compute_stable_names "
+                    "on the input");
+  auto lines = stable_class_key::key_file_lines(
+      scope, conf.get_stable_names(), conf.get_stable_name_input_classes());
+  std::ofstream out(conf.metafile("redex-stable-class-keys.txt"),
+                    std::ios::binary);
+  always_assert_log(out.good(), "Failed to open stable class keys metafile");
+  stable_class_key::write_key_file(out, lines);
+  // A write error may surface only when close flushes the buffer, so check
+  // after closing.
+  out.close();
+  always_assert_log(!out.fail(), "Failed to write stable class keys metafile");
 }
 
 /**
@@ -1866,6 +1838,11 @@ void redex_backend(ConfigFiles& conf,
         ofs << "\n";
       }
     });
+
+    if (conf.emit_stable_class_keys()) {
+      Timer t("Writing stable class keys");
+      write_stable_class_keys(conf, build_class_scope(stores));
+    }
   }
 
   sanitizers::lsan_do_recoverable_leak_check();

@@ -103,6 +103,7 @@ endif
 libredex_la_SOURCES = \
 	checkers/DexLimitsChecker.cpp \
 	checkers/NoInitClassInstructionsChecker.cpp \
+	checkers/NoOptimizationsCodeUnchangedChecker.cpp \
 	checkers/NoResolvablePureRefsChecker.cpp \
 	checkers/NoUnreachableInstructionsChecker.cpp \
 	checkers/NoWriteBarrierInstructionsChecker.cpp \
@@ -185,6 +186,7 @@ libredex_la_SOURCES = \
 	libredex/JsonWrapper.cpp \
 	libredex/KeepReason.cpp \
 	libredex/KotlinLambdaAnalyzer.cpp \
+	libredex/LibraryJars.cpp \
 	libredex/LoopInfo.cpp \
 	libredex/Match.cpp \
 	libredex/MatchFlow.cpp \
@@ -428,6 +430,7 @@ libopt_la_SOURCES = \
 	checkers/InitialRenameClassCheker.cpp \
 	checkers/InjectionIdInstructionsChecker.cpp \
 	checkers/NoInitClassInstructionsChecker.cpp \
+	checkers/NoOptimizationsCodeUnchangedChecker.cpp \
 	checkers/NoUnreachableInstructionsChecker.cpp \
 	checkers/NoSpuriousGetClassCallsChecker.cpp \
 	checkers/RenameClassChecker.cpp \

@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -16,6 +17,7 @@
 #include "DeterministicContainers.h"
 #include "JsonWrapper.h"
 #include "RedexOptions.h"
+#include "StableClassKey.h"
 
 class DexClass;
 class DexMethodRef;
@@ -51,6 +53,28 @@ namespace method_profiles {
 class MethodProfiles;
 } // namespace method_profiles
 
+/*
+ * Dotted source-name prefixes that prevent selection and relocation based on
+ * load counts. `com.x.Feed` matches `com.x.Feed`, `com.x.Feed$1` and
+ * `com.x.Feedback`.
+ */
+struct HalfnosisBlockList {
+  std::vector<std::string> prefixes;
+
+  // Whether `cls` is blocked: its deobfuscated name (else its current name)
+  // starts with an entry, or it absorbed such a class, including merges made
+  // after the list was read.
+  bool is_blocked(const DexClass* cls) const;
+  // Overload for an internal descriptor, such as a dead-class list key. If it
+  // resolves to a class of the build (Redex keeps old names of renamed types),
+  // checks that class and its merges. Otherwise matches the descriptor's
+  // dotted spelling only.
+  bool is_blocked(const std::string& internal_name) const;
+
+ private:
+  bool is_blocked_by_prefix(const std::string& internal_name) const;
+};
+
 /**
  * ConfigFiles should be a readonly structure
  */
@@ -59,20 +83,18 @@ struct ConfigFiles {
   ConfigFiles(const Json::Value& config, std::string outdir);
   ~ConfigFiles();
 
+  // Class frequencies by class name. A name row stays under the name it lists;
+  // a stable-name row counts under the current name of each class it matched,
+  // its merger if a pass merged it. With stable-name rows, the map is rebuilt
+  // on the next read after a merge or rename
+  // (`stable_class_key::naming_epoch`).
   const UnorderedMap<const DexString*, std::vector<uint8_t>>&
-  get_class_frequencies() {
-    if (m_class_freq_map.empty()) {
-      m_class_freq_map = load_class_frequencies();
-    }
-    return m_class_freq_map;
-  }
+  get_class_frequencies();
 
-  const std::vector<std::string>& get_interactions() {
-    if (m_interactions.empty()) {
-      load_class_frequencies();
-    }
-    return m_interactions;
-  }
+  // The number of class rows of the class-frequency file, resolved or not.
+  size_t get_class_frequency_row_count();
+
+  const std::vector<std::string>& get_interactions();
 
   const std::vector<std::string>& get_coldstart_classes() {
     if (m_coldstart_classes.empty()) {
@@ -141,6 +163,13 @@ struct ConfigFiles {
     return m_class_lists.at(name);
   }
 
+  // Whether a list row is a stable-name row: `StableName::parse_descriptor`
+  // accepts the whole row, in any reader's form (`Lcom/x/Feed#...;`,
+  // `com/x/Feed#...`, `com.x.Feed#...`). Any other row, including one that
+  // merely contains `#` and 86 base32 characters (`text_contains_stable_name`),
+  // keeps its meaning for the caller.
+  static bool is_stable_name_row(std::string_view row);
+
   struct DeadClassLoadCounts {
     int64_t sampled{50}; // legacy
     int64_t unsampled{0};
@@ -158,7 +187,7 @@ struct ConfigFiles {
   };
 
   const UnorderedMap<std::string, DeadClassLoadCounts>& get_dead_class_list();
-  const std::vector<std::string>& get_halfnosis_block_list();
+  const HalfnosisBlockList& get_halfnosis_block_list();
 
   void clear_dead_class_list() {
     m_dead_class_list_attempted = false;
@@ -260,11 +289,81 @@ struct ConfigFiles {
   void load(const Scope& scope,
             Architecture architecture = Architecture::UNKNOWN);
 
+  /**
+   * Computes the stable names of `scope`'s compiler-numbered classes
+   * (StableClassKey.h) when key-file emission is enabled for this run, or when
+   * a config string value or class-frequency file line contains a stable-name
+   * suffix pattern. The scan does not validate a row. Call once on freshly
+   * decoded input, before building a control-flow graph. Converting the graph
+   * back to an instruction list can change the instruction numbers used for
+   * branch targets in a stable name. `redex-all` therefore calls this after
+   * loading the dexes and before reachability analysis.
+   */
+  void compute_stable_names(const Scope& scope);
+
   bool force_single_dex() const;
 
   bool emit_incoming_hashes() const;
 
+  // Whether to compute the input's stable names (`compute_stable_names`) for
+  // `redex-stable-class-keys.txt`: true when the `emit_stable_class_keys`
+  // option is set and `preserve_input_dexes` is not. The key file describes
+  // output classes, and a run that preserves its input dexes writes none (nor
+  // `redex-class-id-map.txt`, which the key file is joined with).
+  bool emit_stable_class_keys() const;
+
+  // Stable names of the input classes whose names carry a compiler ordinal,
+  // computed by `compute_stable_names` under the conditions it states. Empty
+  // until then, and also after it when no class name has an ordinal
+  // (`stable_names_computed` tells which). A class keeps its entry when a pass
+  // renames it.
+  const UnorderedMap<const DexClass*, stable_class_key::StableName>&
+  get_stable_names() const {
+    return m_stable_names;
+  }
+
+  // True once `compute_stable_names` computed stable names (under the
+  // conditions it states), even if no class matched.
+  bool stable_names_computed() const { return m_stable_names_computed; }
+
+  // Every class of the input scope `compute_stable_names` saw; empty when it
+  // did not compute stable names. `stable_class_key::key_file_lines` uses it
+  // to tell input classes from classes Redex created later.
+  const UnorderedSet<const DexClass*>& get_stable_name_input_classes() const {
+    return m_stable_name_input_classes;
+  }
+
   bool emit_outgoing_hashes() const;
+
+  /*
+   * Stable-name rows. A list this class reads (the class frequencies) may name
+   * compiler-numbered classes by stable name (`Lcom/x/Feed#...;`, in each
+   * list's own form) as well as by name. Each list's stable-name rows are
+   * resolved on its first read, by `stable_class_key::resolve` against the
+   * names `compute_stable_names` computed on the input, before any ProGuard
+   * translation of the list's rows. A resolved row stands for its matched
+   * classes (all exact twins, each merged class through its merger); an
+   * unresolved row is dropped and counted. In the frequency file, a row is a
+   * stable-name row exactly when its class field parses as a stable name
+   * (`is_stable_name_row`); any other row, including one that merely contains
+   * the suffix pattern, is a class name. `compute_stable_names` builds the
+   * input index under the conditions documented on that function. The
+   * preliminary suffix scan requests computation; it does not validate a row.
+   */
+  std::map<std::string, stable_class_key::Resolution> resolve_stable_names(
+      const std::string& list,
+      const std::vector<std::string>& rows,
+      stable_class_key::ResolveMode mode) const;
+
+  // The class `cls` became: its merger, if a pass merged it, else its own
+  // type.
+  static const DexType* current_type(const DexClass* cls);
+
+  // Returns the counts recorded since the last call. PassManager calls it after
+  // each pass's evaluation and run, so counts go to the pass during which the
+  // list was resolved.
+  std::vector<std::pair<std::string, stable_class_key::ResolutionCounts>>
+  take_unreported_stable_name_counts() const;
 
   bool create_init_class_insns() const;
 
@@ -289,18 +388,29 @@ struct ConfigFiles {
   bool normal_primary_dex() const;
 
  private:
+  struct ResolvedFrequencies {
+    UnorderedMap<const DexString*, std::vector<uint8_t>> named;
+    std::vector<std::pair<std::vector<const DexClass*>, std::vector<uint8_t>>>
+        stable;
+    size_t rows{0};
+    bool materialized{false};
+    uint64_t naming_epoch{0};
+    UnorderedMap<const DexString*, std::vector<uint8_t>> by_name;
+  };
   JsonWrapper m_json;
   std::string outdir;
   std::unique_ptr<GlobalConfig> m_global_config;
 
   std::vector<std::string> load_coldstart_methods();
   std::vector<std::string> load_coldstart_classes();
-  UnorderedMap<const DexString*, std::vector<uint8_t>> load_class_frequencies();
+  ResolvedFrequencies load_class_frequencies();
   UnorderedMap<std::string, std::vector<std::string>> load_class_lists();
   void ensure_agg_method_stats_loaded();
   void ensure_secondary_method_stats_loaded() const;
   void build_dead_class_list();
   void build_halfnosis_block_list();
+  bool lists_contain_stable_names();
+
   bool is_relocated_class(std::string_view name) const;
   void remove_relocated_part(std::string_view* name);
   void build_cls_interdex_groups();
@@ -319,19 +429,31 @@ struct ConfigFiles {
   std::string m_baseline_profile_config_file_name;
   std::string m_preprocessed_baseline_profile_directory;
   std::vector<std::string> m_interactions;
-  UnorderedMap<const DexString*, std::vector<uint8_t>> m_class_freq_map;
+  std::optional<ResolvedFrequencies> m_class_frequencies;
   std::vector<std::string> m_coldstart_classes;
   std::vector<std::string> m_coldstart_methods;
   std::mutex m_coldstart_methods_mutex;
   bool m_coldstart_methods_loaded{false};
   std::vector<std::string> m_extra_baseline_profile_classes;
-  std::vector<std::string> m_halfnosis_block_list;
+  HalfnosisBlockList m_halfnosis_block_list;
   UnorderedMap<std::string, std::vector<std::string>> m_class_lists;
   bool m_dead_class_list_attempted{false};
   bool m_halfnosis_block_list_attempted{false};
   std::string m_printseeds; // Filename to dump computed seeds.
   mutable std::unique_ptr<method_profiles::MethodProfiles> m_method_profiles;
   UnorderedMap<std::string, DeadClassLoadCounts> m_dead_classes;
+  UnorderedMap<const DexClass*, stable_class_key::StableName> m_stable_names;
+  UnorderedSet<const DexClass*> m_stable_name_input_classes;
+  bool m_stable_names_computed{false};
+  // Build the index before any pass renames a class: classes that a ProGuard
+  // map gives one name are ordered by their input dex names.
+  std::unique_ptr<stable_class_key::Index> m_stable_name_index;
+  // Guards the resolution counts.
+  mutable std::mutex m_stable_name_mutex;
+  mutable std::vector<
+      std::pair<std::string, stable_class_key::ResolutionCounts>>
+      m_stable_name_counts;
+  mutable size_t m_reported_stable_name_counts{0};
 
   // limits the output instruction size of any DexMethod to 2^n
   // 0 when limit is not present

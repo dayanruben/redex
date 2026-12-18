@@ -9,7 +9,9 @@
 
 #include <algorithm>
 #include <optional>
+#include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -232,6 +234,24 @@ TEST_F(StableClassKeyTest, ordinal_prefix) {
   EXPECT_EQ(ordinal_prefix("Lcom/x/Feed$ExternalSyntheticBar#abc2;"),
             std::nullopt);
   EXPECT_EQ(ordinal_prefix("Lcom/x/Feed#abc2;"), std::nullopt);
+}
+
+// kotlinc names a nested lambda after its outer lambda's method, so adding a
+// lambda before the outer one changes the inner lambda's name too.
+TEST_F(StableClassKeyTest, nested_lambda_names_lose_every_number) {
+  EXPECT_EQ(normalize_member_name("onCreate$lambda$2$lambda$1"),
+            "onCreate$lambda$#$lambda$#");
+  EXPECT_EQ(normalize_member_name("onCreate$lambda$3$lambda$1"),
+            normalize_member_name("onCreate$lambda$2$lambda$1"));
+  EXPECT_EQ(normalize_member_name("observeStartup$lambda$8$lambda$7$lambda$6"),
+            "observeStartup$lambda$#$lambda$#$lambda$#");
+  EXPECT_EQ(normalize_member_name("onCreate$lambda-2$lambda-1"),
+            "onCreate$lambda-#$lambda-#");
+  EXPECT_EQ(
+      normalize_member_name("Nav$lambda$22$lambda$3$NavKt__Nav", "NavKt__Nav"),
+      "Nav$lambda$#$lambda$#");
+  // Digits of a method's own name are not a lambda number.
+  EXPECT_EQ(normalize_member_name("bind2$lambda$1"), "bind2$lambda$#");
 }
 
 TEST_F(StableClassKeyTest, normalize_member_name) {
@@ -1055,6 +1075,297 @@ TEST_F(StableClassKeyTest, codeless_numbered_callees_keep_their_names) {
   EXPECT_NE(text.find("m:Native.lambda$open$#\n"), std::string::npos) << text;
 }
 
+// Builds a `$WhenMappings` class `name` in kotlinc's shape: its static
+// initializer builds `$EnumSwitchMapping$<N>` for each (N, enum, constants) of
+// `tables`, maps each constant to its position plus 1, and puts each store in a
+// try block of its own.
+ClassSpec when_mappings(
+    const std::string& name,
+    const std::vector<std::tuple<int, std::string, std::vector<std::string>>>&
+        tables) {
+  ClassSpec s;
+  s.name = name;
+  std::string code;
+  for (const auto& [n, e, constants] : tables) {
+    auto field = name + ".$EnumSwitchMapping$" + std::to_string(n) + ":[I";
+    s.fields.emplace_back(field, ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+    code += R"((invoke-static () ")" + e + ".values:()[" + e + R"(")
+        (move-result-object v0) (array-length v0) (move-result-pseudo v0)
+        (new-array v0 "[I") (move-result-pseudo-object v0))";
+    for (size_t i = 0; i < constants.size(); ++i) {
+      auto label = "c" + std::to_string(n) + "_" + std::to_string(i);
+      code += "(.try_start " + label + ")";
+      code += R"((sget-object ")" + e + "." + constants[i] + ":" + e + R"(")
+          (move-result-pseudo-object v1)
+          (invoke-virtual (v1) ")" +
+              e + R"(.ordinal:()I") (move-result v1)
+          (const v2 )" +
+              std::to_string(i + 1) + R"() (aput v2 v0 v1))";
+      code += "(.try_end " + label + ") (.catch (" + label +
+              ") \"Ljava/lang/NoSuchFieldError;\")";
+    }
+    code += R"((sput-object v0 ")" + field + R"("))";
+  }
+  s.methods = {R"((method (static constructor) ")" + name +
+               R"(.<clinit>:()V" ()" + code + "(return-void)))"};
+  return s;
+}
+
+// kotlinc numbers the `$EnumSwitchMapping$N` fields of a `$WhenMappings` class
+// in the order it compiles the `when`s over different enums that share that
+// class. A class that reads such a field names it by its content (enum and case
+// per constant), so the reading class keeps its stable name when another `when`
+// renumbers the field, and gets another name when the content differs.
+TEST_F(StableClassKeyTest, enum_switch_mappings_by_content) {
+  auto reading = [](const std::string& name, const std::string& field) {
+    auto s = runnable(name);
+    s.methods.push_back(R"((method (public) ")" + name +
+                        R"(.map:(LColor;)I" ((load-param-object v0)
+         (load-param-object v1)
+         (sget-object ")" +
+                        field + R"(")
+         (move-result-pseudo-object v2)
+         (invoke-virtual (v1) "LColor;.ordinal:()I") (move-result v3)
+         (aget v2 v3) (move-result-pseudo v4) (return v4))))");
+    return s;
+  };
+  std::tuple<int, std::string, std::vector<std::string>> shape{
+      0, "LShape;", {"ROUND"}};
+  Scope scope{
+      make_class(reading("La/Feed$1;",
+                         "La/Feed$WhenMappings;.$EnumSwitchMapping$1:[I")),
+      make_class(reading("Lb/Feed$1;",
+                         "Lb/Feed$WhenMappings;.$EnumSwitchMapping$0:[I")),
+      make_class(reading("Lc/Feed$1;",
+                         "Lc/Feed$WhenMappings;.$EnumSwitchMapping$0:[I")),
+      make_class(reading("Ld/Feed$1;",
+                         "Ld/Feed$WhenMappings;.$EnumSwitchMapping$0:[I")),
+      make_class(when_mappings("La/Feed$WhenMappings;",
+                               {shape, {1, "LColor;", {"RED", "BLUE"}}})),
+      make_class(when_mappings("Lb/Feed$WhenMappings;",
+                               {{0, "LColor;", {"RED", "BLUE"}}})),
+      make_class(when_mappings("Lc/Feed$WhenMappings;",
+                               {{0, "LColor;", {"BLUE", "RED"}}}))};
+  // `d`'s `$WhenMappings` has no static initializer: the field keeps its name.
+  ClassSpec bare;
+  bare.name = "Ld/Feed$WhenMappings;";
+  bare.fields = {{"Ld/Feed$WhenMappings;.$EnumSwitchMapping$0:[I",
+                  ACC_PUBLIC | ACC_STATIC | ACC_FINAL}};
+  scope.push_back(make_class(bare));
+  auto n = names_of(scope, 4);
+  EXPECT_EQ(n[0].body, n[1].body);
+  EXPECT_NE(n[1].body, n[2].body);
+  auto text = Renderer(scope).render(scope[0]).text;
+  EXPECT_NE(
+      text.find(
+          "f:Feed$WhenMappings.$EnumSwitchMapping$#{Color:BLUE=2,RED=1,}"),
+      std::string::npos)
+      << text;
+  auto bare_text = Renderer(scope).render(scope[3]).text;
+  EXPECT_NE(bare_text.find("f:Feed$WhenMappings.$EnumSwitchMapping$0 "),
+            std::string::npos)
+      << bare_text;
+}
+
+// The three handler placements D8 uses are read: falling into the next store,
+// jumped over after the store, and after the `return`. Any other initializer
+// keeps the field's name: a store under a condition, an array whose length is
+// not the enum's, a constant stored twice (sorted cases would read alike in
+// either order), one try block over two stores (a missing first constant skips
+// the second), or a store no handler covers.
+TEST_F(StableClassKeyTest, enum_switch_mappings_need_the_kotlinc_shape) {
+  auto mappings = [](const std::string& name, const std::string& body,
+                     const std::string& after_return = "") {
+    ClassSpec s;
+    s.name = name;
+    s.fields = {{name + ".$EnumSwitchMapping$0:[I",
+                 ACC_PUBLIC | ACC_STATIC | ACC_FINAL}};
+    s.methods = {R"((method (static constructor) ")" + name +
+                 R"(.<clinit>:()V" ()" + body + R"((sput-object v0 ")" + name +
+                 R"(.$EnumSwitchMapping$0:[I") (return-void))" + after_return +
+                 "))"};
+    return s;
+  };
+  const std::string values = R"((invoke-static () "LColor;.values:()[LColor;")
+      (move-result-object v0) (array-length v0) (move-result-pseudo v0)
+      (new-array v0 "[I") (move-result-pseudo-object v0))";
+  int labels = 0;
+  // A store in a try block of its own whose handler falls into what follows.
+  auto store = [&labels](const std::string& constant, int kase) {
+    auto label = "s" + std::to_string(labels++);
+    return "(.try_start " + label + ")" + R"((sget-object "LColor;.)" +
+           constant + R"(:LColor;")
+        (move-result-pseudo-object v1)
+        (invoke-virtual (v1) "LColor;.ordinal:()I") (move-result v1)
+        (const v2 )" +
+           std::to_string(kase) + R"() (aput v2 v0 v1))" + "(.try_end " +
+           label + ") (.catch (" + label +
+           ") \"Ljava/lang/NoSuchFieldError;\")";
+  };
+  // As `store`, with the handler placed right after the store: the normal path
+  // jumps over it, and the handler takes the exception and falls through.
+  auto inline_handler = [&labels](const std::string& constant, int kase) {
+    auto label = "s" + std::to_string(labels++);
+    return "(.try_start " + label + ")" + R"((sget-object "LColor;.)" +
+           constant + R"(:LColor;")
+        (move-result-pseudo-object v1)
+        (invoke-virtual (v1) "LColor;.ordinal:()I") (move-result v1)
+        (const v2 )" +
+           std::to_string(kase) + R"() (aput v2 v0 v1))" + "(.try_end " +
+           label + ") (goto :n" + label + ") (.catch (" + label +
+           ") \"Ljava/lang/NoSuchFieldError;\") (move-exception v3) (:n" +
+           label + ")";
+  };
+  // One try block over two stores: a missing first constant skips the
+  // second store too.
+  auto shared_try = std::string("(.try_start t)") + R"(
+        (sget-object "LColor;.RED:LColor;") (move-result-pseudo-object v1)
+        (invoke-virtual (v1) "LColor;.ordinal:()I") (move-result v1)
+        (const v2 1) (aput v2 v0 v1)
+        (sget-object "LColor;.BLUE:LColor;") (move-result-pseudo-object v1)
+        (invoke-virtual (v1) "LColor;.ordinal:()I") (move-result v1)
+        (const v2 2) (aput v2 v0 v1)
+        (.try_end t) (.catch (t) "Ljava/lang/NoSuchFieldError;"))";
+  std::vector<ClassSpec> tables{
+      mappings("La/Feed$WhenMappings;", values + store("RED", 1)),
+      mappings("Lb/Feed$WhenMappings;",
+               values +
+                   R"((sget-boolean "LFlags;.on:Z") (move-result-pseudo v3)
+                   (if-eqz v3 :skip))" +
+                   store("RED", 1) + "(:skip)"),
+      mappings("Lc/Feed$WhenMappings;",
+               R"((const v0 1) (new-array v0 "[I")
+                 (move-result-pseudo-object v0))" +
+                   store("RED", 1)),
+      mappings("Ld/Feed$WhenMappings;",
+               values + store("RED", 1) + store("RED", 2)),
+      mappings("Le/Feed$WhenMappings;",
+               values + store("RED", 2) + store("RED", 1)),
+      mappings("Lf/Feed$WhenMappings;", values + shared_try),
+      mappings("Lg/Feed$WhenMappings;", values + inline_handler("RED", 1)),
+      mappings("Li/Feed$WhenMappings;",
+               values + R"((.try_start o)
+        (sget-object "LColor;.RED:LColor;") (move-result-pseudo-object v1)
+        (invoke-virtual (v1) "LColor;.ordinal:()I") (move-result v1)
+        (const v2 1) (aput v2 v0 v1) (.try_end o) (:back))",
+               R"((.catch (o) "Ljava/lang/NoSuchFieldError;")
+        (move-exception v3) (goto :back))"),
+      mappings("Lh/Feed$WhenMappings;",
+               values + R"((sget-object "LColor;.RED:LColor;")
+        (move-result-pseudo-object v1)
+        (invoke-virtual (v1) "LColor;.ordinal:()I") (move-result v1)
+        (const v2 1) (aput v2 v0 v1))")};
+  for (const auto& t : tables) {
+    auto reader = runnable(t.name.substr(0, t.name.find('$')) + "$1;");
+    reader.methods.push_back(R"((method (public) ")" + reader.name +
+                             R"(.map:()[I" ((load-param-object v0)
+         (sget-object ")" + t.name +
+                             R"(.$EnumSwitchMapping$0:[I")
+         (move-result-pseudo-object v1) (return-object v1))))");
+    Scope scope{make_class(reader), make_class(t)};
+    auto text = Renderer(scope).render(scope[0]).text;
+    bool by_content = t.name[1] == 'a' || t.name[1] == 'g' || t.name[1] == 'i';
+    EXPECT_EQ(text.find("$EnumSwitchMapping$#{Color:RED=1,}") !=
+                  std::string::npos,
+              by_content)
+        << text;
+    EXPECT_EQ(text.find("$EnumSwitchMapping$0 ") != std::string::npos,
+              !by_content)
+        << text;
+  }
+}
+
+// `(const v1 1) (aput v1 v0 v1)` overwrites RED's index and writes
+// `a[1] = 1`. The renderer must keep the numbered field name rather than
+// record that RED maps to case 1.
+TEST_F(StableClassKeyTest, enum_switch_mappings_case_keeps_the_index) {
+  auto rendering = [](const std::string& name, const std::string& kase) {
+    ClassSpec table;
+    table.name = name;
+    table.fields = {{name + ".$EnumSwitchMapping$0:[I",
+                     ACC_PUBLIC | ACC_STATIC | ACC_FINAL}};
+    table.methods = {R"((method (static constructor) ")" + name +
+                     R"(.<clinit>:()V" (
+        (invoke-static () "LColor;.values:()[LColor;")
+        (move-result-object v0) (array-length v0) (move-result-pseudo v0)
+        (new-array v0 "[I") (move-result-pseudo-object v0)
+        (.try_start s)
+        (sget-object "LColor;.RED:LColor;") (move-result-pseudo-object v1)
+        (invoke-virtual (v1) "LColor;.ordinal:()I") (move-result v1)
+        (const )" + kase +
+                     R"( 1) (aput )" + kase + R"( v0 v1)
+        (.try_end s) (.catch (s) "Ljava/lang/NoSuchFieldError;")
+        (sput-object v0 ")" +
+                     name + R"(.$EnumSwitchMapping$0:[I") (return-void))))"};
+    auto reader = runnable(name.substr(0, name.find('$')) + "$1;");
+    reader.methods.push_back(R"((method (public) ")" + reader.name +
+                             R"(.map:()[I" ((load-param-object v0)
+         (sget-object ")" + name +
+                             R"(.$EnumSwitchMapping$0:[I")
+         (move-result-pseudo-object v1) (return-object v1))))");
+    Scope scope{make_class(reader), make_class(table)};
+    return Renderer(scope).render(scope[0]).text;
+  };
+  auto kotlinc = rendering("La/Feed$WhenMappings;", "v2");
+  EXPECT_NE(kotlinc.find("$EnumSwitchMapping$#{Color:RED=1,}"),
+            std::string::npos)
+      << kotlinc;
+  auto overwritten = rendering("Lb/Feed$WhenMappings;", "v1");
+  EXPECT_EQ(overwritten.find("$EnumSwitchMapping$#{"), std::string::npos)
+      << overwritten;
+  EXPECT_NE(overwritten.find("$EnumSwitchMapping$0 "), std::string::npos)
+      << overwritten;
+}
+
+// In an input obfuscated before Redex, the enum's `values()` can be `a()`.
+// Without a map the table is not recognized and the field keeps its numbered
+// name; once the map restores `values`, the table reads by its content.
+TEST_F(StableClassKeyTest, enum_switch_mappings_obfuscated_values) {
+  ClassSpec color;
+  color.name = "Lp/c;";
+  color.methods = {R"((method (public static) "Lp/c;.a:()[Lp/c;"
+      ((const v0 0) (return-object v0))))"};
+  auto* enum_class = make_class(color);
+  enum_class->set_deobfuscated_name("Lp/Color;");
+  auto table = [](const std::string& name) {
+    ClassSpec s;
+    s.name = name;
+    s.fields = {{name + ".$EnumSwitchMapping$0:[I",
+                 ACC_PUBLIC | ACC_STATIC | ACC_FINAL}};
+    s.methods = {R"((method (static constructor) ")" + name +
+                 R"(.<clinit>:()V" (
+        (invoke-static () "Lp/c;.a:()[Lp/c;") (move-result-object v0)
+        (array-length v0) (move-result-pseudo v0)
+        (new-array v0 "[I") (move-result-pseudo-object v0)
+        (.try_start s)
+        (sget-object "Lp/c;.RED:Lp/c;") (move-result-pseudo-object v1)
+        (invoke-virtual (v1) "Lp/c;.ordinal:()I") (move-result v1)
+        (const v2 1) (aput v2 v0 v1)
+        (.try_end s) (.catch (s) "Ljava/lang/NoSuchFieldError;")
+        (sput-object v0 ")" +
+                 name + R"(.$EnumSwitchMapping$0:[I") (return-void))))"};
+    return s;
+  };
+  auto* when_mappings = make_class(table("Lp/Feed$WhenMappings;"));
+  auto reader = runnable("Lp/Feed$1;");
+  reader.methods.emplace_back(R"((method (public) "Lp/Feed$1;.map:()[I"
+      ((load-param-object v0)
+       (sget-object "Lp/Feed$WhenMappings;.$EnumSwitchMapping$0:[I")
+       (move-result-pseudo-object v1) (return-object v1))))");
+  auto* cls = make_class(reader);
+  Scope scope{cls, when_mappings, enum_class};
+  auto unmapped = Renderer(scope).render(cls).text;
+  EXPECT_NE(unmapped.find("$EnumSwitchMapping$0 "), std::string::npos)
+      << unmapped;
+  DexMethod::get_method("Lp/c;.a:()[Lp/c;")
+      ->as_def()
+      ->set_deobfuscated_name("Lp/Color;.values:()[Lp/Color;");
+  auto mapped = Renderer(scope).render(cls).text;
+  EXPECT_NE(mapped.find("$EnumSwitchMapping$#{Color:RED=1,}"),
+            std::string::npos)
+      << mapped;
+}
+
 TEST_F(StableClassKeyTest, compute_all_names_only_numbered_classes) {
   Scope scope{make_class(runnable("LOuter$1;")),
               make_class(runnable("LOuter$Inner;"))};
@@ -1552,4 +1863,614 @@ TEST_F(StableClassKeyTest, golden) {
       n.str(),
       "com/x/Feed#nyfsfgau4ndprabsswbg7nv7ag3czcfnq6abrstsqt33qjc2klti6rnz6h"
       "pygi3jdmxzoquk3gxwtbqxnhvzk6");
+}
+
+// Sorted lines for numbered output classes: a renamed input class keeps its
+// line, a Redex-created class gets `-`, and a removed class or a name two
+// output classes share gets none, in either order.
+TEST_F(StableClassKeyTest, key_file_lines_name_numbered_output_classes) {
+  auto* a = make_class(runnable("LKeys$1;"));
+  auto* obfuscated = make_class(runnable("Lp/b;", "other"));
+  obfuscated->set_deobfuscated_name("LKeys$2;");
+  auto* plain = make_class(runnable("LKeys;"));
+  auto* shared1 = make_class(runnable("LKeys$3;", "third"));
+  auto* shared2 = make_class(runnable("Lp/a;", "fourth"));
+  shared2->set_deobfuscated_name("LKeys$3;");
+  auto* gone = make_class(runnable("LKeys$4;", "gone"));
+  Scope input{a, obfuscated, plain, shared1, shared2, gone};
+  auto names = compute_all(input);
+  ASSERT_EQ(names.size(), 5u);
+  const auto* renamed = DexString::make_string("LX/r;");
+  g_redex->set_type_name(a->get_type(), renamed);
+  UnorderedSet<const DexClass*> input_classes(input.begin(), input.end());
+  auto* created = make_class(runnable("LKeys$9;"));
+  const std::vector<std::pair<std::string, std::string>> expected{
+      {"LKeys$1;", names.at(a).descriptor()},
+      {"LKeys$2;", names.at(obfuscated).descriptor()},
+      {"LKeys$9;", "-"}};
+  Scope output{created, obfuscated, plain, shared2, a, shared1};
+  EXPECT_EQ(key_file_lines(output, names, input_classes), expected);
+  Scope reversed(output.rbegin(), output.rend());
+  EXPECT_EQ(key_file_lines(reversed, names, input_classes), expected);
+}
+
+// In memory, the prefix and the line keep U+10400 as modified UTF-8's six bytes
+// (two 3-byte surrogates); `write_key_file` writes UTF-8's four.
+TEST_F(StableClassKeyTest, key_file_lines_keep_modified_utf8) {
+  const std::string deseret = "\xed\xa0\x81\xed\xb0\x80";
+  auto* cls = make_class(runnable("L" + deseret + "$1;"));
+  Scope scope{cls};
+  auto names = compute_all(scope);
+  ASSERT_EQ(names.size(), 1u);
+  EXPECT_EQ(names.at(cls).prefix, deseret);
+  UnorderedSet<const DexClass*> input_classes{cls};
+  EXPECT_EQ(key_file_lines(scope, names, input_classes),
+            (std::vector<std::pair<std::string, std::string>>{
+                {"L" + deseret + "$1;", names.at(cls).descriptor()}}));
+  EXPECT_EQ(StableName::parse_descriptor(names.at(cls).descriptor()),
+            names.at(cls));
+}
+
+// A ProGuard map can give the original name `p.Odd!$bind$1`, with a character
+// dex forbids (a Kotlin class `Odd!` in backticks); the stable name on its line
+// still parses back.
+TEST_F(StableClassKeyTest, key_file_line_of_a_name_dex_forbids_parses_back) {
+  auto* cls = make_class(runnable("Lv/a;"));
+  cls->set_deobfuscated_name("Lp/Odd!$bind$1;");
+  Scope scope{cls};
+  auto names = compute_all(scope);
+  ASSERT_EQ(names.size(), 1u);
+  EXPECT_EQ(names.at(cls).prefix, "p/Odd!$bind");
+  auto lines = key_file_lines(scope, names, {cls});
+  ASSERT_EQ(lines.size(), 1u);
+  EXPECT_EQ(lines[0].first, "Lp/Odd!$bind$1;");
+  EXPECT_EQ(StableName::parse_descriptor(lines[0].second), names.at(cls));
+}
+
+// The key file is UTF-8, for the Python and Hive readers: a class named with
+// U+10400 is written with the letter's 4 UTF-8 bytes in both columns, not the
+// 6 bytes of modified UTF-8 Redex holds it in.
+TEST_F(StableClassKeyTest, key_file_is_utf8) {
+  const std::string mutf8 = "\xed\xa0\x81\xed\xb0\x80";
+  const std::string utf8 = "\xf0\x90\x90\x80";
+  auto* cls = make_class(runnable("L" + mutf8 + "$1;"));
+  Scope scope{cls};
+  auto names = compute_all(scope);
+  ASSERT_EQ(names.size(), 1u);
+  UnorderedSet<const DexClass*> input_classes(scope.begin(), scope.end());
+  auto suffix = names.at(cls).str().substr(mutf8.size());
+  std::ostringstream out;
+  write_key_file(out, key_file_lines(scope, names, input_classes));
+  EXPECT_EQ(out.str(), "L" + utf8 + "$1;\tL" + utf8 + suffix + ";\n");
+}
+
+// Lines are in the order of their UTF-8 bytes: U+FF21 (`EF BC A1` in both
+// encodings) comes before U+10400 (`F0 ...` in UTF-8), though modified UTF-8
+// (`ED ...`) orders them the other way.
+TEST_F(StableClassKeyTest, key_file_is_sorted_as_utf8) {
+  auto* bmp = make_class(runnable("L\xef\xbc\xa1$1;"));
+  auto* supplementary = make_class(runnable("L\xed\xa0\x81\xed\xb0\x80$1;"));
+  Scope scope{bmp, supplementary};
+  UnorderedSet<const DexClass*> input_classes(scope.begin(), scope.end());
+  std::ostringstream out;
+  write_key_file(out, key_file_lines(scope, compute_all(scope), input_classes));
+  auto text = out.str();
+  auto first = text.find("L\xef\xbc\xa1$1;\t");
+  auto second = text.find("L\xf0\x90\x90\x80$1;\t");
+  ASSERT_NE(first, std::string::npos) << text;
+  ASSERT_NE(second, std::string::npos) << text;
+  EXPECT_LT(first, second) << text;
+}
+
+TEST_F(StableClassKeyTest, merges_name_input_classes) {
+  auto* a = make_class(runnable("LOuter$1;"));
+  auto* b = make_class(runnable("LOuter$2;"));
+  auto* shape = make_class(runnable("LShape;"));
+  auto* top = make_class(runnable("LTop;"));
+  EXPECT_TRUE(merged_members(shape->get_type()).empty());
+  EXPECT_EQ(merger_of(a), nullptr);
+
+  record_merge(shape->get_type(), b);
+  record_merge(shape->get_type(), a);
+  EXPECT_EQ(merged_members(shape->get_type()),
+            (std::vector<const DexClass*>{a, b}));
+  EXPECT_EQ(merger_of(a), shape->get_type());
+
+  // When `top` absorbs `shape`, it inherits both classes that `shape` absorbed.
+  record_merge(top->get_type(), shape);
+  EXPECT_TRUE(merged_members(shape->get_type()).empty());
+  EXPECT_EQ(merged_members(top->get_type()),
+            (std::vector<const DexClass*>{a, b, shape}));
+  EXPECT_EQ(merger_of(a), top->get_type());
+  EXPECT_EQ(merger_of(shape), top->get_type());
+}
+
+// The first column names output classes, including ones Redex created; the
+// member lines list the distinct values of the input classes each absorbed,
+// after its own line.
+TEST_F(StableClassKeyTest, key_file_lines_list_input_members) {
+  auto* a = make_class(runnable("LOuter$1;"));
+  auto* twin = make_class(runnable("LOuter$2;"));
+  auto* c = make_class(runnable("LOuter$3;", "other"));
+  auto* plain = make_class(runnable("LPlain;"));
+  auto* d = make_class(runnable("LOuter$4;", "fourth"));
+  Scope input{a, twin, c, plain, d};
+  auto names = compute_all(input);
+  UnorderedSet<const DexClass*> input_classes(input.begin(), input.end());
+  // Created by Redex: an unnumbered shape, then a numbered top merger.
+  auto* shape = make_class(runnable("LShape;"));
+  auto* top = make_class(runnable("LTop$1;"));
+  record_merge(shape->get_type(), a);
+  record_merge(shape->get_type(), twin);
+  record_merge(top->get_type(), shape);
+  record_merge(top->get_type(), plain);
+  record_merge(top->get_type(), c);
+
+  std::vector<std::string> members{names.at(a).descriptor(),
+                                   names.at(c).descriptor(), "LPlain;"};
+  std::sort(members.begin(), members.end());
+  std::vector<std::pair<std::string, std::string>> expected{{"LTop$1;", "-"}};
+  for (const auto& m : members) {
+    expected.emplace_back("LTop$1;", m);
+  }
+  EXPECT_EQ(names.at(a), names.at(twin));
+  EXPECT_EQ(key_file_lines({top}, names, input_classes), expected);
+  // An unnumbered merger Redex created has `-` too, so no reader takes it
+  // for an input class.
+  auto* shape2 = make_class(runnable("LShape2;"));
+  record_merge(shape2->get_type(), d);
+  EXPECT_EQ(key_file_lines({shape2}, names, input_classes),
+            (decltype(expected){{"LShape2;", "-"},
+                                {"LShape2;", names.at(d).descriptor()}}));
+  // An unnumbered input class that absorbed an input class has its
+  // descriptor; one that absorbed only classes Redex created has no line.
+  auto* host = make_class(runnable("LHost;"));
+  auto* e = make_class(runnable("LOuter$5;", "fifth"));
+  auto* lone = make_class(runnable("LLone;"));
+  Scope input2{host, e, lone};
+  auto names2 = compute_all(input2);
+  UnorderedSet<const DexClass*> input2_classes(input2.begin(), input2.end());
+  record_merge(host->get_type(), e);
+  auto* created = make_class(runnable("LCreated;"));
+  record_merge(lone->get_type(), created);
+  EXPECT_EQ(key_file_lines({host, lone}, names2, input2_classes),
+            (decltype(expected){{"LHost;", "LHost;"},
+                                {"LHost;", names2.at(e).descriptor()}}));
+  // A numbered class that absorbed its twin: its own line only.
+  auto* t1 = make_class(runnable("LOuter$6;"));
+  auto* t2 = make_class(runnable("LOuter$7;"));
+  Scope input3{t1, t2};
+  auto names3 = compute_all(input3);
+  UnorderedSet<const DexClass*> input3_classes(input3.begin(), input3.end());
+  ASSERT_EQ(names3.at(t1), names3.at(t2));
+  record_merge(t1->get_type(), t2);
+  EXPECT_EQ(key_file_lines({t1}, names3, input3_classes),
+            (decltype(expected){{"LOuter$6;", names3.at(t1).descriptor()}}));
+}
+
+// Each RedexContext has its own merge record. Querying in a second context
+// and destroying it leaves the first context's merges intact.
+TEST_F(StableClassKeyTest, merges_belong_to_their_context) {
+  auto* a = make_class(runnable("LOuter$1;"));
+  auto* shape = make_class(runnable("LShape;"));
+  record_merge(shape->get_type(), a);
+  auto* first = g_redex;
+  {
+    RedexContext second;
+    g_redex = &second;
+    EXPECT_TRUE(merged_members(shape->get_type()).empty());
+    EXPECT_EQ(merger_of(a), nullptr);
+    g_redex = first;
+  }
+  EXPECT_EQ(merger_of(a), shape->get_type());
+  EXPECT_EQ(merged_members(shape->get_type()),
+            (std::vector<const DexClass*>{a}));
+}
+
+// Two input classes the map gives one name, `Lp/Base;`, absorbed by two
+// survivors: the name identifies neither, so neither survivor lists it.
+TEST_F(StableClassKeyTest, key_file_lines_input_name_of_two_inputs) {
+  auto* first = make_class(runnable("Lp/a;"));
+  auto* second = make_class(runnable("Lp/b;", "other"));
+  first->set_deobfuscated_name("Lp/Base;");
+  second->set_deobfuscated_name("Lp/Base;");
+  auto* s1 = make_class(runnable("LS1;"));
+  auto* s2 = make_class(runnable("LS2;", "s2"));
+  Scope input{first, second, s1, s2};
+  auto names = compute_all(input);
+  UnorderedSet<const DexClass*> input_classes(input.begin(), input.end());
+  record_merge(s1->get_type(), first);
+  record_merge(s2->get_type(), second);
+  EXPECT_TRUE(key_file_lines({s1, s2}, names, input_classes).empty());
+}
+
+// Two inputs map to `LImpl;`; only one survives and absorbs the uniquely
+// named `LBase;`. `LImpl;` identifies neither input, so its own value is `-`,
+// and `LBase;` keeps its line.
+TEST_F(StableClassKeyTest, key_file_lines_merger_without_an_own_value) {
+  auto* impl = make_class(runnable("Lp/a;"));
+  auto* gone = make_class(runnable("Lp/b;", "other"));
+  impl->set_deobfuscated_name("LImpl;");
+  gone->set_deobfuscated_name("LImpl;");
+  auto* base = make_class(runnable("LBase;", "base"));
+  Scope input{impl, gone, base};
+  auto names = compute_all(input);
+  UnorderedSet<const DexClass*> input_classes(input.begin(), input.end());
+  record_merge(impl->get_type(), base);
+  EXPECT_EQ(key_file_lines({impl}, names, input_classes),
+            (std::vector<std::pair<std::string, std::string>>{
+                {"LImpl;", "-"}, {"LImpl;", "LBase;"}}));
+}
+
+// A merger's member lines are in the order of their UTF-8 text: U+FF21
+// before U+10400, which modified UTF-8 orders the other way.
+TEST_F(StableClassKeyTest, key_file_lines_members_in_utf8_order) {
+  auto* bmp = make_class(runnable("L\xef\xbc\xa1;"));
+  auto* supplementary =
+      make_class(runnable("L\xed\xa0\x81\xed\xb0\x80;", "other"));
+  auto* host = make_class(runnable("LHost;", "host"));
+  Scope input{bmp, supplementary, host};
+  auto names = compute_all(input);
+  UnorderedSet<const DexClass*> input_classes(input.begin(), input.end());
+  record_merge(host->get_type(), supplementary);
+  record_merge(host->get_type(), bmp);
+  EXPECT_EQ(key_file_lines({host}, names, input_classes),
+            (std::vector<std::pair<std::string, std::string>>{
+                {"LHost;", "LHost;"},
+                {"LHost;", "L\xef\xbc\xa1;"},
+                {"LHost;", "L\xed\xa0\x81\xed\xb0\x80;"}}));
+}
+
+// Two output classes share the deobfuscated name `LImpl;`: one absorbed
+// `LBase;`, the other absorbed nothing and so has no line of its own. The
+// name still has no line, in either order: a join by name would credit
+// `LBase;` to both.
+TEST_F(StableClassKeyTest, key_file_lines_shared_name_without_lines) {
+  auto* impl = make_class(runnable("LImpl;"));
+  auto* base = make_class(runnable("LBase;"));
+  auto* other = make_class(runnable("Lp/a;", "other"));
+  other->set_deobfuscated_name("LImpl;");
+  Scope input{impl, base, other};
+  auto names = compute_all(input);
+  UnorderedSet<const DexClass*> input_classes(input.begin(), input.end());
+  record_merge(impl->get_type(), base);
+  EXPECT_TRUE(key_file_lines({impl, other}, names, input_classes).empty());
+  EXPECT_TRUE(key_file_lines({other, impl}, names, input_classes).empty());
+}
+
+// A ProGuard map can restore a Kotlin class name that parses as a stable name
+// (`Feed#` plus 86 base32 characters). It gets no line, as an absorbed class
+// or as a survivor, so readers never mistake it for one.
+TEST_F(StableClassKeyTest, key_file_lines_leave_out_names_read_as_stable) {
+  auto* e = make_class(runnable("LOuter$1;"));
+  auto* f = make_class(runnable("LOuter$2;", "second"));
+  auto* host = make_class(runnable("LHost;"));
+  auto* odd = make_class(runnable("Lv/a;", "odd"));
+  auto* odd_host = make_class(runnable("Lv/b;", "odd host"));
+  Scope input{e, f, host, odd, odd_host};
+  auto names = compute_all(input);
+  ASSERT_EQ(names.size(), 2u);
+  auto looks = names.at(e);
+  looks.prefix = "p/Feed";
+  odd->set_deobfuscated_name(looks.descriptor());
+  looks.body ^= 1;
+  odd_host->set_deobfuscated_name(looks.descriptor());
+  UnorderedSet<const DexClass*> input_classes(input.begin(), input.end());
+  record_merge(host->get_type(), e);
+  record_merge(host->get_type(), odd);
+  record_merge(odd_host->get_type(), f);
+  EXPECT_EQ(key_file_lines({host, odd_host}, names, input_classes),
+            (std::vector<std::pair<std::string, std::string>>{
+                {"LHost;", "LHost;"}, {"LHost;", names.at(e).descriptor()}}));
+}
+
+namespace {
+
+// Keeps the first `equal` base slots and offsets the rest, so two results with
+// different offsets agree only on their common unchanged slots.
+std::array<uint8_t, SKETCH_SLOTS> slots_like(size_t equal,
+                                             size_t offset = 100) {
+  std::array<uint8_t, SKETCH_SLOTS> out{};
+  for (size_t j = 0; j < SKETCH_SLOTS; ++j) {
+    out[j] = static_cast<uint8_t>(j < equal ? j : j + offset);
+  }
+  return out;
+}
+
+std::array<uint8_t, SKETCH_SLOTS> base_slots() { return slots_like(32); }
+
+StableName synthetic_name(uint64_t body,
+                          std::array<uint8_t, SKETCH_SLOTS> sketch,
+                          std::string prefix = "a/Feed",
+                          uint32_t site = 7,
+                          uint64_t host = 100) {
+  StableName n;
+  n.prefix = std::move(prefix);
+  n.body = body;
+  n.kind = Kind::ANONYMOUS;
+  n.site = site;
+  n.host = host;
+  n.sketch = sketch;
+  return n;
+}
+
+// The resolutions of `rows` on `build`. Every class of `build` has `items`
+// sketch items, unless `items_of` gives it its own count.
+std::map<std::string, Resolution> resolve_rows(
+    const UnorderedMap<const DexClass*, StableName>& build,
+    const std::vector<StableName>& rows,
+    ResolveMode mode = ResolveMode::ALL_STEPS,
+    uint32_t items = 64,
+    const UnorderedMap<const DexClass*, uint32_t>& items_of = {}) {
+  std::vector<std::string> texts;
+  texts.reserve(rows.size());
+  for (const auto& r : rows) {
+    texts.push_back(r.descriptor());
+  }
+  UnorderedMap<const DexClass*, uint32_t> sketch_items;
+  for (const auto& [cls, _] : UnorderedIterable(build)) {
+    auto own = items_of.find(cls);
+    sketch_items.emplace(cls, own == items_of.end() ? items : own->second);
+  }
+  return resolve(texts, Index(build, sketch_items), mode);
+}
+
+} // namespace
+
+TEST_F(StableClassKeyTest, outer_class_of_a_prefix) {
+  EXPECT_EQ(outer_class("a/Feed$bind"), "a/Feed");
+  EXPECT_EQ(outer_class("a/Feed$"), "a/Feed");
+  EXPECT_EQ(outer_class("p$gen/Feed$begin"), "p$gen/Feed");
+  EXPECT_EQ(outer_class("a/$Feed$run"), "a/$Feed");
+  EXPECT_EQ(outer_class("Feed$bind"), "Feed");
+  EXPECT_EQ(outer_class("a/Feed"), "a/Feed");
+}
+
+// `compute_all` with sketch item counts: one per named class, as the
+// renderer counts them, ready for an `Index`.
+TEST_F(StableClassKeyTest, compute_all_counts_sketch_items) {
+  auto* a = make_class(runnable("LOuter$1;"));
+  auto* b = make_class(runnable("LOuter$2;"));
+  Scope scope{a, b};
+  UnorderedMap<const DexClass*, uint32_t> items;
+  // `compute_all` replaces what the map held.
+  auto* c = make_class(runnable("LOther;"));
+  items.emplace(a, 999);
+  items.emplace(c, 999);
+  auto names = compute_all(scope, &items);
+  ASSERT_EQ(items.size(), names.size());
+  Renderer renderer(scope);
+  for (const auto* cls : scope) {
+    ASSERT_NE(items.find(cls), items.end());
+    EXPECT_EQ(items.at(cls), renderer.render(cls).sketch_tokens.size());
+  }
+  Index index(names, items);
+  EXPECT_EQ(resolve({names.at(a).descriptor()}, index, ResolveMode::ALL_STEPS)
+                .begin()
+                ->second.match,
+            Match::EXACT);
+}
+
+TEST_F(StableClassKeyTest, resolver_steps) {
+  auto* c1 = make_class(runnable("La/Feed$1;"));
+  auto* c2 = make_class(runnable("La/Feed$2;"));
+  auto* c3 = make_class(runnable("La/Feed$start$1;"));
+  auto resolve_one = [](const UnorderedMap<const DexClass*, StableName>& build,
+                        const std::vector<StableName>& rows,
+                        ResolveMode mode = ResolveMode::ALL_STEPS,
+                        uint32_t items = 64) {
+    return resolve_rows(build, rows, mode, items).at(rows[0].descriptor());
+  };
+
+  // Lone candidate: taken without a sketch check.
+  auto res = resolve_one({{c1, synthetic_name(2, slots_like(0))}},
+                         {synthetic_name(1, base_slots())});
+  EXPECT_EQ(res.match, Match::SITE);
+  EXPECT_EQ(res.classes, std::vector<const DexClass*>{c1});
+
+  // A claimed clear best match: a duplicate, never redirected to the
+  // runner-up, which agrees with the row on 22 of 32 slots and would be a
+  // clear pick on its own.
+  res = resolve_one(
+      {{c1, synthetic_name(9, slots_like(30))},
+       {c2, synthetic_name(3, slots_like(22, 50))}},
+      {synthetic_name(1, base_slots()), synthetic_name(9, slots_like(30))});
+  EXPECT_EQ(res.match, Match::DUPLICATE);
+  EXPECT_TRUE(res.classes.empty());
+  res = resolve_one({{c1, synthetic_name(9, slots_like(0))},
+                     {c2, synthetic_name(3, slots_like(22, 50))}},
+                    {synthetic_name(1, base_slots())});
+  EXPECT_EQ(res.match, Match::SKETCH);
+  EXPECT_EQ(res.classes, std::vector<const DexClass*>{c2});
+
+  // A claimed best inside a tie: ambiguous.
+  res = resolve_one(
+      {{c1, synthetic_name(8, slots_like(20))},
+       {c2, synthetic_name(9, slots_like(20))}},
+      {synthetic_name(1, base_slots()), synthetic_name(8, slots_like(20))});
+  EXPECT_EQ(res.match, Match::AMBIGUOUS);
+
+  res = resolve_one({{c1, synthetic_name(8, slots_like(24))},
+                     {c2, synthetic_name(9, slots_like(8))}},
+                    {synthetic_name(1, base_slots())});
+  EXPECT_EQ(res.match, Match::SKETCH);
+  EXPECT_EQ(res.classes, std::vector<const DexClass*>{c1});
+  res = resolve_one({{c1, synthetic_name(8, slots_like(24))},
+                     {c2, synthetic_name(9, slots_like(22))}},
+                    {synthetic_name(1, base_slots())});
+  EXPECT_EQ(res.match, Match::AMBIGUOUS);
+
+  // A 6-slot lead (0.19) is a pick at 64 items. At 6 items the margin is
+  // 2 / (6 + 2) = 0.25, so 6 slots fail and 9 slots (0.28) pass.
+  UnorderedMap<const DexClass*, StableName> close = {
+      {c1, synthetic_name(8, slots_like(27))},
+      {c2, synthetic_name(9, slots_like(21))}};
+  res = resolve_one(close, {synthetic_name(1, base_slots())});
+  EXPECT_EQ(res.match, Match::SKETCH);
+  res = resolve_one(close, {synthetic_name(1, base_slots())},
+                    ResolveMode::ALL_STEPS, 6);
+  EXPECT_EQ(res.match, Match::AMBIGUOUS);
+  res =
+      resolve_one({{c1, synthetic_name(8, slots_like(27))},
+                   {c2, synthetic_name(9, slots_like(18))}},
+                  {synthetic_name(1, base_slots())}, ResolveMode::ALL_STEPS, 6);
+  EXPECT_EQ(res.match, Match::SKETCH);
+  EXPECT_EQ(res.classes, std::vector<const DexClass*>{c1});
+  // Only the best class's item count sets the margin: with 64 items on the best
+  // class and 6 on the runner-up the lead passes; with the counts swapped it
+  // fails.
+  auto lead = [&](uint32_t best_items, uint32_t runner_up_items) {
+    return resolve_rows(close, {synthetic_name(1, base_slots())},
+                        ResolveMode::ALL_STEPS, 64,
+                        {{c1, best_items}, {c2, runner_up_items}})
+        .at(synthetic_name(1, base_slots()).descriptor())
+        .match;
+  };
+  EXPECT_EQ(lead(64, 6), Match::SKETCH);
+  EXPECT_EQ(lead(6, 64), Match::AMBIGUOUS);
+
+  // Outer, only when the row's site has no class.
+  res = resolve_one(
+      {{c3, synthetic_name(5, base_slots(), "a/Feed$start", 99, 100)}},
+      {synthetic_name(1, base_slots(), "a/Feed$begin", 7, 100)});
+  EXPECT_EQ(res.match, Match::OUTER);
+  EXPECT_EQ(res.classes, std::vector<const DexClass*>{c3});
+  // Not when another row has that outer class and host, nor when two classes
+  // of the outer class have it.
+  res = resolve_one(
+      {{c3, synthetic_name(5, base_slots(), "a/Feed$start", 99, 100)}},
+      {synthetic_name(1, base_slots(), "a/Feed$begin", 7, 100),
+       synthetic_name(2, base_slots(), "a/Feed$go", 8, 100)});
+  EXPECT_EQ(res.match, Match::UNMATCHED);
+  res = resolve_one(
+      {{c3, synthetic_name(5, base_slots(), "a/Feed$start", 99, 100)},
+       {c1, synthetic_name(6, base_slots(), "a/Feed$stop", 98, 100)}},
+      {synthetic_name(1, base_slots(), "a/Feed$begin", 7, 100)});
+  EXPECT_EQ(res.match, Match::UNMATCHED);
+
+  // Two rows compete for one class. If their scores are within the margin,
+  // neither gets it; otherwise only the higher-scoring row does. Row order
+  // changes neither result. A dropped row gets no class.
+  auto resolve_all = [](const UnorderedMap<const DexClass*, StableName>& build,
+                        const std::vector<StableName>& rows) {
+    auto out = resolve_rows(build, rows);
+    std::vector<Match> matches;
+    matches.reserve(rows.size());
+    for (const auto& r : rows) {
+      const auto& res = out.at(r.descriptor());
+      matches.push_back(res.match);
+      bool placed = res.match == Match::EXACT || res.match == Match::SITE ||
+                    res.match == Match::SKETCH || res.match == Match::OUTER;
+      EXPECT_EQ(res.classes.empty(), !placed) << r.str();
+    }
+    return matches;
+  };
+  UnorderedMap<const DexClass*, StableName> one_class{
+      {c1, synthetic_name(9, slots_like(24))}};
+  auto best = synthetic_name(1, base_slots());
+  auto close_rival = synthetic_name(2, slots_like(23, 50));
+  auto far_rival = synthetic_name(3, slots_like(16, 50));
+  EXPECT_EQ(resolve_all(one_class, {best, close_rival}),
+            (std::vector<Match>{Match::AMBIGUOUS, Match::AMBIGUOUS}));
+  EXPECT_EQ(resolve_all(one_class, {close_rival, best}),
+            (std::vector<Match>{Match::AMBIGUOUS, Match::AMBIGUOUS}));
+  EXPECT_EQ(resolve_all(one_class, {best, far_rival}),
+            (std::vector<Match>{Match::SKETCH, Match::AMBIGUOUS}));
+  EXPECT_EQ(resolve_all(one_class, {far_rival, best}),
+            (std::vector<Match>{Match::AMBIGUOUS, Match::SKETCH}));
+  // Below the floor (15 of 32 slots), even with no close rival.
+  EXPECT_EQ(resolve_all({{c1, synthetic_name(9, slots_like(15))}},
+                        {best, synthetic_name(4, slots_like(0, 50))}),
+            (std::vector<Match>{Match::AMBIGUOUS, Match::AMBIGUOUS}));
+  // A claimed class with no runner-up: the row drops as `DUPLICATE` when the
+  // class is its clear match (16 of 32 slots), as `AMBIGUOUS` below the
+  // floor (15).
+  for (const auto& [equal, expected] :
+       {std::pair<size_t, Match>{16, Match::DUPLICATE},
+        std::pair<size_t, Match>{15, Match::AMBIGUOUS}}) {
+    auto claimant = synthetic_name(9, slots_like(equal));
+    EXPECT_EQ(resolve_all({{c1, claimant}}, {claimant, best}),
+              (std::vector<Match>{Match::EXACT, expected}))
+        << equal;
+  }
+  // A row repeated in a list is one row, not its own rival.
+  EXPECT_EQ(resolve_all({{c1, synthetic_name(2, slots_like(0))}}, {best, best}),
+            (std::vector<Match>{Match::SITE, Match::SITE}));
+  // A row whose site has classes never takes the outer step, even when it is
+  // ambiguous there and the outer step would find one class; the same row
+  // without the site's classes takes the outer step. The site's classes have
+  // other hosts, so the host has one candidate either way.
+  auto renamed_site = synthetic_name(1, base_slots(), "a/Feed$begin", 7, 100);
+  auto outer = synthetic_name(5, base_slots(), "a/Feed$start", 99, 100);
+  EXPECT_EQ(
+      resolve_all(
+          {{c1, synthetic_name(8, slots_like(24), "a/Feed$begin", 7, 101)},
+           {c2, synthetic_name(9, slots_like(24), "a/Feed$begin", 7, 102)},
+           {c3, outer}},
+          {renamed_site}),
+      std::vector<Match>{Match::AMBIGUOUS});
+  EXPECT_EQ(resolve_all({{c3, outer}}, {renamed_site}),
+            std::vector<Match>{Match::OUTER});
+  // The outer step skips a class another row's exact match claimed.
+  EXPECT_EQ(
+      resolve_all(
+          {{c3, synthetic_name(5, base_slots(), "a/Feed$start", 99, 100)}},
+          {synthetic_name(1, base_slots(), "a/Feed$begin", 7, 100),
+           synthetic_name(5, base_slots(), "a/Feed$start", 99, 555)}),
+      (std::vector<Match>{Match::UNMATCHED, Match::EXACT}));
+  // Nor a class another row's site step took.
+  EXPECT_EQ(
+      resolve_all(
+          {{c3, synthetic_name(5, base_slots(), "a/Feed$start", 99, 100)}},
+          {synthetic_name(1, base_slots(), "a/Feed$begin", 7, 100),
+           synthetic_name(6, base_slots(), "a/Feed$start", 99, 555)}),
+      (std::vector<Match>{Match::UNMATCHED, Match::SITE}));
+
+  UnorderedMap<const DexClass*, uint32_t> items{{c1, 64}};
+  UnorderedMap<const DexClass*, StableName> one{
+      {c1, synthetic_name(1, base_slots())}};
+  auto malformed = synthetic_name(1, base_slots()).descriptor();
+  malformed.insert(malformed.size() - 1, "a");
+  EXPECT_EQ(resolve({malformed}, Index(one, items), ResolveMode::ALL_STEPS)
+                .at(malformed)
+                .match,
+            Match::UNMATCHED);
+
+  res = resolve_one({{c1, synthetic_name(2, slots_like(0))}},
+                    {synthetic_name(1, base_slots())}, ResolveMode::EXACT_ONLY);
+  EXPECT_EQ(res.match, Match::UNMATCHED);
+  res = resolve_one({{c1, synthetic_name(1, base_slots())},
+                     {c2, synthetic_name(1, base_slots())}},
+                    {synthetic_name(1, base_slots())}, ResolveMode::EXACT_ONLY);
+  EXPECT_EQ(res.match, Match::EXACT);
+  EXPECT_EQ(res.classes, (std::vector<const DexClass*>{c1, c2}));
+}
+
+// Exact twins that a ProGuard map gives one input class name come in the
+// order of their names in the input dex.
+TEST_F(StableClassKeyTest, twins_with_one_input_name_order_by_dex_name) {
+  auto* c9 = make_class(runnable("La/Feed$9;"));
+  auto* c8 = make_class(runnable("La/Feed$8;"));
+  c9->set_deobfuscated_name("La/Feed$1;");
+  c8->set_deobfuscated_name("La/Feed$1;");
+  auto row = synthetic_name(1, base_slots());
+  auto res = resolve_rows({{c9, row}, {c8, row}}, {row}).at(row.descriptor());
+  EXPECT_EQ(res.match, Match::EXACT);
+  EXPECT_EQ(res.classes, (std::vector<const DexClass*>{c8, c9}));
+}
+
+// A ProGuard map can restore a name dex cannot spell, such as the lambda
+// `p.Feed!$bind$1` of a Kotlin class named `Feed!`. Its stable name still
+// matches exactly in the build that wrote it.
+TEST_F(StableClassKeyTest, prefix_with_a_character_dex_forbids_matches) {
+  auto* cls = make_class(runnable("Lv/a;"));
+  cls->set_deobfuscated_name("Lp/Feed!$bind$1;");
+  Scope scope{cls};
+  UnorderedMap<const DexClass*, uint32_t> items;
+  auto names = compute_all(scope, &items);
+  ASSERT_EQ(names.size(), 1u);
+  auto row = names.at(cls).descriptor();
+  auto res = resolve({row}, Index(names, items), ResolveMode::EXACT_ONLY);
+  EXPECT_EQ(res.at(row).match, Match::EXACT);
+  EXPECT_EQ(res.at(row).classes, std::vector<const DexClass*>{cls});
 }
