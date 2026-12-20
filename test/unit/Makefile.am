@@ -70,6 +70,7 @@ check_PROGRAMS = \
     check_recursion_test \
     check_cast_analysis_test \
     clinit_batching_pass_test \
+    clinit_outline_pass_test \
     concurrent_containers_test \
     concurrent_hashtable_test \
     configurable_test \
@@ -238,6 +239,7 @@ check_PROGRAMS = \
     reduce_gotos_test \
     reduce_sparse_switches_test \
     ref_checker_test \
+    referenced_state_test \
     reflection_analysis_test \
     reg_alloc_test \
     region_growth_test \
@@ -318,6 +320,7 @@ check_PROGRAMS = \
     walkers_test \
     warning_test \
     work_queue_test \
+    wrapped_primitives_pass_test \
     xstorerefs_test \
     string_tree_test
 
@@ -408,6 +411,8 @@ class_util_test_SOURCES = ClassUtilTest.cpp
 clinit_batching_pass_test_SOURCES = ClinitBatchingPassTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 EXTRA_clinit_batching_pass_test_DEPENDENCIES = clinit_batching_pass_test.env
 $(eval $(call make_env,clinit_batching_pass_test,manifest=$(srcdir)/../integ/ClinitBatchingTestManifest.xml))
+
+clinit_outline_pass_test_SOURCES = ClinitOutlinePassTest.cpp
 
 class_checker_test_SOURCES = ClassCheckerTest.cpp ScopeHelper.cpp
 
@@ -866,6 +871,8 @@ reduce_sparse_switches_test_SOURCES = ReduceSparseSwitchesTest.cpp
 ref_checker_test_SOURCES = RefCheckerTest.cpp ScopeHelper.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 ref_checker_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
+referenced_state_test_SOURCES = ReferencedStateTest.cpp
+
 reflection_analysis_test_SOURCES = ReflectionAnalysisTest.cpp
 reflection_analysis_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
@@ -1039,6 +1046,8 @@ walkers_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 warning_test_SOURCES = WarningTest.cpp
 
 work_queue_test_SOURCES = WorkQueueTest.cpp
+
+wrapped_primitives_pass_test_SOURCES = WrappedPrimitivesPassTest.cpp
 
 xstorerefs_test_SOURCES = XStoreRefsTest.cpp
 

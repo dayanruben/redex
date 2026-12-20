@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -29,7 +30,6 @@ struct ProguardMap;
 using Scope = std::vector<DexClass*>;
 
 constexpr const char* CLASS_SPLITTING_RELOCATED_SUFFIX = "$relocated";
-constexpr const size_t CLASS_SPLITTING_RELOCATED_SUFFIX_LEN = 10;
 
 namespace Json {
 class Value;
@@ -54,21 +54,27 @@ class MethodProfiles;
 } // namespace method_profiles
 
 /*
- * Dotted source-name prefixes that prevent selection and relocation based on
- * load counts. `com.x.Feed` matches `com.x.Feed`, `com.x.Feed$1` and
- * `com.x.Feedback`.
+ * Prevent selected classes from being relocated on the basis of load counts.
+ * A dotted prefix such as `com.x.Feed$1` also matches `com.x.Feed$10`.
+ * A stable-name entry instead blocks every exact input match, including
+ * twins. A recorded merge survivor inherits protection from either kind.
  */
 struct HalfnosisBlockList {
   std::vector<std::string> prefixes;
+  // The input classes stable-name entries resolved to.
+  UnorderedSet<const DexClass*> classes;
 
-  // Whether `cls` is blocked: its deobfuscated name (else its current name)
-  // starts with an entry, or it absorbed such a class, including merges made
-  // after the list was read.
+  // Whether `cls` is blocked: a stable-name entry resolved to it, its
+  // deobfuscated name (else its current name) starts with a name entry, or it
+  // absorbed a class blocked either way, including merges made after the list
+  // was read.
   bool is_blocked(const DexClass* cls) const;
   // Overload for an internal descriptor, such as a dead-class list key. If it
   // resolves to a class of the build (Redex keeps old names of renamed types),
-  // checks that class and its merges. Otherwise matches the descriptor's
-  // dotted spelling only.
+  // checks that class and its merges. Otherwise it checks whether
+  // `internal_name` equals `show_deobfuscated` of any class a stable-name entry
+  // resolved to or of its merger, and matches the descriptor's dotted spelling
+  // against the name entries.
   bool is_blocked(const std::string& internal_name) const;
 
  private:
@@ -96,11 +102,15 @@ struct ConfigFiles {
 
   const std::vector<std::string>& get_interactions();
 
+  // The betamap's classes. A stable-name row gives the current names of its
+  // classes: after a rename, the new name; after a merge, the name of the class
+  // it was merged into. With such rows, the names are recomputed on the next
+  // read after a merge or a rename (`stable_class_key::naming_epoch`).
   const std::vector<std::string>& get_coldstart_classes() {
-    if (m_coldstart_classes.empty()) {
-      m_coldstart_classes = load_coldstart_classes();
+    if (!m_coldstart) {
+      m_coldstart = load_coldstart_classes();
     }
-    return m_coldstart_classes;
+    return current_names(*m_coldstart);
   }
 
   const std::vector<std::string>& get_coldstart_methods() {
@@ -122,11 +132,29 @@ struct ConfigFiles {
 
   /**
    * NOTE: ONLY use if you know what you are doing!
+   *
+   * Replace the betamap, even when the replacement is empty; later reads do not
+   * reload the file. For each supplied name, resolve rename aliases. If the
+   * resulting name is a current name of previous stable matches, keep tracking
+   * those inputs. Otherwise keep the supplied name as a literal row.
    */
-  void update_coldstart_classes(
-      std::vector<std::string> new_coldstart_classes) {
-    m_coldstart_classes = std::move(new_coldstart_classes);
-  }
+  void update_coldstart_classes(std::vector<std::string> new_coldstart_classes);
+
+  // The current spelling of the type `name` denotes, so that a renamed class's
+  // earlier and current spellings compare equal; else `name` itself (a marker,
+  // or a class the input lacks). Unlike `current_name`, it ignores merges.
+  static std::string named_class(const std::string& name);
+
+  // The position in `get_coldstart_classes()` of `marker`'s class in the first
+  // row that names it, or nullopt. A name row matches by `named_class`. A
+  // stable-name row matches when one of its input classes has `marker` as its
+  // dex name, an earlier dex name, or its deobfuscated name (an empty marker
+  // matches none); the position is that of the class's current name within the
+  // row. So a marker keeps its row after its class is merged into a class that
+  // other rows name. If no row matches, as when the marker's class absorbed a
+  // stable-name row's class, the first position that gives that class's name
+  // (`named_class`).
+  std::optional<size_t> find_coldstart_marker(const std::string& marker);
 
   // Classes a pass synthesized after profile collection that must still land
   // in the baseline profile's class section. MethodProfiles-derived entries
@@ -140,12 +168,9 @@ struct ConfigFiles {
     return m_extra_baseline_profile_classes;
   }
 
-  void ensure_class_lists_loaded() {
-    if (!m_load_class_lists_attempted) {
-      m_load_class_lists_attempted = true;
-      m_class_lists = load_class_lists();
-    }
-  }
+  // Loads the class lists and refreshes the names their stable-name rows give
+  // after a merge or a rename (as for the betamap).
+  void ensure_class_lists_loaded();
 
   const UnorderedMap<std::string, std::vector<std::string>>&
   get_all_class_lists() {
@@ -162,6 +187,33 @@ struct ConfigFiles {
     ensure_class_lists_loaded();
     return m_class_lists.at(name);
   }
+
+  // The number of source rows of the loaded class list `name`, resolved or
+  // not: its rows in the class-lists file, and for `secondary_dex_head.list`
+  // the betamap's rows when the lists were loaded.
+  size_t get_class_list_row_count(const std::string& name) {
+    ensure_class_lists_loaded();
+    return m_class_list_rows.at(name).rows.size();
+  }
+
+  // Like `find_coldstart_marker`: the marker's position in
+  // `get_class_list(name)`.
+  std::optional<size_t> find_class_list_marker(const std::string& name,
+                                               const std::string& marker) {
+    ensure_class_lists_loaded();
+    return find_marker(m_class_list_rows.at(name).rows, marker);
+  }
+
+  // The rows of the class list `name` that are not stable-name rows, as the
+  // file has them. Use it for a list of patterns, where `get_class_list` would
+  // replace each stable-name row with class names.
+  std::vector<std::string> get_class_list_patterns(const std::string& name);
+
+  // Return the types matched by this list's stable-name rows, using recorded
+  // merge survivors as of this call. Use `get_class_list_patterns` for the
+  // list's other rows.
+  UnorderedSet<const DexType*> get_class_list_stable_row_types(
+      const std::string& name);
 
   // Whether a list row is a stable-name row: `StableName::parse_descriptor`
   // accepts the whole row, in any reader's form (`Lcom/x/Feed#...;`,
@@ -186,12 +238,28 @@ struct ConfigFiles {
     int64_t seconds_since_last_modified{0};
   };
 
+  // The dead-class list, keyed by each class's internal name when the list is
+  // read, also for a row that gives an earlier name. Rows of one class form one
+  // entry that keeps the stronger protection (`more_alive`). A row whose class
+  // field is a whole stable name (`is_stable_name_row`) names classes by stable
+  // name instead (exact step only; StableClassKey.h). Its counts strengthen the
+  // existing entries of the classes it names and of their mergers. It creates
+  // an entry only for a single class that no merge involved. When the list has
+  // stable-name rows, the entries are rebuilt under the classes' current names
+  // after every rename or merge. Percentage-based selection can change for
+  // other classes too: combining records or adding entries can change a class's
+  // rank, the number of positive entries, or both.
+  // It breaks ties by name, so a row that raises twins to the same counts can
+  // leave unprotected the twin it protected before.
   const UnorderedMap<std::string, DeadClassLoadCounts>& get_dead_class_list();
   const HalfnosisBlockList& get_halfnosis_block_list();
 
   void clear_dead_class_list() {
     m_dead_class_list_attempted = false;
     m_dead_classes.clear();
+    m_dead_class_name_rows.clear();
+    m_dead_class_stable_rows.clear();
+    m_dead_classes_materialized = false;
   }
 
   method_profiles::MethodProfiles& get_method_profiles() {
@@ -263,19 +331,13 @@ struct ConfigFiles {
 
   const api::AndroidSDK& get_android_sdk_api(int32_t min_sdk_api);
 
-  UnorderedMap<DexType*, size_t>& get_cls_interdex_groups() {
-    if (m_cls_to_interdex_group.empty()) {
-      build_cls_interdex_groups();
-    }
-    return m_cls_to_interdex_group;
-  }
+  // The InterDex group of each betamap class, by type: the group of the first
+  // name `get_coldstart_classes` gives it. With stable-name rows in the
+  // betamap, built again after a merge or a rename, since a stable-name row
+  // then gives the class's current name.
+  UnorderedMap<DexType*, size_t>& get_cls_interdex_groups();
 
-  size_t get_num_interdex_groups() {
-    if (m_cls_to_interdex_group.empty()) {
-      build_cls_interdex_groups();
-    }
-    return m_num_interdex_groups;
-  }
+  size_t get_num_interdex_groups();
 
   bool get_recognize_coldstart_pct_marker() const {
     return m_recognize_coldstart_pct_marker;
@@ -292,12 +354,13 @@ struct ConfigFiles {
   /**
    * Computes the stable names of `scope`'s compiler-numbered classes
    * (StableClassKey.h) when key-file emission is enabled for this run, or when
-   * a config string value or class-frequency file line contains a stable-name
-   * suffix pattern. The scan does not validate a row. Call once on freshly
-   * decoded input, before building a control-flow graph. Converting the graph
-   * back to an instruction list can change the instruction numbers used for
-   * branch targets in a stable name. `redex-all` therefore calls this after
-   * loading the dexes and before reachability analysis.
+   * a config string value or the text of a list file this class reads contains
+   * a stable-name suffix pattern (`lists_contain_stable_names`). The scan does
+   * not validate a row. Call once on freshly decoded input, before building a
+   * control-flow graph. Converting the graph back to an instruction list can
+   * change the instruction numbers used for branch targets in a stable name.
+   * `redex-all` therefore calls this after loading the dexes and before
+   * reachability analysis.
    */
   void compute_stable_names(const Scope& scope);
 
@@ -336,28 +399,53 @@ struct ConfigFiles {
   bool emit_outgoing_hashes() const;
 
   /*
-   * Stable-name rows. A list this class reads (the class frequencies) may name
-   * compiler-numbered classes by stable name (`Lcom/x/Feed#...;`, in each
-   * list's own form) as well as by name. Each list's stable-name rows are
-   * resolved on its first read, by `stable_class_key::resolve` against the
-   * names `compute_stable_names` computed on the input, before any ProGuard
-   * translation of the list's rows. A resolved row stands for its matched
-   * classes (all exact twins, each merged class through its merger); an
-   * unresolved row is dropped and counted. In the frequency file, a row is a
-   * stable-name row exactly when its class field parses as a stable name
+   * Stable-name rows. Some lists this class reads (the betamap, class lists,
+   * class frequencies, the dead-class list and the Halfnosis blocklist) and the
+   * preprocessed baseline profiles may name compiler-numbered classes by stable
+   * name (`Lcom/x/Feed#...;`, in each list's own form) as well as by name. Each
+   * list's stable-name rows are resolved on its first read, by
+   * `stable_class_key::resolve` against the names `compute_stable_names`
+   * computed on the input, before any ProGuard translation of the list's rows.
+   * A resolved row stands for its matched classes (all exact twins, in name
+   * order; each merged class through its merger) at the row's position, as if
+   * the list named them there; an unresolved row is dropped and counted. Row
+   * recognition depends on the reader. In the betamap, the frequency file, a
+   * named class list and the dead-class list, a row is a stable-name row
+   * exactly when the whole row (in the frequency file and the dead-class list,
+   * its class field) parses as a stable name
    * (`is_stable_name_row`); any other row, including one that merely contains
-   * the suffix pattern, is a class name. `compute_stable_names` builds the
-   * input index under the conditions documented on that function. The
-   * preliminary suffix scan requests computation; it does not validate a row.
+   * the suffix pattern, keeps its meaning. In a preprocessed baseline profile,
+   * only a complete stable-name descriptor goes to the resolver; a
+   * suffix-pattern hit alone can trigger name computation. For the Halfnosis
+   * blocklist, only a whole stable name uses exact lookup. A line that merely
+   * contains the suffix pattern remains a literal prefix; the preliminary file
+   * scan can still request name computation.
+   * `compute_stable_names` builds the input index under the conditions
+   * documented on that function. The preliminary suffix scan requests
+   * computation; it does not validate a row.
    */
   std::map<std::string, stable_class_key::Resolution> resolve_stable_names(
       const std::string& list,
       const std::vector<std::string>& rows,
       stable_class_key::ResolveMode mode) const;
 
-  // The class `cls` became: its merger, if a pass merged it, else its own
-  // type.
+  // Returns `entries` of the list `list` with each stable-name entry replaced
+  // in place by the current names of the classes it matches; one that matches
+  // nothing adds none.
+  std::vector<std::string> expand_stable_names(
+      const std::string& list, std::vector<std::string> entries) const;
+
+  // As `expand_stable_names` for one list split into `parts`: resolves all
+  // rows together as one list, then returns each part with every class its
+  // own rows name, including classes other parts also name.
+  std::vector<std::vector<std::string>> expand_stable_names_in_parts(
+      const std::string& list,
+      const std::vector<std::vector<std::string>>& parts) const;
+
+  // The class `cls` became: its merger, if a pass merged it, else its own type
+  // (`current_type`), and that type's internal name (`current_name`).
   static const DexType* current_type(const DexClass* cls);
+  static std::string current_name(const DexClass* cls);
 
   // Returns the counts recorded since the last call. PassManager calls it after
   // each pass's evaluation and run, so counts go to the pass during which the
@@ -388,6 +476,36 @@ struct ConfigFiles {
   bool normal_primary_dex() const;
 
  private:
+  // A literal row keeps its text. A stable-name row also keeps the input
+  // classes it matched, so a later read can use their new names or merge
+  // survivors without matching the original row again.
+  struct ListRow {
+    std::string name;
+    std::vector<const DexClass*> classes;
+    bool stable{false};
+  };
+  struct ResolvedList {
+    std::vector<ListRow> rows;
+    bool has_stable{false};
+    bool materialized{false};
+    uint64_t naming_epoch{0};
+    std::vector<std::string> names;
+    static ResolvedList of_names(std::vector<std::string> names);
+  };
+  // The names of `list` now, row by row: a name row as written, a stable-name
+  // row as the current names of its classes, each once per row. A class that
+  // two rows name appears twice, as with two name rows. Recomputed only after a
+  // merge or a rename.
+  const std::vector<std::string>& current_names(ResolvedList& list) const;
+  // Appends the names of `rows` to `out` as `current_names` states.
+  static void append_current_names(std::span<const ListRow> rows,
+                                   std::vector<std::string>& out);
+  // `find_coldstart_marker` over `rows`: the marker's position in the names
+  // `current_names` gives for them.
+  static std::optional<size_t> find_marker(std::span<const ListRow> rows,
+                                           const std::string& marker);
+  ResolvedList resolve_list(const std::string& list,
+                            std::vector<std::string> entries) const;
   struct ResolvedFrequencies {
     UnorderedMap<const DexString*, std::vector<uint8_t>> named;
     std::vector<std::pair<std::vector<const DexClass*>, std::vector<uint8_t>>>
@@ -402,17 +520,17 @@ struct ConfigFiles {
   std::unique_ptr<GlobalConfig> m_global_config;
 
   std::vector<std::string> load_coldstart_methods();
-  std::vector<std::string> load_coldstart_classes();
+  ResolvedList load_coldstart_classes();
   ResolvedFrequencies load_class_frequencies();
-  UnorderedMap<std::string, std::vector<std::string>> load_class_lists();
+  UnorderedMap<std::string, ResolvedList> load_class_lists();
   void ensure_agg_method_stats_loaded();
   void ensure_secondary_method_stats_loaded() const;
   void build_dead_class_list();
   void build_halfnosis_block_list();
-  bool lists_contain_stable_names();
+  bool lists_contain_stable_names(const Scope& scope);
 
   bool is_relocated_class(std::string_view name) const;
-  void remove_relocated_part(std::string_view* name);
+  // Builds `m_cls_to_interdex_group` unless it is current.
   void build_cls_interdex_groups();
 
   // For testing.
@@ -430,18 +548,28 @@ struct ConfigFiles {
   std::string m_preprocessed_baseline_profile_directory;
   std::vector<std::string> m_interactions;
   std::optional<ResolvedFrequencies> m_class_frequencies;
-  std::vector<std::string> m_coldstart_classes;
+  std::optional<ResolvedList> m_coldstart;
   std::vector<std::string> m_coldstart_methods;
   std::mutex m_coldstart_methods_mutex;
   bool m_coldstart_methods_loaded{false};
   std::vector<std::string> m_extra_baseline_profile_classes;
   HalfnosisBlockList m_halfnosis_block_list;
+  UnorderedMap<std::string, ResolvedList> m_class_list_rows;
   UnorderedMap<std::string, std::vector<std::string>> m_class_lists;
   bool m_dead_class_list_attempted{false};
   bool m_halfnosis_block_list_attempted{false};
   std::string m_printseeds; // Filename to dump computed seeds.
   mutable std::unique_ptr<method_profiles::MethodProfiles> m_method_profiles;
   UnorderedMap<std::string, DeadClassLoadCounts> m_dead_classes;
+  // The dead-class list's rows as read: name rows keyed by name, stable-name
+  // rows with the input classes they resolved to. `m_dead_classes` is built
+  // from them, and built again after a rename or merge when there are
+  // stable-name rows.
+  UnorderedMap<std::string, DeadClassLoadCounts> m_dead_class_name_rows;
+  std::vector<std::pair<std::vector<const DexClass*>, DeadClassLoadCounts>>
+      m_dead_class_stable_rows;
+  bool m_dead_classes_materialized{false};
+  uint64_t m_dead_classes_naming_epoch{0};
   UnorderedMap<const DexClass*, stable_class_key::StableName> m_stable_names;
   UnorderedSet<const DexClass*> m_stable_name_input_classes;
   bool m_stable_names_computed{false};
@@ -476,6 +604,7 @@ struct ConfigFiles {
   // 0 when no interdex grouping.
   size_t m_num_interdex_groups = 0;
   UnorderedMap<DexType*, size_t> m_cls_to_interdex_group;
+  uint64_t m_interdex_groups_naming_epoch{0};
 
   bool m_recognize_coldstart_pct_marker{false};
 

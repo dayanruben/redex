@@ -27,6 +27,7 @@ COMMON_INCLUDES = \
 	-I$(top_srcdir)/opt/class-merging \
 	-I$(top_srcdir)/opt/class-reordering \
 	-I$(top_srcdir)/opt/clinit-batching \
+	-I$(top_srcdir)/opt/clinit-outliner \
 	-I$(top_srcdir)/opt/constant-propagation \
 	-I$(top_srcdir)/opt/copy-propagation \
 	-I$(top_srcdir)/opt/cse \
@@ -114,6 +115,7 @@ COMMON_INCLUDES = \
 	-I$(top_srcdir)/opt/vertical_merging \
 	-I$(top_srcdir)/opt/virtual_merging \
 	-I$(top_srcdir)/opt/virtual_scope \
+	-I$(top_srcdir)/opt/wrapped-primitives \
 	-I$(top_srcdir)/service/api-levels \
 	-I$(top_srcdir)/service/atomic-field-updaters \
 	-I$(top_srcdir)/service/branch-prefix-hoisting \

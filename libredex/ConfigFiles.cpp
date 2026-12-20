@@ -7,6 +7,7 @@
 
 #include "ConfigFiles.h"
 
+#include <array>
 #include <boost/algorithm/string.hpp>
 #include <boost/filesystem.hpp>
 #include <fstream>
@@ -18,6 +19,7 @@
 #include "BaselineProfileConfig.h"
 #include "ClassUtil.h"
 #include "Debug.h"
+#include "DexAnnotation.h"
 #include "DexClass.h"
 #include "DexUtil.h"
 #include "FrameworkApi.h"
@@ -30,6 +32,11 @@
 #include "Trace.h"
 
 using namespace std::string_literals;
+
+std::string ConfigFiles::named_class(const std::string& name) {
+  const auto* type = DexType::get_type(name);
+  return type == nullptr ? name : type->str_copy();
+}
 
 namespace {
 
@@ -59,6 +66,58 @@ bool json_contains_stable_name(const Json::Value& value) {
     }
   }
   return false;
+}
+
+Json::Value read_class_lists_json(const std::string& path) {
+  std::ifstream input(path);
+  Json::Reader reader;
+  Json::Value root;
+  bool parsing_succeeded = reader.parse(input, root);
+  always_assert_log(parsing_succeeded,
+                    "Failed to parse class list json from file: %s\n%s",
+                    path.c_str(), reader.getFormattedErrorMessages().c_str());
+  return root;
+}
+
+// Look for a stable-name suffix pattern in decoded JSON string values. Return
+// false if the file cannot be read or parsed; the class-list reader reports
+// that error if a pass actually requests the lists.
+bool json_file_contains_stable_name(const std::string& path) {
+  if (path.empty()) {
+    return false;
+  }
+  std::ifstream input(path);
+  Json::Reader reader;
+  Json::Value root;
+  return reader.parse(input, root) && json_contains_stable_name(root);
+}
+
+// Take the maximum of each load count and the minimum last-modified count.
+// Prefer the more recent known edit age. With change-time checks enabled,
+// a nonpositive age makes the selector use the count instead. If either
+// row has a nonpositive age and a count below 1, keep the combined age at
+// 0 so that row's protection is not lost.
+ConfigFiles::DeadClassLoadCounts more_alive(
+    const ConfigFiles::DeadClassLoadCounts& a,
+    const ConfigFiles::DeadClassLoadCounts& b) {
+  ConfigFiles::DeadClassLoadCounts out;
+  out.sampled = std::max(a.sampled, b.sampled);
+  out.unsampled = std::max(a.unsampled, b.unsampled);
+  out.beta_unsampled = std::max(a.beta_unsampled, b.beta_unsampled);
+  out.last_modified_count =
+      std::min(a.last_modified_count, b.last_modified_count);
+  auto sa = a.seconds_since_last_modified;
+  auto sb = b.seconds_since_last_modified;
+  auto protected_by_count = [](const ConfigFiles::DeadClassLoadCounts& c) {
+    return c.seconds_since_last_modified <= 0 && c.last_modified_count < 1;
+  };
+  if (protected_by_count(a) || protected_by_count(b)) {
+    out.seconds_since_last_modified = 0;
+  } else {
+    out.seconds_since_last_modified =
+        (sa > 0 && sb > 0) ? std::min(sa, sb) : std::max(sa, sb);
+  }
+  return out;
 }
 
 bool file_contains_stable_name(const std::string& path) {
@@ -437,15 +496,16 @@ const std::vector<std::string>& ConfigFiles::get_interactions() {
  * Read an interdex list file and return as a vector of appropriately-formatted
  * classname strings.
  */
-std::vector<std::string> ConfigFiles::load_coldstart_classes() {
+ConfigFiles::ResolvedList ConfigFiles::load_coldstart_classes() {
   if (m_coldstart_class_filename.empty()) {
-    return {};
+    return ResolvedList::of_names({});
   }
 
   static constexpr std::string_view kClassTail = ".class";
   static constexpr size_t lentail = kClassTail.size();
 
-  std::vector<std::string> coldstart_classes;
+  ResolvedList result;
+  auto& coldstart_classes = result.rows;
 
   std::ifstream input(m_coldstart_class_filename);
   if (!input) {
@@ -515,6 +575,8 @@ std::vector<std::string> ConfigFiles::load_coldstart_classes() {
     TRACE(CF, 1, "coldstart class: non-anon %zu", non_anon_classes.size());
   }
 
+  std::vector<std::string> specs;
+  std::vector<std::string> stable_rows;
   std::string clzname;
   while (input >> clzname) {
     auto [valid_class_spec, pos_tail] = validate_class_spec(clzname);
@@ -524,22 +586,49 @@ std::vector<std::string> ConfigFiles::load_coldstart_classes() {
                                m_coldstart_class_filename +
                                " in interdex file " + clzname);
     }
-
     clzname.replace(pos_tail, lentail, ";");
-    clzname = m_proguard_map->translate_class("L" + clzname);
-    coldstart_classes.emplace_back(clzname);
+    clzname.insert(0, 1, 'L');
+    // A row is a stable-name row exactly when `is_stable_name_row` accepts
+    // it; any other row, including one that merely looks like a stable name,
+    // names a class.
+    if (is_stable_name_row(clzname)) {
+      stable_rows.push_back(clzname);
+    }
+    specs.push_back(std::move(clzname));
+  }
+  std::map<std::string, stable_class_key::Resolution> resolutions;
+  if (!stable_rows.empty()) {
+    resolutions = resolve_stable_names(
+        "betamap", stable_rows, stable_class_key::ResolveMode::ALL_STEPS);
+  }
 
-    if (add_method_profiles_symbols) {
-      // Dedup anonymous classes
-      auto* type = DexType::get_type(clzname);
-      if (type == nullptr) {
-        continue;
-      } else if (coldstart_20pct_classes.count(type) != 0u) {
+  // Dedup anonymous classes
+  auto dedup = [&](const std::string& name) {
+    if (!add_method_profiles_symbols) {
+      return;
+    }
+    auto* type = DexType::get_type(name);
+    if (type != nullptr) {
+      if (coldstart_20pct_classes.count(type) != 0u) {
         coldstart_20pct_classes.erase(type);
       } else if (coldstart_1pct_classes.count(type) != 0u) {
         coldstart_1pct_classes.erase(type);
       }
     }
+  };
+  for (auto& spec : specs) {
+    if (!is_stable_name_row(spec)) {
+      auto name = m_proguard_map->translate_class(spec);
+      dedup(name);
+      coldstart_classes.push_back({std::move(name), {}, false});
+      continue;
+    }
+    const auto& classes = resolutions.at(spec).classes;
+    for (const auto* cls : classes) {
+      dedup(current_name(cls));
+    }
+    coldstart_classes.push_back({std::move(spec), classes, true});
+    result.has_stable = true;
   }
 
   if (add_method_profiles_symbols) {
@@ -565,32 +654,36 @@ std::vector<std::string> ConfigFiles::load_coldstart_classes() {
       }
     }
 
-    std::vector<std::string> coldstart_classes_with_method_profile_symbols;
+    std::vector<ListRow> coldstart_classes_with_method_profile_symbols;
     coldstart_classes_with_method_profile_symbols.reserve(
         coldstart_classes.size() + coldstart_20pct_classes.size() +
         coldstart_1pct_classes.size());
 
-    for (auto& cls_name : coldstart_classes) {
-      if (cls_name.find(COLD_START_20PCT_END) != std::string::npos) {
+    for (auto& row : coldstart_classes) {
+      const auto& cls_name = row.name;
+      if (!row.stable &&
+          cls_name.find(COLD_START_20PCT_END) != std::string::npos) {
         for (const auto* type : coldstart_20pct_classes) {
-          coldstart_classes_with_method_profile_symbols.emplace_back(
-              type->str_copy());
+          coldstart_classes_with_method_profile_symbols.push_back(
+              {type->str_copy(), {}, false});
         }
-      } else if (cls_name.find(COLD_START_1PCT_END) != std::string::npos) {
+      } else if (!row.stable &&
+                 cls_name.find(COLD_START_1PCT_END) != std::string::npos) {
         for (const auto* type : coldstart_1pct_classes) {
-          coldstart_classes_with_method_profile_symbols.emplace_back(
-              type->str_copy());
+          coldstart_classes_with_method_profile_symbols.push_back(
+              {type->str_copy(), {}, false});
         }
       }
 
-      coldstart_classes_with_method_profile_symbols.emplace_back(cls_name);
+      coldstart_classes_with_method_profile_symbols.push_back(std::move(row));
     }
 
     // Finally swap the coldstart_classes.
-    coldstart_classes = coldstart_classes_with_method_profile_symbols;
+    coldstart_classes =
+        std::move(coldstart_classes_with_method_profile_symbols);
   }
 
-  return coldstart_classes;
+  return result;
 }
 
 /**
@@ -626,9 +719,9 @@ std::string ConfigFiles::get_preprocessed_baseline_profile_file(
 /**
  * Read a map of {list_name : class_list} from json
  */
-UnorderedMap<std::string, std::vector<std::string>>
+UnorderedMap<std::string, ConfigFiles::ResolvedList>
 ConfigFiles::load_class_lists() {
-  UnorderedMap<std::string, std::vector<std::string>> lists;
+  UnorderedMap<std::string, ResolvedList> lists;
   std::string class_lists_filename;
   this->m_json.get("class_lists", "", class_lists_filename);
 
@@ -636,25 +729,36 @@ ConfigFiles::load_class_lists() {
     return lists;
   }
 
-  std::ifstream input(class_lists_filename);
-  Json::Reader reader;
-  Json::Value root;
-  bool parsing_succeeded = reader.parse(input, root);
-  always_assert_log(
-      parsing_succeeded, "Failed to parse class list json from file: %s\n%s",
-      class_lists_filename.c_str(), reader.getFormattedErrorMessages().c_str());
-
+  // `secondary_dex_head.list` is the betamap's rows as they are when the lists
+  // are loaded; a list of that name in the file is ignored. Its stable-name
+  // rows follow later merges and renames, but a later
+  // `update_coldstart_classes` does not replace it. Without a class-lists file
+  // there is no such list.
+  static constexpr const char* BETAMAP_LIST = "secondary_dex_head.list";
+  auto root = read_class_lists_json(class_lists_filename);
   for (Json::ValueIterator it = root.begin(); it != root.end(); ++it) {
-    std::vector<std::string> class_list;
+    auto list_name = it.key().asString();
+    if (list_name == BETAMAP_LIST) {
+      continue;
+    }
+    std::vector<std::string> entries;
     Json::Value current_list = *it;
     for (Json::ValueIterator list_it = current_list.begin();
          list_it != current_list.end();
          ++list_it) {
-      lists[it.key().asString()].push_back((*list_it).asString());
+      entries.push_back((*list_it).asString());
     }
+    // Treat an empty list in the file as absent, like a list the file does not
+    // name.
+    if (entries.empty()) {
+      continue;
+    }
+    lists[list_name] =
+        resolve_list("class_lists." + list_name, std::move(entries));
   }
 
-  lists["secondary_dex_head.list"] = get_coldstart_classes();
+  get_coldstart_classes();
+  lists[BETAMAP_LIST] = *m_coldstart;
 
   return lists;
 }
@@ -674,20 +778,13 @@ bool ConfigFiles::is_relocated_class(std::string_view name) const {
   return name.ends_with(CLASS_SPLITTING_RELOCATED_SUFFIX);
 }
 
-void ConfigFiles::remove_relocated_part(std::string_view* name) {
-  always_assert(name != nullptr);
-  if (name->length() < CLASS_SPLITTING_RELOCATED_SUFFIX_LEN) {
-    return;
-  }
-  name->remove_suffix(CLASS_SPLITTING_RELOCATED_SUFFIX_LEN);
-}
-
 void ConfigFiles::build_dead_class_list() {
   if (!m_dead_class_list_attempted) {
     m_dead_class_list_attempted = true;
     std::string dead_class_list_filename;
     this->m_json.get("dead_class_list", "", dead_class_list_filename);
     if (!dead_class_list_filename.empty()) {
+      std::vector<std::pair<std::string, DeadClassLoadCounts>> stable_rows;
       std::ifstream input(dead_class_list_filename);
       if (!input) {
         fprintf(stderr,
@@ -714,9 +811,13 @@ void ConfigFiles::build_dead_class_list() {
           from_chars(splitter.get(), columns[i]);
         }
 
-        bool is_relocated = is_relocated_class(classname);
-        if (is_relocated) {
-          remove_relocated_part(&classname);
+        // Skip a row whose class field ends in `$relocated`, the suffix class
+        // splitting gives the classes it creates; a stable name with that
+        // suffix appended is skipped too. A stable name itself ends in its 86
+        // characters, so the stable-name row of an input class such as
+        // `Outer$1$relocated` is still used.
+        if (is_relocated_class(classname)) {
+          continue;
         }
         std::string converted;
         converted.reserve(classname.size() + 2);
@@ -724,13 +825,84 @@ void ConfigFiles::build_dead_class_list() {
         converted.append(classname);
         converted.append(1, ';');
         std::replace(converted.begin(), converted.end(), '.', '/');
-        if (!is_relocated) {
-          auto translated = m_proguard_map->translate_class(converted);
-          m_dead_classes.emplace(std::move(translated), load_counts);
+        // A row is a stable-name row exactly when `is_stable_name_row` accepts
+        // its whole class field in this form; any other row, including one
+        // that merely looks like a stable name, names a class.
+        if (is_stable_name_row(converted)) {
+          stable_rows.emplace_back(std::move(converted), load_counts);
+          continue;
+        }
+        // Key by the class's current name, which an earlier name of a renamed
+        // class also finds (`named_class`).
+        auto translated = m_proguard_map->translate_class(converted);
+        auto [entry, inserted] = m_dead_class_name_rows.emplace(
+            named_class(translated), load_counts);
+        // Two rows of one class, by the same name or by an earlier and the
+        // current name: combine them field by field (`more_alive`).
+        if (!inserted) {
+          entry->second = more_alive(entry->second, load_counts);
+        }
+      }
+      if (!stable_rows.empty()) {
+        std::vector<std::string> rows;
+        rows.reserve(stable_rows.size());
+        for (const auto& [row, _] : stable_rows) {
+          rows.push_back(row);
+        }
+        auto resolutions = resolve_stable_names(
+            "dead_class_list", rows, stable_class_key::ResolveMode::EXACT_ONLY);
+        for (auto& [row, load_counts] : stable_rows) {
+          m_dead_class_stable_rows.emplace_back(resolutions.at(row).classes,
+                                                load_counts);
         }
       }
     }
   }
+  // Build entries from the saved rows under current names. If the file has
+  // stable-name rows, refresh on the next lookup after a rename or recorded
+  // merge; do not reread the file or resolve its stable names again.
+  auto epoch = stable_class_key::naming_epoch();
+  if (m_dead_classes_materialized && (m_dead_class_stable_rows.empty() ||
+                                      m_dead_classes_naming_epoch == epoch)) {
+    return;
+  }
+  // Key each name row by its class's current name (`named_class`), so that a
+  // class renamed since the read keeps one entry.
+  m_dead_classes.clear();
+  for (const auto& [name, counts] : UnorderedIterable(m_dead_class_name_rows)) {
+    auto [entry, inserted] = m_dead_classes.emplace(named_class(name), counts);
+    if (!inserted) {
+      entry->second = more_alive(entry->second, counts);
+    }
+  }
+  // A low count for the wrong class could move frequently used code out of
+  // the startup dexes. Update existing entries for exact matches and their
+  // recorded survivors with `more_alive`. Create a new entry only for one
+  // exact match with no recorded merge in either direction. Per-entry load
+  // counts cannot fall, but percentage rankings can still change.
+  for (const auto& [classes, load_counts] : m_dead_class_stable_rows) {
+    bool has_entry = false;
+    for (const auto* cls : classes) {
+      const std::array<const DexType*, 2> types{
+          cls->get_type(), stable_class_key::merger_of(cls)};
+      for (const auto* type : types) {
+        auto entry = type == nullptr ? m_dead_classes.end()
+                                     : m_dead_classes.find(type->str_copy());
+        if (entry != m_dead_classes.end()) {
+          entry->second = more_alive(entry->second, load_counts);
+          has_entry = true;
+        }
+      }
+    }
+    if (has_entry || classes.size() != 1 ||
+        stable_class_key::merger_of(classes[0]) != nullptr ||
+        !stable_class_key::merged_members(classes[0]->get_type()).empty()) {
+      continue;
+    }
+    m_dead_classes.emplace(classes[0]->get_name()->str_copy(), load_counts);
+  }
+  m_dead_classes_materialized = true;
+  m_dead_classes_naming_epoch = epoch;
 }
 
 void ConfigFiles::build_halfnosis_block_list() {
@@ -739,6 +911,7 @@ void ConfigFiles::build_halfnosis_block_list() {
     std::string halfnosis_block_list_filename;
     this->m_json.get("halfnosis_block_list", "", halfnosis_block_list_filename);
     if (!halfnosis_block_list_filename.empty()) {
+      std::vector<std::string> stable_rows;
       std::ifstream input(halfnosis_block_list_filename);
       if (!input) {
         fprintf(stderr,
@@ -752,21 +925,44 @@ void ConfigFiles::build_halfnosis_block_list() {
                                 [](auto c) { return c > ' '; })
                        .base(),
                    line.end());
+        // A complete stable name uses exact lookup. Everything else is a
+        // literal prefix, including comment-looking text and the empty string.
+        if (is_stable_name_row(line)) {
+          stable_rows.push_back(stable_name_descriptor(line));
+          continue;
+        }
         m_halfnosis_block_list.prefixes.push_back(line);
+      }
+      if (!stable_rows.empty()) {
+        // When twins share the exact match, block them all rather than guess
+        // which one the entry means: blocking only keeps a class in place.
+        auto resolutions =
+            resolve_stable_names("halfnosis_block_list", stable_rows,
+                                 stable_class_key::ResolveMode::EXACT_ONLY);
+        for (const auto& [_, res] : resolutions) {
+          m_halfnosis_block_list.classes.insert(res.classes.begin(),
+                                                res.classes.end());
+        }
       }
     }
   }
 }
 
 bool HalfnosisBlockList::is_blocked(const DexClass* cls) const {
-  // Entries are source names: match the deobfuscated name, which survives
+  if (classes.contains(cls)) {
+    return true;
+  }
+  // Name entries are source names: match the deobfuscated name, which survives
   // renames, or the current name when there is none.
   if (is_blocked_by_prefix(show_deobfuscated(cls))) {
     return true;
   }
-  // Read merges at lookup time, so merges made after the list was read count.
+  // A class that absorbed a class blocked by either kind of entry is blocked
+  // too. Read merges at lookup time, so merges made after the list was read
+  // count.
   for (const auto* member : stable_class_key::merged_members(cls->get_type())) {
-    if (is_blocked_by_prefix(show_deobfuscated(member))) {
+    if (classes.contains(member) ||
+        is_blocked_by_prefix(show_deobfuscated(member))) {
       return true;
     }
   }
@@ -780,6 +976,20 @@ bool HalfnosisBlockList::is_blocked(const std::string& internal_name) const {
   const auto* named = type == nullptr ? nullptr : type_class(type);
   if (named != nullptr) {
     return is_blocked(named);
+  }
+  // This descriptor did not resolve to a class definition. It may still be
+  // the source descriptor of a blocked input class or its recorded survivor,
+  // for example when deobfuscated-name links are disabled. Check those
+  // descriptors before trying the ordinary dotted prefixes.
+  auto has_source_name = [&internal_name](const DexClass* cls) {
+    return cls != nullptr && show_deobfuscated(cls) == internal_name;
+  };
+  if (unordered_any_of(classes, [&](const DexClass* cls) {
+        const auto* merger = stable_class_key::merger_of(cls);
+        return has_source_name(cls) ||
+               (merger != nullptr && has_source_name(type_class(merger)));
+      })) {
+    return true;
   }
   return is_blocked_by_prefix(internal_name);
 }
@@ -989,9 +1199,44 @@ void ConfigFiles::parse_global_config() {
   m_global_config->parse_config(m_json);
 }
 
+void ConfigFiles::update_coldstart_classes(
+    std::vector<std::string> new_coldstart_classes) {
+  if (!m_coldstart || !m_coldstart->has_stable) {
+    m_coldstart = ResolvedList::of_names(std::move(new_coldstart_classes));
+    return;
+  }
+  // Key by the class's current name, so that an earlier name of a renamed class
+  // (`named_class`) also finds its stable-name row.
+  UnorderedMap<std::string, std::vector<const DexClass*>> classes_by_name;
+  for (const auto& row : m_coldstart->rows) {
+    for (const auto* cls : row.classes) {
+      auto& classes = classes_by_name[current_name(cls)];
+      if (std::find(classes.begin(), classes.end(), cls) == classes.end()) {
+        classes.push_back(cls);
+      }
+    }
+  }
+  ResolvedList updated;
+  updated.has_stable = true;
+  updated.rows.reserve(new_coldstart_classes.size());
+  for (auto& name : new_coldstart_classes) {
+    auto it = classes_by_name.find(named_class(name));
+    if (it == classes_by_name.end()) {
+      updated.rows.push_back({std::move(name), {}, false});
+    } else {
+      updated.rows.push_back({std::move(name), it->second, true});
+    }
+  }
+  m_coldstart = std::move(updated);
+}
+
 const DexType* ConfigFiles::current_type(const DexClass* cls) {
   const auto* merger = stable_class_key::merger_of(cls);
   return merger != nullptr ? merger : cls->get_type();
+}
+
+std::string ConfigFiles::current_name(const DexClass* cls) {
+  return current_type(cls)->str_copy();
 }
 
 std::map<std::string, stable_class_key::Resolution>
@@ -1039,10 +1284,204 @@ ConfigFiles::resolve_stable_names(const std::string& list,
   return resolutions;
 }
 
+ConfigFiles::ResolvedList ConfigFiles::ResolvedList::of_names(
+    std::vector<std::string> names) {
+  ResolvedList list;
+  list.rows.reserve(names.size());
+  for (const auto& name : names) {
+    list.rows.push_back({name, {}, false});
+  }
+  list.names = std::move(names);
+  list.materialized = true;
+  return list;
+}
+
+ConfigFiles::ResolvedList ConfigFiles::resolve_list(
+    const std::string& list, std::vector<std::string> entries) const {
+  std::vector<std::string> stable_rows;
+  for (const auto& entry : entries) {
+    if (is_stable_name_row(entry)) {
+      stable_rows.push_back(stable_name_descriptor(entry));
+    }
+  }
+  if (stable_rows.empty()) {
+    return ResolvedList::of_names(std::move(entries));
+  }
+  auto resolutions = resolve_stable_names(
+      list, stable_rows, stable_class_key::ResolveMode::ALL_STEPS);
+  ResolvedList out;
+  out.has_stable = true;
+  out.rows.reserve(entries.size());
+  for (auto& entry : entries) {
+    if (!is_stable_name_row(entry)) {
+      out.rows.push_back({std::move(entry), {}, false});
+      continue;
+    }
+    const auto& classes = resolutions.at(stable_name_descriptor(entry)).classes;
+    out.rows.push_back({std::move(entry), classes, true});
+  }
+  return out;
+}
+
+void ConfigFiles::append_current_names(std::span<const ListRow> rows,
+                                       std::vector<std::string>& out) {
+  for (const auto& row : rows) {
+    if (!row.stable) {
+      out.push_back(row.name);
+      continue;
+    }
+    // Each class's current name once per row: classes merged into one class
+    // give one name. Another row may give it again.
+    auto first = out.size();
+    for (const auto* cls : row.classes) {
+      auto name = current_name(cls);
+      if (std::find(out.begin() + static_cast<std::ptrdiff_t>(first), out.end(),
+                    name) == out.end()) {
+        out.push_back(std::move(name));
+      }
+    }
+  }
+}
+
+std::optional<size_t> ConfigFiles::find_marker(std::span<const ListRow> rows,
+                                               const std::string& marker) {
+  const auto* type = DexType::get_type(marker);
+  auto named = named_class(marker);
+  auto is_marker = [&](const DexClass* cls) {
+    return (type != nullptr && cls->get_type() == type) ||
+           (!marker.empty() && cls->get_deobfuscated_name_or_empty() == marker);
+  };
+  std::vector<std::string> names;
+  for (const auto& row : rows) {
+    auto start = names.size();
+    append_current_names(std::span(&row, 1), names);
+    if (!row.stable) {
+      if (named_class(row.name) == named) {
+        return start;
+      }
+      continue;
+    }
+    // The marker class's position among the row's names: in the row
+    // `[Feed$1, Feed$2]`, a marker for `Feed$2` is at the second name.
+    for (const auto* cls : row.classes) {
+      if (is_marker(cls)) {
+        auto it = std::find(names.begin() + static_cast<std::ptrdiff_t>(start),
+                            names.end(), current_name(cls));
+        return static_cast<size_t>(it - names.begin());
+      }
+    }
+  }
+  // No row has the marker's class among its input classes, as when that class
+  // absorbed the classes of a stable-name row: find its first current name.
+  auto it = std::find_if(names.begin(), names.end(), [&](const std::string& n) {
+    return named_class(n) == named;
+  });
+  if (it != names.end()) {
+    return static_cast<size_t>(it - names.begin());
+  }
+  return std::nullopt;
+}
+
+std::optional<size_t> ConfigFiles::find_coldstart_marker(
+    const std::string& marker) {
+  get_coldstart_classes();
+  return find_marker(m_coldstart->rows, marker);
+}
+
+const std::vector<std::string>& ConfigFiles::current_names(
+    ResolvedList& list) const {
+  if (!list.has_stable) {
+    if (!list.materialized) {
+      list.names.clear();
+      for (const auto& row : list.rows) {
+        list.names.push_back(row.name);
+      }
+      list.materialized = true;
+    }
+    return list.names;
+  }
+  auto epoch = stable_class_key::naming_epoch();
+  if (list.materialized && list.naming_epoch == epoch) {
+    return list.names;
+  }
+  list.names.clear();
+  append_current_names(list.rows, list.names);
+  list.materialized = true;
+  list.naming_epoch = epoch;
+  return list.names;
+}
+
+std::vector<std::string> ConfigFiles::expand_stable_names(
+    const std::string& list, std::vector<std::string> entries) const {
+  auto resolved = resolve_list(list, std::move(entries));
+  return current_names(resolved);
+}
+
+std::vector<std::vector<std::string>> ConfigFiles::expand_stable_names_in_parts(
+    const std::string& list,
+    const std::vector<std::vector<std::string>>& parts) const {
+  std::vector<std::string> entries;
+  for (const auto& part : parts) {
+    entries.insert(entries.end(), part.begin(), part.end());
+  }
+  auto resolved = resolve_list(list, std::move(entries));
+  if (!resolved.has_stable) {
+    return parts;
+  }
+  std::vector<std::vector<std::string>> out;
+  out.reserve(parts.size());
+  std::span<const ListRow> rows(resolved.rows);
+  for (const auto& part : parts) {
+    out.emplace_back();
+    append_current_names(rows.first(part.size()), out.back());
+    rows = rows.subspan(part.size());
+  }
+  return out;
+}
+
+void ConfigFiles::ensure_class_lists_loaded() {
+  if (!m_load_class_lists_attempted) {
+    m_load_class_lists_attempted = true;
+    m_class_list_rows = load_class_lists();
+  }
+  for (auto& [name, list] : UnorderedIterable(m_class_list_rows)) {
+    bool current = list.materialized &&
+                   (!list.has_stable ||
+                    list.naming_epoch == stable_class_key::naming_epoch());
+    if (!current || m_class_lists.count(name) == 0) {
+      m_class_lists[name] = current_names(list);
+    }
+  }
+}
+
+std::vector<std::string> ConfigFiles::get_class_list_patterns(
+    const std::string& name) {
+  ensure_class_lists_loaded();
+  std::vector<std::string> patterns;
+  for (const auto& row : m_class_list_rows.at(name).rows) {
+    if (!row.stable) {
+      patterns.push_back(row.name);
+    }
+  }
+  return patterns;
+}
+
 bool ConfigFiles::is_stable_name_row(std::string_view row) {
   return stable_class_key::StableName::parse_descriptor(
              stable_name_descriptor(row))
       .has_value();
+}
+
+UnorderedSet<const DexType*> ConfigFiles::get_class_list_stable_row_types(
+    const std::string& name) {
+  ensure_class_lists_loaded();
+  UnorderedSet<const DexType*> types;
+  for (const auto& row : m_class_list_rows.at(name).rows) {
+    for (const auto* cls : row.classes) {
+      types.insert(current_type(cls));
+    }
+  }
+  return types;
 }
 
 std::vector<std::pair<std::string, stable_class_key::ResolutionCounts>>
@@ -1056,15 +1495,66 @@ ConfigFiles::take_unreported_stable_name_counts() const {
   return out;
 }
 
-bool ConfigFiles::lists_contain_stable_names() {
+bool ConfigFiles::lists_contain_stable_names(const Scope& scope) {
   // Lists inline in the config.
   if (json_contains_stable_name(m_json.unwrap())) {
     return true;
   }
-  if (file_contains_stable_name(m_class_frequency_filename)) {
+  std::string dead_class_list;
+  std::string halfnosis_block_list;
+  m_json.get("dead_class_list", "", dead_class_list);
+  m_json.get("halfnosis_block_list", "", halfnosis_block_list);
+  if (file_contains_stable_name(m_coldstart_class_filename) ||
+      file_contains_stable_name(m_class_frequency_filename) ||
+      file_contains_stable_name(dead_class_list) ||
+      file_contains_stable_name(halfnosis_block_list)) {
     return true;
   }
-  return false;
+  // Scan the class lists' strings as JSON decodes them, as their reader sees
+  // them: a `#` may be written `\u0023`.
+  std::string class_lists;
+  m_json.get("class_lists", "", class_lists);
+  if (json_file_contains_stable_name(class_lists)) {
+    return true;
+  }
+  if (!m_preprocessed_baseline_profile_directory.empty()) {
+    // Scan every preprocessed profile a reader loads. The manual profile needs
+    // its own check: it is loaded too, but it is not one of
+    // `get_baseline_profile_configs()`.
+    if (file_contains_stable_name(
+            get_preprocessed_baseline_profile_file("manual"))) {
+      return true;
+    }
+    if (unordered_any_of(get_baseline_profile_configs(), [this](const auto& p) {
+          return file_contains_stable_name(
+              get_preprocessed_baseline_profile_file(p.first));
+        })) {
+      return true;
+    }
+  }
+  // Lists a pass reads from annotations: scan every string in a class's or
+  // method's annotations, whatever the annotation type.
+  std::vector<const DexString*> strings;
+  auto contains = [&strings](const DexAnnotationSet* annos) {
+    if (annos == nullptr) {
+      return false;
+    }
+    strings.clear();
+    annos->gather_strings(strings);
+    return std::any_of(strings.begin(), strings.end(), [](const auto* str) {
+      return stable_class_key::text_contains_stable_name(str->str());
+    });
+  };
+  auto method_contains = [&contains](const DexMethod* m) {
+    return contains(m->get_anno_set());
+  };
+  return std::any_of(scope.begin(), scope.end(), [&](const DexClass* cls) {
+    return contains(cls->get_anno_set()) ||
+           std::any_of(cls->get_dmethods().begin(), cls->get_dmethods().end(),
+                       method_contains) ||
+           std::any_of(cls->get_vmethods().begin(), cls->get_vmethods().end(),
+                       method_contains);
+  });
 }
 
 void ConfigFiles::load(const Scope& scope, Architecture architecture) {
@@ -1075,7 +1565,7 @@ void ConfigFiles::load(const Scope& scope, Architecture architecture) {
 }
 
 void ConfigFiles::compute_stable_names(const Scope& scope) {
-  if (emit_stable_class_keys() || lists_contain_stable_names()) {
+  if (emit_stable_class_keys() || lists_contain_stable_names(scope)) {
     Timer t("Computing stable names");
     UnorderedMap<const DexClass*, uint32_t> sketch_items;
     m_stable_names = stable_class_key::compute_all(scope, &sketch_items);
@@ -1177,11 +1667,35 @@ void ConfigFiles::set_outdir(const std::string& new_outdir) {
 
 void ConfigFiles::set_class_lists(
     UnorderedMap<std::string, std::vector<std::string>> l) {
+  m_class_list_rows.clear();
+  for (const auto& [name, list] : UnorderedIterable(l)) {
+    m_class_list_rows.emplace(name, ResolvedList::of_names(list));
+  }
   m_class_lists = std::move(l);
   m_load_class_lists_attempted = true;
 }
 
+UnorderedMap<DexType*, size_t>& ConfigFiles::get_cls_interdex_groups() {
+  build_cls_interdex_groups();
+  return m_cls_to_interdex_group;
+}
+
+size_t ConfigFiles::get_num_interdex_groups() {
+  build_cls_interdex_groups();
+  return m_num_interdex_groups;
+}
+
 void ConfigFiles::build_cls_interdex_groups() {
+  auto epoch = stable_class_key::naming_epoch();
+  if (!m_cls_to_interdex_group.empty()) {
+    bool current = !m_coldstart || !m_coldstart->has_stable ||
+                   m_interdex_groups_naming_epoch == epoch;
+    if (current) {
+      return;
+    }
+    m_cls_to_interdex_group.clear();
+  }
+  m_interdex_groups_naming_epoch = epoch;
   const auto& interdex_order = get_coldstart_classes();
   if (interdex_order.empty()) {
     // No grouping based on interdex.

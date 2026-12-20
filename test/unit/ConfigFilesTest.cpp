@@ -14,6 +14,7 @@
 #include <sstream>
 #include <unistd.h>
 
+#include "BaselineProfile.h"
 #include "ConfigFiles.h"
 #include "Creators.h"
 #include "DexOutput.h"
@@ -774,6 +775,11 @@ std::string stable_name_of(const Scope& scope, const DexClass* cls) {
   return stable_class_key::compute_all(scope).at(cls).descriptor();
 }
 
+// The descriptor without `L` and `;`.
+std::string bare(const std::string& descriptor) {
+  return descriptor.substr(1, descriptor.size() - 2);
+}
+
 // `com/x/Outer$1` is unique; `$2` and `$3` are twins.
 struct Program {
   DexClass* unique = make_numbered("Lcom/x/Outer$1;", 1);
@@ -784,6 +790,93 @@ struct Program {
 };
 
 } // namespace
+
+TEST_F(ConfigFilesTest, betamap_stable_name_rows) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto twins = stable_name_of(p.scope, p.twin1);
+  auto unmatched =
+      "Lcom/y/Other#" + bare(unique).substr(bare(unique).find('#') + 1) + ";";
+  auto path = write_temp_dead_class_file(
+      "com/x/Named.class\n" + bare(twins) + ".class\n" + bare(unique) +
+      ".class\nDexEndMarker0.class\n" + bare(unmatched) + ".class\n" +
+      bare(unique) + ".class\n");
+  auto conf = make_config("coldstart_classes", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_EQ(conf.get_coldstart_classes(),
+            (std::vector<std::string>{"Lcom/x/Named;", "Lcom/x/Outer$2;",
+                                      "Lcom/x/Outer$3;", "Lcom/x/Outer$1;",
+                                      "LDexEndMarker0;", "Lcom/x/Outer$1;"}));
+  auto counts = conf.take_unreported_stable_name_counts();
+  ASSERT_EQ(counts.size(), 1);
+  EXPECT_EQ(counts[0].first, "betamap");
+  EXPECT_EQ(counts[0].second.rows, 4);
+  EXPECT_EQ(counts[0].second.distinct, 3);
+  EXPECT_EQ(counts[0].second.exact, 2);
+  EXPECT_EQ(counts[0].second.unmatched, 1);
+  EXPECT_EQ(counts[0].second.shared, 1);
+  std::remove(path.c_str());
+}
+
+// A betamap row is a stable-name row exactly when `parse_descriptor` accepts
+// the whole row (`is_stable_name_row`). A row that only looks like one, with
+// `#` and 86 base32 characters, is a class name: a wrong kind letter, a 65th
+// body bit, a prefix ending in `/`, an empty segment. A valid row resolves.
+TEST_F(ConfigFilesTest, betamap_near_miss_rows_are_class_names) {
+  Program p;
+  auto unique = bare(stable_name_of(p.scope, p.unique));
+  auto hash = unique.find('#');
+  auto suffix = unique.substr(hash);
+  auto bad_kind = unique;
+  bad_kind[hash + 1 + stable_class_key::BODY_WIDTH] = 'z';
+  auto wide_body = unique;
+  wide_body[hash + 1] = 'z';
+  std::vector<std::string> near_misses{bad_kind, wide_body, "a/Owner/" + suffix,
+                                       "com//x/Outer" + suffix};
+  std::string betamap;
+  std::vector<std::string> expected;
+  for (const auto& row : near_misses) {
+    ASSERT_TRUE(stable_class_key::text_contains_stable_name(row)) << row;
+    ASSERT_FALSE(
+        stable_class_key::StableName::parse_descriptor("L" + row + ";"))
+        << row;
+    betamap += row + ".class\n";
+    expected.push_back("L" + row + ";");
+  }
+  betamap += unique + ".class\n";
+  expected.emplace_back("Lcom/x/Outer$1;");
+  auto path = write_temp_dead_class_file(betamap);
+  auto conf = make_config("coldstart_classes", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_EQ(conf.get_coldstart_classes(), expected);
+  auto counts = conf.take_unreported_stable_name_counts();
+  ASSERT_EQ(counts.size(), 1);
+  EXPECT_EQ(counts[0].first, "betamap");
+  EXPECT_EQ(counts[0].second.rows, 1);
+  EXPECT_EQ(counts[0].second.exact, 1);
+  EXPECT_EQ(counts[0].second.unmatched, 0);
+  std::remove(path.c_str());
+}
+
+// Without a stable name in any list, and without `emit_stable_class_keys`,
+// `compute_stable_names` computes none.
+TEST_F(ConfigFilesTest, no_stable_names_without_stable_name_rows) {
+  Program p;
+  auto path = write_temp_dead_class_file("com/x/Outer$1.class\n");
+  auto conf = make_config("coldstart_classes", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_TRUE(conf.get_stable_names().empty());
+  EXPECT_EQ(conf.get_coldstart_classes(),
+            std::vector<std::string>{"Lcom/x/Outer$1;"});
+  EXPECT_TRUE(conf.take_unreported_stable_name_counts().empty());
+  std::remove(path.c_str());
+}
 
 // A name row and a stable-name row for one class: element-wise maximum.
 TEST_F(ConfigFilesTest, class_frequencies_stable_name_rows) {
@@ -921,6 +1014,308 @@ TEST_F(ConfigFilesTest, resolve_no_stable_name_rows) {
   EXPECT_TRUE(conf.take_unreported_stable_name_counts().empty());
 }
 
+// The dead-class list creates an entry for a stable-name row only when the
+// exact step gives a single class: neither a twin set nor a row whose class's
+// body hash changed creates one.
+TEST_F(ConfigFilesTest, dead_class_list_stable_name_rows) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto twins = stable_name_of(p.scope, p.twin1);
+  auto* edited = make_numbered("Lcom/x/Outer$9;", 9);
+  Scope other{edited};
+  auto edited_name = stable_name_of(other, edited);
+  std::replace(unique.begin(), unique.end(), '/', '.');
+  auto path = write_temp_dead_class_file(
+      bare(unique) + "\t7\t1\t0\t0\t1\n" + bare(twins) + "\t8\n" +
+      bare(edited_name) + "\t9\n" + "com.x.Named\t5\n");
+  auto conf = make_config("dead_class_list", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  const auto& dead = conf.get_dead_class_list();
+  EXPECT_EQ(dead.size(), 2);
+  ASSERT_NE(dead.find("Lcom/x/Outer$1;"), dead.end());
+  EXPECT_EQ(dead.at("Lcom/x/Outer$1;").sampled, 7);
+  EXPECT_EQ(dead.at("Lcom/x/Outer$1;").unsampled, 1);
+  EXPECT_EQ(dead.at("Lcom/x/Named;").sampled, 5);
+  std::remove(path.c_str());
+}
+
+// A stable-name entry blocks exactly the classes of its exact match, twins
+// included; a name entry keeps blocking by prefix.
+TEST_F(ConfigFilesTest, halfnosis_block_list_stable_name_entries) {
+  Program p;
+  auto* ten = make_numbered("Lcom/x/Outer$10;", 10);
+  auto* twenty = make_numbered("Lcom/x/Outer$20;", 20);
+  p.scope.push_back(ten);
+  p.scope.push_back(twenty);
+  auto twins = stable_name_of(p.scope, p.twin1);
+  std::replace(twins.begin(), twins.end(), '/', '.');
+  auto path = write_temp_dead_class_file(bare(twins) + "\ncom.x.Named\n");
+  auto conf = make_config("halfnosis_block_list", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  const auto& blocklist = conf.get_halfnosis_block_list();
+  EXPECT_TRUE(blocklist.is_blocked("Lcom/x/Outer$2;"));
+  EXPECT_TRUE(blocklist.is_blocked("Lcom/x/Outer$3;"));
+  EXPECT_FALSE(blocklist.is_blocked("Lcom/x/Outer$1;"));
+  EXPECT_FALSE(blocklist.is_blocked("Lcom/x/Outer$10;"));
+  // `com.x.Outer$2` as a prefix would block it.
+  EXPECT_FALSE(blocklist.is_blocked(twenty));
+  EXPECT_TRUE(blocklist.is_blocked("Lcom/x/Named;"));
+  EXPECT_TRUE(blocklist.is_blocked("Lcom/x/Named$1;"));
+  // A blocked class without a deobfuscated name has its own name as its
+  // source name, never "".
+  p.twin1->set_deobfuscated_name("");
+  ASSERT_TRUE(p.twin1->get_deobfuscated_name_or_empty().empty());
+  EXPECT_FALSE(blocklist.is_blocked(""));
+  std::remove(path.c_str());
+}
+
+// An entry with a `#` that is not a whole stable name, such as a comment, stays
+// a prefix, which blocks no class here; it is not counted as a stable-name
+// entry.
+TEST_F(ConfigFilesTest, halfnosis_block_list_comment_is_a_prefix) {
+  Program p;
+  auto twins = stable_name_of(p.scope, p.twin1);
+  std::replace(twins.begin(), twins.end(), '/', '.');
+  auto path =
+      write_temp_dead_class_file("# keep in place\n" + bare(twins) + "\n");
+  auto conf = make_config("halfnosis_block_list", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  const auto& blocklist = conf.get_halfnosis_block_list();
+  EXPECT_EQ(blocklist.prefixes, std::vector<std::string>{"# keep in place"});
+  EXPECT_TRUE(blocklist.is_blocked(p.twin1));
+  EXPECT_FALSE(blocklist.is_blocked(p.named));
+  auto counts = conf.take_unreported_stable_name_counts();
+  ASSERT_EQ(counts.size(), 1);
+  EXPECT_EQ(counts[0].second.rows, 1);
+  EXPECT_EQ(counts[0].second.unmatched, 0);
+  std::remove(path.c_str());
+}
+
+// A resolved row adds its classes at its position, as if the list named them
+// there; `Outer$3` appears twice because a name row and the stable-name row
+// both name it.
+TEST_F(ConfigFilesTest, class_lists_stable_name_rows) {
+  Program p;
+  auto twins = stable_name_of(p.scope, p.twin1);
+  auto path = write_temp_dead_class_file("{\"a\": [\"Lcom/x/Outer$3;\", \"" +
+                                         twins + "\", \"Lcom/x/Named;\"]}");
+  auto conf = make_config("class_lists", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_EQ(conf.get_class_list("a"),
+            (std::vector<std::string>{"Lcom/x/Outer$3;", "Lcom/x/Outer$2;",
+                                      "Lcom/x/Outer$3;", "Lcom/x/Named;"}));
+  std::remove(path.c_str());
+}
+
+// Class lists resolve apart. List `a` has the exact stable name of `Site$1`;
+// list `b` has an edited one whose only candidate is `Site$1`. Both find
+// `Site$1`; resolved together, `a`'s exact match would claim it.
+TEST_F(ConfigFilesTest, class_lists_resolve_apart) {
+  auto* site = make_numbered("Lcom/s/Site$1;", 5);
+  Scope scope{site};
+  auto exact = stable_name_of(scope, site);
+  auto edited = exact;
+  auto body = edited.find('#') + 2;
+  edited[body] = edited[body] == 'b' ? 'c' : 'b';
+  auto path = write_temp_dead_class_file("{\"a\": [\"" + exact +
+                                         "\"], \"b\": [\"" + edited + "\"]}");
+  auto conf = make_config("class_lists", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(scope);
+  conf.load(scope);
+  EXPECT_EQ(conf.get_class_list("a"),
+            std::vector<std::string>{"Lcom/s/Site$1;"});
+  EXPECT_EQ(conf.get_class_list("b"),
+            std::vector<std::string>{"Lcom/s/Site$1;"});
+  std::remove(path.c_str());
+}
+
+// The class list `secondary_dex_head.list` is the betamap: a list of that
+// name in the file is not read, so its rows are neither resolved nor counted.
+TEST_F(ConfigFilesTest, class_lists_betamap_name_is_not_read) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto path = write_temp_dead_class_file("{\"secondary_dex_head.list\": [\"" +
+                                         unique + "\"]}");
+  auto conf = make_config("class_lists", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_TRUE(conf.get_class_list("secondary_dex_head.list").empty());
+  EXPECT_TRUE(conf.take_unreported_stable_name_counts().empty());
+  std::remove(path.c_str());
+}
+
+// A preprocessed baseline profile's class lines may name a class by its stable
+// name: the profile gets every class still in scope that the line matches, and
+// a stable-name line that matches nothing adds no class and is counted.
+TEST_F(ConfigFilesTest, baseline_profile_stable_name_rows) {
+  Program p;
+  auto twins = stable_name_of(p.scope, p.twin1);
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto unmatched =
+      "Lcom/y/Other#" + bare(unique).substr(bare(unique).find('#') + 1) + ";";
+  auto tmp_dir = redex::make_tmp_dir("baseline_profile_test_%%%%%%%%");
+  std::string dir = tmp_dir.path;
+  std::string path = dir + "/default-baseline-profile.txt";
+  {
+    std::ofstream out(path);
+    out << "Lcom/x/Named;\n"
+        << twins << "\n"
+        << unmatched << "\nLcom/x/Gone; # note\n"
+        << unique.substr(0, unique.size() - 1) << "\n";
+  }
+  Json::Value json_cfg;
+  std::istringstream temp_json("{\"redex\":{\"passes\":[]}}");
+  temp_json >> json_cfg;
+  json_cfg["preprocessed_baseline_profile_directory"] = dir;
+  json_cfg["baseline_profile"]["default"] = Json::objectValue;
+  ConfigFiles conf(json_cfg);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+
+  baseline_profiles::BaselineProfile profile;
+  profile.load_classes(p.scope, conf, "default");
+  UnorderedSet<const DexClass*> expected{p.named, p.twin1, p.twin2};
+  EXPECT_EQ(profile.classes, expected);
+  // An unresolved stable-name line is dropped; any other line starting with `L`
+  // that names no class, such as a name followed by a comment or a stable name
+  // without its `;`, stays unmatched text.
+  UnorderedSet<std::string> unmatched_lines{
+      "Lcom/x/Gone; # note", unique.substr(0, unique.size() - 1)};
+  EXPECT_EQ(profile.unmatched_classes, unmatched_lines);
+  auto counts = conf.take_unreported_stable_name_counts();
+  ASSERT_EQ(counts.size(), 1);
+  EXPECT_EQ(counts[0].first, "baseline_profile.default");
+  EXPECT_EQ(counts[0].second.rows, 2);
+  EXPECT_EQ(counts[0].second.exact, 1);
+  EXPECT_EQ(counts[0].second.unmatched, 1);
+
+  // The first twin, merged into `Shape`, gives `Shape`; the second, removed
+  // from the scope, gives nothing.
+  auto* shape = make_named("Lcom/x/Shape;");
+  stable_class_key::record_merge(shape->get_type(), p.twin1);
+  Scope after{p.unique, p.named, shape};
+  baseline_profiles::BaselineProfile later;
+  later.load_classes(after, conf, "default");
+  UnorderedSet<const DexClass*> expected_later{p.named, shape};
+  EXPECT_EQ(later.classes, expected_later);
+}
+
+// After a merge is recorded, a stable-name row of a betamap read before it
+// gives the class it was merged into; a name row keeps its text.
+TEST_F(ConfigFilesTest, betamap_stable_name_rows_after_a_merge) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto path = write_temp_dead_class_file(
+      bare(unique) + ".class\ncom/x/Outer$1.class\ncom/x/Named.class\n" +
+      bare(unique) + ".class\n");
+  auto conf = make_config("coldstart_classes", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_EQ(conf.get_coldstart_classes(),
+            (std::vector<std::string>{"Lcom/x/Outer$1;", "Lcom/x/Outer$1;",
+                                      "Lcom/x/Named;", "Lcom/x/Outer$1;"}));
+  auto* shape = make_named("Lcom/x/Shape;");
+  stable_class_key::record_merge(shape->get_type(), p.unique);
+  EXPECT_EQ(conf.get_coldstart_classes(),
+            (std::vector<std::string>{"Lcom/x/Shape;", "Lcom/x/Outer$1;",
+                                      "Lcom/x/Named;", "Lcom/x/Shape;"}));
+  std::remove(path.c_str());
+}
+
+// A pass that writes back the betamap with an extra class before a merge keeps
+// its stable-name rows: after the merge, the merged class's row gives the class
+// it was merged into, which takes the row's InterDex group.
+TEST_F(ConfigFilesTest, betamap_update_keeps_stable_name_rows) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto path = write_temp_dead_class_file(
+      bare(unique) + ".class\ncom/x/Named.class\nDexEndMarker0.class\n");
+  auto conf = make_config("coldstart_classes", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  auto updated = conf.get_coldstart_classes();
+  ASSERT_EQ(updated,
+            (std::vector<std::string>{"Lcom/x/Outer$1;", "Lcom/x/Named;",
+                                      "LDexEndMarker0;"}));
+  auto* holder = make_named("Lcom/x/Holder;");
+  updated.emplace_back("Lcom/x/Holder;");
+  conf.update_coldstart_classes(std::move(updated));
+  // Group 0 ends at the marker; the last class starts a group of its own.
+  EXPECT_EQ(conf.get_cls_interdex_groups().at(p.unique->get_type()), 0);
+  EXPECT_EQ(conf.get_cls_interdex_groups().at(holder->get_type()), 2);
+  auto* shape = make_named("Lcom/x/Shape;");
+  stable_class_key::record_merge(shape->get_type(), p.unique);
+  EXPECT_EQ(conf.get_coldstart_classes(),
+            (std::vector<std::string>{"Lcom/x/Shape;", "Lcom/x/Named;",
+                                      "LDexEndMarker0;", "Lcom/x/Holder;"}));
+  EXPECT_EQ(conf.get_cls_interdex_groups().at(shape->get_type()), 0);
+  EXPECT_EQ(conf.get_cls_interdex_groups().at(holder->get_type()), 2);
+  std::remove(path.c_str());
+}
+
+// A stable-name row is a whole stable name, in any of the three forms; a
+// pattern that merely contains `#` or a stable name is not one.
+TEST_F(ConfigFilesTest, class_list_stable_name_rows_are_whole_names) {
+  Program p;
+  auto twins = stable_name_of(p.scope, p.twin1);
+  auto dotted = bare(twins);
+  std::replace(dotted.begin(), dotted.end(), '/', '.');
+  EXPECT_TRUE(ConfigFiles::is_stable_name_row(twins));
+  EXPECT_TRUE(ConfigFiles::is_stable_name_row(bare(twins)));
+  EXPECT_TRUE(ConfigFiles::is_stable_name_row(dotted));
+  EXPECT_FALSE(ConfigFiles::is_stable_name_row("Lcom/x/[^#]+;"));
+  EXPECT_FALSE(ConfigFiles::is_stable_name_row("Lcom/x/(Named|" +
+                                               bare(twins).substr(6) + ");"));
+  EXPECT_FALSE(ConfigFiles::is_stable_name_row("Lcom/x/Named;|Lcom/x/" +
+                                               bare(twins).substr(6) + ";"));
+  EXPECT_FALSE(ConfigFiles::is_stable_name_row("Lcom/x/Named;"));
+  auto path = write_temp_dead_class_file("{\"a\": [\"Lcom/x/[^#]+;\", \"" +
+                                         twins + "\"]}");
+  auto conf = make_config("class_lists", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_EQ(conf.get_class_list_stable_row_types("a").size(), 2);
+  auto counts = conf.take_unreported_stable_name_counts();
+  ASSERT_EQ(counts.size(), 1);
+  EXPECT_EQ(counts[0].second.rows, 1);
+  std::remove(path.c_str());
+}
+
+// The stable-name rows of a pattern list give their classes' types at the time
+// of the call: after the first twin merges into `Shape`, `Shape` and the second
+// twin.
+TEST_F(ConfigFilesTest, class_list_stable_row_types_after_a_merge) {
+  Program p;
+  auto twins = stable_name_of(p.scope, p.twin1);
+  auto path = write_temp_dead_class_file("{\"a\": [\"Lcom/x/Named;\", \"" +
+                                         twins + "\"]}");
+  auto conf = make_config("class_lists", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  UnorderedSet<const DexType*> before{p.twin1->get_type(), p.twin2->get_type()};
+  EXPECT_EQ(conf.get_class_list_stable_row_types("a"), before);
+  auto* shape = make_named("Lcom/x/Shape;");
+  stable_class_key::record_merge(shape->get_type(), p.twin1);
+  UnorderedSet<const DexType*> after{shape->get_type(), p.twin2->get_type()};
+  EXPECT_EQ(conf.get_class_list_stable_row_types("a"), after);
+  std::remove(path.c_str());
+}
+
 // After a matched class is merged, the next read gives its frequencies to the
 // merger.
 TEST_F(ConfigFilesTest, class_frequencies_after_a_merge) {
@@ -939,6 +1334,253 @@ TEST_F(ConfigFilesTest, class_frequencies_after_a_merge) {
   const auto* shape_name = DexString::make_string("Lcom/x/Shape;");
   EXPECT_EQ(freqs.at(shape_name), (std::vector<uint8_t>{3, 7}));
   EXPECT_EQ(conf.get_class_frequency_row_count(), 1);
+  std::remove(path.c_str());
+}
+
+// A class that several rows name is listed at each of them, for stable-name
+// rows as for name rows, so a reader of one range of the betamap, such as the
+// classes between two markers, finds it there too.
+TEST_F(ConfigFilesTest, betamap_rows_of_one_class_each_list_it) {
+  Program p;
+  auto s = bare(stable_name_of(p.scope, p.unique)) + ".class\n";
+  auto x = std::string("com/x/Outer$1.class\n");
+  auto read = [&](const std::string& betamap) {
+    auto path = write_temp_dead_class_file(betamap);
+    auto conf = make_config("coldstart_classes", path);
+    conf.parse_global_config();
+    conf.compute_stable_names(p.scope);
+    conf.load(p.scope);
+    auto names = conf.get_coldstart_classes();
+    std::remove(path.c_str());
+    return names;
+  };
+  std::vector<std::string> x3(3, "Lcom/x/Outer$1;");
+  EXPECT_EQ(read(x + s + x), x3);
+  EXPECT_EQ(read(x + x + s), x3);
+  EXPECT_EQ(read(x + x + x), x3);
+  EXPECT_EQ(read(s + "Start.class\n" + s + "End.class\n"),
+            (std::vector<std::string>{"Lcom/x/Outer$1;", "LStart;",
+                                      "Lcom/x/Outer$1;", "LEnd;"}));
+}
+
+// An empty list from a pass is the betamap's new value, not a reason to read
+// the file again.
+TEST_F(ConfigFilesTest, betamap_update_to_empty_stays_empty) {
+  Program p;
+  auto path = write_temp_dead_class_file("com/x/Named.class\n");
+  auto conf = make_config("coldstart_classes", path);
+  conf.parse_global_config();
+  conf.load(p.scope);
+  EXPECT_EQ(conf.get_coldstart_classes(),
+            std::vector<std::string>{"Lcom/x/Named;"});
+  conf.update_coldstart_classes({});
+  EXPECT_TRUE(conf.get_coldstart_classes().empty());
+  std::remove(path.c_str());
+}
+
+// A betamap marker: an empty marker matches nothing; a marker whose class
+// absorbed a stable-name row's class, and that no row names, is found at its
+// current name.
+TEST_F(ConfigFilesTest, betamap_markers) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto path = write_temp_dead_class_file(bare(unique) + ".class\n");
+  auto conf = make_config("coldstart_classes", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_EQ(conf.find_coldstart_marker(""), std::nullopt);
+  EXPECT_EQ(conf.find_coldstart_marker("Lcom/x/Outer$1;"), 0u);
+  stable_class_key::record_merge(p.named->get_type(), p.unique);
+  EXPECT_EQ(conf.get_coldstart_classes(),
+            std::vector<std::string>{"Lcom/x/Named;"});
+  EXPECT_EQ(conf.find_coldstart_marker("Lcom/x/Named;"), 0u);
+  EXPECT_EQ(conf.find_coldstart_marker("Lcom/x/Outer$1;"), 0u);
+  std::remove(path.c_str());
+}
+
+// An input class whose source name ends in `relocated`, such as javac's
+// `Outer$1$relocated` for `new Object() { class relocated {} }`: its name row
+// ends in `$relocated` and is skipped; its stable-name row ends in its 86
+// characters and is used.
+TEST_F(ConfigFilesTest, dead_class_list_input_class_named_relocated) {
+  Program p;
+  auto* inner = make_numbered("Lcom/x/Outer$5$relocated;", 5);
+  p.scope.push_back(inner);
+  auto key = stable_name_of(p.scope, inner);
+  std::replace(key.begin(), key.end(), '/', '.');
+  auto path = write_temp_dead_class_file("com.x.Outer$5$relocated\t1\n" +
+                                         bare(key) + "\t0\n");
+  auto conf = make_config("dead_class_list", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  const auto& dead = conf.get_dead_class_list();
+  EXPECT_EQ(dead.size(), 1);
+  ASSERT_NE(dead.find("Lcom/x/Outer$5$relocated;"), dead.end());
+  EXPECT_EQ(dead.at("Lcom/x/Outer$5$relocated;").sampled, 0);
+  std::remove(path.c_str());
+}
+
+// Dead-class rows: a relocated stable-name row is not used, like a relocated
+// name row; a stable-name row creates no entry for a class that absorbed
+// another; when a name row and a stable-name row name one class, the evidence
+// that it runs wins.
+TEST_F(ConfigFilesTest, dead_class_list_stable_name_safety) {
+  Program p;
+  auto* absorber = make_numbered("Lcom/x/Outer$4;", 4);
+  auto* absorbed = make_named("Lcom/x/Absorbed;");
+  p.scope.push_back(absorber);
+  p.scope.push_back(absorbed);
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto absorber_name = stable_name_of(p.scope, absorber);
+  std::replace(unique.begin(), unique.end(), '/', '.');
+  std::replace(absorber_name.begin(), absorber_name.end(), '/', '.');
+  auto path = write_temp_dead_class_file(
+      "com.x.Outer$1\t0\n" + bare(unique) + "\t40\n" + bare(absorber_name) +
+      "\t0\n" + bare(absorber_name) + "$relocated\t0\n");
+  auto conf = make_config("dead_class_list", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  stable_class_key::record_merge(absorber->get_type(), absorbed);
+  const auto& dead = conf.get_dead_class_list();
+  EXPECT_EQ(dead.size(), 1);
+  ASSERT_NE(dead.find("Lcom/x/Outer$1;"), dead.end());
+  EXPECT_EQ(dead.at("Lcom/x/Outer$1;").sampled, 40);
+  // The relocated row is not even resolved.
+  auto counts = conf.take_unreported_stable_name_counts();
+  ASSERT_EQ(counts.size(), 1);
+  EXPECT_EQ(counts[0].second.rows, 2);
+  std::remove(path.c_str());
+}
+
+// A single class that a pass merged into another before the list is read
+// gets no entry by stable name, and neither does its merger.
+TEST_F(ConfigFilesTest, dead_class_list_stable_name_of_a_merged_class) {
+  Program p;
+  auto* merged = make_numbered("Lcom/x/Outer$5;", 5);
+  p.scope.push_back(merged);
+  auto name = stable_name_of(p.scope, merged);
+  std::replace(name.begin(), name.end(), '/', '.');
+  auto path = write_temp_dead_class_file(bare(name) + "\t0\n");
+  auto conf = make_config("dead_class_list", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  auto* merger = make_named("Lcom/x/Merger;");
+  stable_class_key::record_merge(merger->get_type(), merged);
+  conf.load(p.scope);
+  EXPECT_TRUE(conf.get_dead_class_list().empty());
+  std::remove(path.c_str());
+}
+
+// A name row with a known modification time and a stable-name row with an
+// unknown time and no counted modifications name one class: the combined entry
+// keeps the stable-name row's protection (count 0, time unknown).
+TEST_F(ConfigFilesTest, dead_class_list_combined_rows_keep_protection) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  std::replace(unique.begin(), unique.end(), '/', '.');
+  auto path =
+      write_temp_dead_class_file("com.x.Outer$1\t0\t0\t0\t1\t99999999\n" +
+                                 bare(unique) + "\t0\t0\t0\t0\t0\n");
+  auto conf = make_config("dead_class_list", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  const auto& row = conf.get_dead_class_list().at("Lcom/x/Outer$1;");
+  EXPECT_EQ(row.last_modified_count, 0);
+  EXPECT_EQ(row.seconds_since_last_modified, 0);
+  std::remove(path.c_str());
+}
+
+// A stable-name row follows its class: after a rename its counts are under the
+// new name; after a merge that entry is gone and the counts are on the merger's
+// existing entry.
+TEST_F(ConfigFilesTest, dead_class_list_follows_renames_and_merges) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  std::replace(unique.begin(), unique.end(), '/', '.');
+  auto* merger = make_named("Lcom/x/DeadMerger;");
+  auto path =
+      write_temp_dead_class_file(bare(unique) + "\t40\ncom.x.DeadMerger\t1\n");
+  auto conf = make_config("dead_class_list", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_EQ(conf.get_dead_class_list().at("Lcom/x/Outer$1;").sampled, 40);
+  g_redex->set_type_name(p.unique->get_type(), DexString::make_string("LX/8;"));
+  {
+    const auto& dead = conf.get_dead_class_list();
+    EXPECT_EQ(dead.count("Lcom/x/Outer$1;"), 0);
+    ASSERT_NE(dead.find("LX/8;"), dead.end());
+    EXPECT_EQ(dead.at("LX/8;").sampled, 40);
+  }
+  stable_class_key::record_merge(merger->get_type(), p.unique);
+  const auto& dead = conf.get_dead_class_list();
+  EXPECT_EQ(dead.count("LX/8;"), 0);
+  EXPECT_EQ(dead.at("Lcom/x/DeadMerger;").sampled, 40);
+  std::remove(path.c_str());
+}
+
+// A class with a hot name row and a cold stable-name row has one entry with
+// the hot counts, whether it is renamed before the first read or between two.
+void check_rename_keeps_one_entry(bool read_before_rename) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  std::replace(unique.begin(), unique.end(), '/', '.');
+  auto path = write_temp_dead_class_file("com.x.Outer$1\t40\n" + bare(unique) +
+                                         "\t0\n");
+  auto conf = make_config("dead_class_list", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  if (read_before_rename) {
+    EXPECT_EQ(conf.get_dead_class_list().at("Lcom/x/Outer$1;").sampled, 40);
+  }
+  g_redex->set_type_name(p.unique->get_type(), DexString::make_string("LX/9;"));
+  const auto& dead = conf.get_dead_class_list();
+  EXPECT_EQ(dead.count("Lcom/x/Outer$1;"), 0);
+  ASSERT_NE(dead.find("LX/9;"), dead.end());
+  EXPECT_EQ(dead.at("LX/9;").sampled, 40);
+  std::remove(path.c_str());
+}
+
+TEST_F(ConfigFilesTest, dead_class_list_rename_before_reading) {
+  check_rename_keeps_one_entry(false);
+}
+
+TEST_F(ConfigFilesTest, dead_class_list_rename_between_reads) {
+  check_rename_keeps_one_entry(true);
+}
+
+// After a rename, even one after the betamap was read, a name row keeps its
+// text and a stable-name row gives the class's new name. Once a pass writes the
+// betamap back, both names keep tracking the class.
+TEST_F(ConfigFilesTest, betamap_rows_of_a_renamed_class_follow_it) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto path = write_temp_dead_class_file("com/x/Outer$1.class\n" +
+                                         bare(unique) + ".class\n");
+  auto conf = make_config("coldstart_classes", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_EQ(conf.get_coldstart_classes(),
+            (std::vector<std::string>{"Lcom/x/Outer$1;", "Lcom/x/Outer$1;"}));
+  const auto* renamed = DexString::make_string("LX/0;");
+  g_redex->set_type_name(p.unique->get_type(), renamed);
+  auto after_rename = conf.get_coldstart_classes();
+  EXPECT_EQ(after_rename,
+            (std::vector<std::string>{"Lcom/x/Outer$1;", "LX/0;"}));
+  // The pass writes the list back: the earlier name still finds the class, so
+  // it tracks the class like the current name, and a later merge of the renamed
+  // class gives the class it was merged into.
+  conf.update_coldstart_classes(std::move(after_rename));
+  auto* holder = make_named("Lcom/x/Holder;");
+  stable_class_key::record_merge(holder->get_type(), p.unique);
+  EXPECT_EQ(conf.get_coldstart_classes(),
+            (std::vector<std::string>{"Lcom/x/Holder;", "Lcom/x/Holder;"}));
   std::remove(path.c_str());
 }
 
@@ -1071,6 +1713,153 @@ TEST_F(ConfigFilesTest, class_frequencies_without_computed_names) {
   std::remove(path.c_str());
 }
 
+// A class-lists file is read as JSON, so a stable name whose `#` is written
+// `\u0023` counts, and makes Redex compute stable names even when it is the
+// file's only one.
+TEST_F(ConfigFilesTest, class_lists_escaped_stable_name_row) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto escaped = unique;
+  escaped.replace(escaped.find('#'), 1, "\\u0023");
+  auto path = write_temp_dead_class_file("{\"a\": [\"" + escaped + "\"]}");
+  auto conf = make_config("class_lists", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  EXPECT_TRUE(conf.stable_names_computed());
+  conf.load(p.scope);
+  EXPECT_EQ(conf.get_class_list("a"),
+            std::vector<std::string>{"Lcom/x/Outer$1;"});
+  std::remove(path.c_str());
+}
+
+// The scan for stable names ignores a class-lists file that is missing or
+// not valid JSON; only a pass that reads the lists reports it.
+TEST_F(ConfigFilesTest, class_lists_unreadable_when_looking_for_stable_names) {
+  Program p;
+  auto conf = make_config("class_lists", "/nonexistent/class_lists.json");
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  EXPECT_FALSE(conf.stable_names_computed());
+  auto path = write_temp_dead_class_file("{\"a\": [");
+  auto malformed = make_config("class_lists", path);
+  malformed.parse_global_config();
+  malformed.compute_stable_names(p.scope);
+  EXPECT_FALSE(malformed.stable_names_computed());
+  std::remove(path.c_str());
+}
+
+// A list of patterns leaves out its stable-name rows and returns every other
+// row as the file has it.
+TEST_F(ConfigFilesTest, class_list_patterns_leave_out_stable_name_rows) {
+  Program p;
+  auto twins = stable_name_of(p.scope, p.twin1);
+  auto path = write_temp_dead_class_file("{\"a\": [\"Lcom/x/[^#]+;\", \"" +
+                                         twins + "\"]}");
+  auto conf = make_config("class_lists", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_EQ(conf.get_class_list_patterns("a"),
+            std::vector<std::string>{"Lcom/x/[^#]+;"});
+  std::remove(path.c_str());
+}
+
+// A stable-name row and a name row of one class form one entry, also when a
+// pass renamed the class before the list is read. A twins row with a high count
+// strengthens a twin's entry and the entry of the class that absorbed the other
+// twin.
+TEST_F(ConfigFilesTest, dead_class_list_rows_of_one_class) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto twins = stable_name_of(p.scope, p.twin1);
+  std::replace(unique.begin(), unique.end(), '/', '.');
+  std::replace(twins.begin(), twins.end(), '/', '.');
+  auto path = write_temp_dead_class_file(
+      "com.x.Outer$1\t0\nX.1\t40\n" + bare(unique) + "\t0\ncom.x.Outer$2\t0\n" +
+      bare(twins) + "\t500\ncom.x.Shape\t0\n");
+  auto conf = make_config("dead_class_list", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  const auto* renamed = DexString::make_string("LX/1;");
+  g_redex->set_type_name(p.unique->get_type(), renamed);
+  auto* shape = make_named("Lcom/x/Shape;");
+  stable_class_key::record_merge(shape->get_type(), p.twin2);
+  conf.load(p.scope);
+  const auto& dead = conf.get_dead_class_list();
+  EXPECT_EQ(dead.size(), 3);
+  // One entry, under the name the class has now, with the evidence that it
+  // runs from its earlier and its current name.
+  ASSERT_NE(dead.find("LX/1;"), dead.end());
+  EXPECT_EQ(dead.at("LX/1;").sampled, 40);
+  ASSERT_NE(dead.find("Lcom/x/Outer$2;"), dead.end());
+  EXPECT_EQ(dead.at("Lcom/x/Outer$2;").sampled, 500);
+  // `Shape` already has a literal entry. It inherits the twin row's count of
+  // 500.
+  ASSERT_NE(dead.find("Lcom/x/Shape;"), dead.end());
+  EXPECT_EQ(dead.at("Lcom/x/Shape;").sampled, 500);
+  std::remove(path.c_str());
+}
+
+// An empty class list counts as absent; a list whose stable-name rows all match
+// nothing is present and empty.
+TEST_F(ConfigFilesTest, empty_class_list_is_no_list) {
+  Program p;
+  auto twins = stable_name_of(p.scope, p.twin1);
+  auto missing = "Lcom/y/Other" + twins.substr(twins.find('#'));
+  auto path = write_temp_dead_class_file("{\"empty\": [], \"missing\": [\"" +
+                                         missing + "\"]}");
+  auto conf = make_config("class_lists", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_FALSE(conf.has_class_list("empty"));
+  EXPECT_TRUE(conf.has_class_list("missing"));
+  EXPECT_TRUE(conf.get_class_list("missing").empty());
+  EXPECT_EQ(conf.get_class_list_row_count("missing"), 1u);
+  std::remove(path.c_str());
+}
+
+// A class list's stable-name row follows its class into a merge and through
+// a rename after the lists were first read.
+TEST_F(ConfigFilesTest, class_list_follows_merges_and_renames) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto path = write_temp_dead_class_file("{\"a\": [\"" + unique + "\"]}");
+  auto conf = make_config("class_lists", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_EQ(conf.get_class_list("a"),
+            std::vector<std::string>{"Lcom/x/Outer$1;"});
+  g_redex->set_type_name(p.unique->get_type(), DexString::make_string("LX/7;"));
+  EXPECT_EQ(conf.get_class_list("a"), std::vector<std::string>{"LX/7;"});
+  auto* merger = make_named("Lcom/x/ListMerger;");
+  stable_class_key::record_merge(merger->get_type(), p.unique);
+  EXPECT_EQ(conf.get_class_list("a"),
+            std::vector<std::string>{"Lcom/x/ListMerger;"});
+  std::remove(path.c_str());
+}
+
+// A blocklist read before a merge blocks the merger of a blocked class.
+TEST_F(ConfigFilesTest, halfnosis_block_list_after_a_merge) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  std::replace(unique.begin(), unique.end(), '/', '.');
+  auto path = write_temp_dead_class_file(bare(unique) + "\n");
+  auto conf = make_config("halfnosis_block_list", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  const auto& blocklist = conf.get_halfnosis_block_list();
+  auto* shape = make_named("Lcom/x/Shape;");
+  EXPECT_FALSE(blocklist.is_blocked(shape));
+  stable_class_key::record_merge(shape->get_type(), p.unique);
+  EXPECT_TRUE(blocklist.is_blocked(shape));
+  EXPECT_TRUE(blocklist.is_blocked(p.unique));
+  EXPECT_FALSE(blocklist.is_blocked(p.twin1));
+  std::remove(path.c_str());
+}
+
 // The scan finds no stable name in `# generated`, so no names are computed.
 TEST_F(ConfigFilesTest, comment_is_no_stable_name) {
   Program p;
@@ -1093,5 +1882,215 @@ TEST_F(ConfigFilesTest, comment_is_no_stable_name) {
   conf.parse_global_config();
   conf.compute_stable_names(p.scope);
   EXPECT_FALSE(conf.stable_names_computed());
+  std::remove(path.c_str());
+}
+
+// A stable name in a list a pass reads from an annotation (a preload method's
+// literal list) is enough for names to be computed.
+TEST_F(ConfigFilesTest, annotation_stable_name_computes_names) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  // A method's annotation with an array of strings, the shape of an annotation
+  // that lists classes.
+  auto* preload = assembler::method_from_string(
+      R"((method (public static) "Lcom/x/Host;.preload:()V" ((return-void))))");
+  preload->set_access(preload->get_access() | ACC_SYNTHETIC);
+  auto values = std::make_unique<DexEncodedValueArray::Storage>();
+  values->push_back(std::make_unique<DexEncodedValueString>(
+      DexString::make_string("Lcom/x/Named;")));
+  values->push_back(
+      std::make_unique<DexEncodedValueString>(DexString::make_string(unique)));
+  auto anno = std::make_unique<DexAnnotation>(
+      DexType::make_type("Lcom/x/Preload;"), DAV_BUILD);
+  anno->add_element("value",
+                    std::make_unique<DexEncodedValueArray>(values.release()));
+  auto set = std::make_unique<DexAnnotationSet>();
+  set->add_annotation(std::move(anno));
+  ASSERT_TRUE(preload->attach_annotation_set(std::move(set)));
+  ClassCreator cc(DexType::make_type("Lcom/x/Host;"));
+  cc.set_super(type::java_lang_Object());
+  cc.add_method(preload);
+  p.scope.push_back(cc.create());
+  auto path = write_temp_dead_class_file("com/x/Outer$1.class\n");
+  auto conf = make_config("coldstart_classes", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  EXPECT_TRUE(conf.stable_names_computed());
+  std::remove(path.c_str());
+}
+
+// Resolve both parts together, then return their expansions separately.
+// Both parts contain `Outer$1`: the first matches it by stable name and
+// the second lists it literally.
+TEST_F(ConfigFilesTest, list_in_parts_resolves_as_one_list) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto twins = stable_name_of(p.scope, p.twin1);
+  auto path = write_temp_dead_class_file(bare(unique) + ".class\n");
+  auto conf = make_config("coldstart_classes", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  conf.take_unreported_stable_name_counts();
+  auto parts = conf.expand_stable_names_in_parts(
+      "parts", {{unique, "Lcom/x/Named;"}, {"Lcom/x/Outer$1;", twins}});
+  EXPECT_EQ(parts,
+            (std::vector<std::vector<std::string>>{
+                {"Lcom/x/Outer$1;", "Lcom/x/Named;"},
+                {"Lcom/x/Outer$1;", "Lcom/x/Outer$2;", "Lcom/x/Outer$3;"}}));
+  auto counts = conf.take_unreported_stable_name_counts();
+  ASSERT_EQ(counts.size(), 1);
+  EXPECT_EQ(counts[0].second.rows, 2);
+  std::remove(path.c_str());
+}
+
+// Two dead-class rows of one class, by the same name or by an earlier and the
+// current name, combine into one entry that keeps the stronger protection
+// (`more_alive`). A row with an unknown change time and a last-modified count
+// of 0 protects the class, and the combined entry keeps that protection. A
+// relocated class's row is not used.
+TEST_F(ConfigFilesTest, dead_class_list_rows_of_one_class_combine) {
+  Program p;
+  auto path = write_temp_dead_class_file(
+      "com.x.Named\t5\t0\t0\t2\t100\ncom.x.Named\t3\t9\t0\t0\t0\n"
+      "com.x.Outer$1\t0\t0\t0\t1\t99999999\nX.1\t40\n"
+      "com.x.Outer$2$relocated\t0\n"
+      "com.x.Outer$3\t1\t2\t7\t1\t200\ncom.x.Outer$3\t1\t2\t3\t2\t100\n");
+  auto conf = make_config("dead_class_list", path);
+  conf.parse_global_config();
+  const auto* renamed = DexString::make_string("LX/1;");
+  g_redex->set_type_name(p.unique->get_type(), renamed);
+  conf.load(p.scope);
+  const auto& dead = conf.get_dead_class_list();
+  EXPECT_EQ(dead.size(), 3);
+  const auto& named = dead.at("Lcom/x/Named;");
+  EXPECT_EQ(named.sampled, 5);
+  EXPECT_EQ(named.unsampled, 9);
+  EXPECT_EQ(named.last_modified_count, 0);
+  EXPECT_EQ(named.seconds_since_last_modified, 0);
+  // `LX/1;` is `Outer$1` renamed: its entry combines the rows for `Outer$1` and
+  // `X.1`.
+  const auto& outer = dead.at("LX/1;");
+  EXPECT_EQ(outer.sampled, 40);
+  EXPECT_EQ(outer.last_modified_count, 1);
+  EXPECT_EQ(outer.seconds_since_last_modified, 99999999);
+  // Two known change times: the more recent one, 100 seconds ago rather than
+  // 200.
+  const auto& twin = dead.at("Lcom/x/Outer$3;");
+  EXPECT_EQ(twin.beta_unsampled, 7);
+  EXPECT_EQ(twin.last_modified_count, 1);
+  EXPECT_EQ(twin.seconds_since_last_modified, 100);
+  std::remove(path.c_str());
+}
+
+// A dead-class row is a stable-name row exactly when `parse_descriptor` accepts
+// its whole class field (`is_stable_name_row`). A field that only looks like
+// one, with `#` and 86 base32 characters, names a class: a wrong kind letter, a
+// 65th body bit, a prefix ending in `/`, an empty segment. A valid row
+// resolves.
+TEST_F(ConfigFilesTest, dead_class_list_near_miss_rows_are_class_names) {
+  Program p;
+  auto unique = bare(stable_name_of(p.scope, p.unique));
+  std::replace(unique.begin(), unique.end(), '/', '.');
+  auto hash = unique.find('#');
+  auto suffix = unique.substr(hash);
+  auto bad_kind = unique;
+  bad_kind[hash + 1 + stable_class_key::BODY_WIDTH] = 'z';
+  auto wide_body = unique;
+  wide_body[hash + 1] = 'z';
+  std::vector<std::string> near_misses{bad_kind, wide_body, "a.Owner." + suffix,
+                                       "com..x.Outer" + suffix};
+  std::string file;
+  for (const auto& row : near_misses) {
+    auto descriptor = "L" + row + ";";
+    std::replace(descriptor.begin(), descriptor.end(), '.', '/');
+    ASSERT_TRUE(stable_class_key::text_contains_stable_name(descriptor)) << row;
+    ASSERT_FALSE(stable_class_key::StableName::parse_descriptor(descriptor))
+        << row;
+    file += row + "\t7\n";
+  }
+  file += unique + "\t40\n";
+  auto path = write_temp_dead_class_file(file);
+  auto conf = make_config("dead_class_list", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  const auto& dead = conf.get_dead_class_list();
+  EXPECT_EQ(dead.size(), near_misses.size() + 1);
+  for (const auto& row : near_misses) {
+    auto descriptor = "L" + row + ";";
+    std::replace(descriptor.begin(), descriptor.end(), '.', '/');
+    ASSERT_NE(dead.find(descriptor), dead.end()) << row;
+    EXPECT_EQ(dead.at(descriptor).sampled, 7) << row;
+  }
+  ASSERT_NE(dead.find("Lcom/x/Outer$1;"), dead.end());
+  EXPECT_EQ(dead.at("Lcom/x/Outer$1;").sampled, 40);
+  auto counts = conf.take_unreported_stable_name_counts();
+  ASSERT_EQ(counts.size(), 1);
+  EXPECT_EQ(counts[0].first, "dead_class_list");
+  EXPECT_EQ(counts[0].second.rows, 1);
+  EXPECT_EQ(counts[0].second.exact, 1);
+  EXPECT_EQ(counts[0].second.unmatched, 0);
+  std::remove(path.c_str());
+}
+
+// An edited class's row, with one class at its site and nothing else naming
+// that class: the dead-class list matches only by the exact step, so the row
+// adds no entry, though the other resolver steps would match that class.
+TEST_F(ConfigFilesTest, dead_class_list_edited_row_takes_no_candidate) {
+  Program p;
+  Scope scope{p.unique, p.named};
+  auto* edited = make_numbered("Lcom/x/Outer$9;", 9);
+  Scope other{edited};
+  auto edited_name = stable_name_of(other, edited);
+  std::replace(edited_name.begin(), edited_name.end(), '/', '.');
+  auto path = write_temp_dead_class_file(bare(edited_name) + "\t0\n");
+  auto conf = make_config("dead_class_list", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(scope);
+  conf.load(scope);
+  EXPECT_TRUE(conf.get_dead_class_list().empty());
+  std::remove(path.c_str());
+}
+
+// A blocked class merged into a class Redex knows by an obfuscated name
+// (`LA0;`): looking the merger up by its source name finds it blocked, although
+// no type has that name.
+TEST_F(ConfigFilesTest, halfnosis_block_list_obfuscated_merger) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  std::replace(unique.begin(), unique.end(), '/', '.');
+  auto path = write_temp_dead_class_file(bare(unique) + "\n");
+  auto conf = make_config("halfnosis_block_list", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  const auto& blocklist = conf.get_halfnosis_block_list();
+  auto* survivor = make_named("LA0;");
+  survivor->set_deobfuscated_name("Lcom/x/Survivor;");
+  ASSERT_EQ(DexType::get_type("Lcom/x/Survivor;"), nullptr);
+  EXPECT_FALSE(blocklist.is_blocked("Lcom/x/Survivor;"));
+  stable_class_key::record_merge(survivor->get_type(), p.unique);
+  EXPECT_TRUE(blocklist.is_blocked(survivor));
+  EXPECT_TRUE(blocklist.is_blocked("Lcom/x/Survivor;"));
+  std::remove(path.c_str());
+}
+
+// An edited class's entry, with one class at its site: the blocklist matches
+// only by the exact step, so the entry blocks nothing, though the other
+// resolver steps would match that class.
+TEST_F(ConfigFilesTest, halfnosis_block_list_edited_entry_blocks_nothing) {
+  Program p;
+  Scope scope{p.unique, p.named};
+  auto* edited = make_numbered("Lcom/x/Outer$9;", 9);
+  Scope other{edited};
+  auto edited_name = stable_name_of(other, edited);
+  std::replace(edited_name.begin(), edited_name.end(), '/', '.');
+  auto path = write_temp_dead_class_file(bare(edited_name) + "\n");
+  auto conf = make_config("halfnosis_block_list", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(scope);
+  conf.load(scope);
+  EXPECT_FALSE(conf.get_halfnosis_block_list().is_blocked(p.unique));
   std::remove(path.c_str());
 }

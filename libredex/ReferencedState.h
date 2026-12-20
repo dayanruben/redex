@@ -434,6 +434,8 @@ class ReferencedState {
    * information of the keep reasons, so it seems worthwhile to forward these
    * arguments to avoid the construction of unused Reason objects when
    * record_keep_reasons() is false.
+   *
+   * save_keep() saves everything this changes but the keep reasons.
    */
   template <class... Args>
   void set_root(Args&&... args) {
@@ -446,10 +448,92 @@ class ReferencedState {
     }
   }
 
+  // Clears the flags that set_root() sets, so the member reads as if no keep
+  // rule matched it. To lift a temporary root, use restore_keep() instead.
   void unset_root() {
     inner_struct.m_keep = false;
     inner_struct.m_unset_allowshrinking = false;
     inner_struct.m_unset_allowobfuscation = false;
+  }
+
+  void set_root_preserving_renamability() {
+    set_root_preserving_renamability(keep_reason::UNKNOWN);
+  }
+
+  /*
+   * Like set_root(), mark this DexMember as a root, which Redex must not
+   * delete. Unlike set_root(), leave whether it may be renamed as it was:
+   * can_rename_if_also_renaming_xml(), and so can_rename(), give the same
+   * answer before and after. If it may be renamed, it stays renamable, as if
+   * a `-keep,allowobfuscation` rule matched it; if it may not, for example
+   * because a `-keepnames` rule matches it, it stays so.
+   *
+   * Use it in a pass's eval_pass for a member that its run_pass needs to
+   * still exist, whatever its name is by then. A root member is still deleted
+   * when Reachability, the analysis behind RemoveUnreachablePass, does not
+   * keep its class, so such a pass roots the class too. Another pass, such as
+   * RenameClassesPassV2, may choose in its own eval_pass which classes it
+   * renames; a set_root() it sees there stops it from renaming them even
+   * after the root is undone.
+   *
+   * The ...args are as for set_root(). save_keep() saves everything this
+   * changes but the keep reasons.
+   */
+  template <class... Args>
+  void set_root_preserving_renamability(Args&&... args) {
+    const bool renamable = can_rename_if_also_renaming_xml();
+    set_root(std::forward<Args>(args)...);
+    if (renamable) {
+      // set_root() disallowed obfuscation; allow it again.
+      inner_struct.m_unset_allowobfuscation = false;
+      set_allowobfuscation();
+    }
+  }
+
+  /*
+   * A pass that roots a member only while it needs it must leave the member's
+   * keep state, which decides whether Redex may delete or rename it, exactly
+   * as it was before the temporary root. unset_root() does not: it leaves the
+   * member as if no keep rule matched it, so a member that `-keepnames`
+   * matched becomes renamable. Instead, save the state with save_keep() before
+   * set_root() or set_root_preserving_renamability(), and hand it to
+   * restore_keep() when done.
+   *
+   * SavedKeep holds the keep state that those two overwrite: whether any
+   * keep rule matched the member, whether a matching rule disallowed
+   * shrinking, whether a matching rule disallowed obfuscation, and whether a
+   * matching rule allowed obfuscation.
+   */
+  class SavedKeep {
+   private:
+    friend class ReferencedState;
+    SavedKeep() = default;
+    bool m_keep{false};
+    bool m_unset_allowshrinking{false};
+    bool m_set_allowobfuscation{false};
+    bool m_unset_allowobfuscation{false};
+  };
+
+  [[nodiscard]] SavedKeep save_keep() const {
+    SavedKeep saved;
+    saved.m_keep = inner_struct.m_keep;
+    saved.m_unset_allowshrinking = inner_struct.m_unset_allowshrinking;
+    saved.m_set_allowobfuscation = inner_struct.m_set_allowobfuscation;
+    saved.m_unset_allowobfuscation = inner_struct.m_unset_allowobfuscation;
+    return saved;
+  }
+
+  // Puts back the flags that set_root() or set_root_preserving_renamability()
+  // overwrites, as save_keep() saved them. If nothing else changed the
+  // member's keep state meanwhile, can_delete(), can_rename() and root() then
+  // answer as they did before. A change to these flags since save_keep(), such
+  // as a set_root() by another pass, is lost. Recorded keep reasons stay as
+  // they are.
+  void restore_keep(const SavedKeep& saved) {
+    inner_struct.m_keep = saved.m_keep;
+    inner_struct.m_unset_allowshrinking = saved.m_unset_allowshrinking;
+    inner_struct.m_set_allowobfuscation = saved.m_set_allowobfuscation;
+    inner_struct.m_unset_allowobfuscation = saved.m_unset_allowobfuscation;
   }
 
   [[nodiscard]] const keep_reason::ReasonPtrSet& keep_reasons() const {
