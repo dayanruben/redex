@@ -15,6 +15,7 @@
 #include "BaselineProfileConfig.h"
 #include "DeterministicContainers.h"
 #include "DexClass.h"
+#include "GlobalConfig.h"
 #include "MethodProfiles.h"
 
 struct ConfigFiles;
@@ -62,6 +63,20 @@ size_t apply_forced_method_flags(const Scope& scope, BaselineProfile* profile);
 // `dex2oat.huge_method_max` in the global config.
 uint32_t get_huge_method_max(const ConfigFiles& conf);
 
+// How a pass models what dex2oat sees of a method: the huge-method limit, and
+// whether the final register allocation has run, which decides how exactly the
+// pass can know the size of the method's dex code. Earlier passes may allocate
+// registers too, but later ones still change them.
+struct Dex2oatModel {
+  uint32_t huge_method_max{DEFAULT_ART_HUGE_METHOD_MAX};
+  bool registers_allocated{false};
+};
+
+// The model for a pass running with `conf`, after the final register
+// allocation if `registers_allocated` (`PassManager::regalloc_has_run`).
+Dex2oatModel get_dex2oat_model(const ConfigFiles& conf,
+                               bool registers_allocated);
+
 // ART's default inline_max_code_units_ (art/compiler/driver/compiler_options.h,
 // kDefaultInlineMaxCodeUnits). The optimizing compiler does not inline a
 // callee with more code units.
@@ -101,14 +116,26 @@ enum class UncompilableReason {
 };
 
 // Code units in the sense of ART's `InsnsSizeInCodeUnits()`, i.e. what the
-// size gates compare against. With the CFG built, it adds one unit per goto
-// the block order needs (`cfg.get_size_adjustment()`), so a caller outside a
-// pass that has not built it gets the unadjusted estimate.
+// size gates compare against.
 //
-// Not a pure query: that block ordering first simplifies the CFG (removes
-// unreachable and empty blocks, may shrink the register count). So never
-// call it for a method another thread is reading.
-uint32_t dex2oat_code_units(DexMethod* method);
+// Once `dex2oat.registers_allocated`, it is what the backend emits for the
+// method's code as it is when asked
+// (`instruction_lowering::emitted_code_units`), and it leaves the code
+// unchanged. A later pass can still change the code. Every `const-string`
+// counts in its 2-unit form: whether a string's index fits 16 bits is decided
+// only when the dex is written, and a `const-string/jumbo` takes one unit more
+// and can change the layout. So a method near the limit can pass the gates and
+// still be too large in the dex, but the gates never drop a method for this.
+//
+// Before register allocation, it is an estimate: every instruction in the form
+// `IRInstruction::size` assumes, plus, with the CFG built, one code unit per
+// goto the CFG's layout needs (`cfg.get_size_adjustment()`); without a CFG, it
+// adds no layout adjustment to the instructions in the list. With the CFG
+// built, this estimate is not a pure query: the block ordering first simplifies
+// the CFG (removes unreachable and empty blocks, may shrink the register
+// count). So never call it before register allocation for a method another
+// thread is reading.
+uint32_t dex2oat_code_units(DexMethod* method, const Dex2oatModel& dex2oat);
 
 // The code units UnreachableLoweringPass adds per `unreachable` instruction,
 // which it replaces with a call of `createAndThrow` and its move-result.
@@ -119,7 +146,7 @@ uint32_t lowered_unreachable_extra_code_units();
 uint32_t dex2oat_code_units_before_unreachable_lowering(DexMethod* method);
 
 UncompilableReason uncompilable_reason(DexMethod* method,
-                                       uint32_t huge_method_max);
+                                       const Dex2oatModel& dex2oat);
 
 // A method's `dex2oat_code_units` and `uncompilable_reason`, for callers that
 // need both. Computing the size may simplify the method's CFG, so never compute
@@ -129,7 +156,8 @@ struct Dex2oatFacts {
   UncompilableReason reason{UncompilableReason::kNone};
 };
 
-Dex2oatFacts compute_dex2oat_facts(DexMethod* method, uint32_t huge_method_max);
+Dex2oatFacts compute_dex2oat_facts(DexMethod* method,
+                                   const Dex2oatModel& dex2oat);
 
 // Whether the profile flags ask dex2oat to compile this entry:
 //   IsHotMethod() || (!IsLowMemoryMode() && IsStartupMethod())
@@ -148,7 +176,7 @@ bool flags_request_compilation(const MethodFlags& flags);
 // the method's CFG, so never ask about a method another thread is reading.
 bool dex2oat_compiles(const BaselineProfile& baseline_profile,
                       DexMethod* method,
-                      uint32_t huge_method_max);
+                      const Dex2oatModel& dex2oat);
 
 // The same for a method whose profile entry has `flags`.
 bool dex2oat_compiles(const MethodFlags& flags, const Dex2oatFacts& facts);
@@ -194,7 +222,7 @@ TopOffSelection select_smallest_topoff_methods(
     const Scope& candidate_scope,
     const BaselineProfile& baseline_profile,
     size_t count,
-    uint32_t huge_method_max,
+    const Dex2oatModel& dex2oat,
     const UnorderedSet<const DexMethod*>* excluded = nullptr);
 
 // Returns a tuple of BaselineProfile and UnorderedMap<std::string,
@@ -202,26 +230,27 @@ TopOffSelection select_smallest_topoff_methods(
 // baseline profile driver as a manual input. The second is a mapping of config
 // name to final baseline profile for every baseline profile that redex is
 // generating. A generated profile whose config sets include_all_startup_classes
-// also holds the classes named in `coldstart_classes` up to the
-// "ColdStart20PctEnd" marker, and their methods that dex2oat can compile (with
-// `huge_method_max`) as hot. Forced method flags are applied unless explicitly
-// deferred.
+// also holds the classes of `scope` named in `coldstart_classes` up to the
+// "ColdStart20PctEnd" marker, and their methods that dex2oat can compile (as
+// `dex2oat` models it) as hot. Forced method flags are applied unless
+// explicitly deferred.
 std::tuple<BaselineProfile, UnorderedMap<std::string, BaselineProfile>>
 get_baseline_profiles(
     const Scope& scope,
     const UnorderedMap<std::string, BaselineProfileConfig>& configs,
     const method_profiles::MethodProfiles& method_profiles,
     const std::vector<std::string>& coldstart_classes,
-    uint32_t huge_method_max,
+    const Dex2oatModel& dex2oat,
     UnorderedSet<const DexMethodRef*>* method_refs_without_def = nullptr,
     bool apply_forced_flags = true);
 
-// get_baseline_profiles with the build's configs, method profiles, cold-start
-// classes and huge-method limit.
+// get_baseline_profiles with the build's configs, method profiles and
+// cold-start classes.
 std::tuple<BaselineProfile, UnorderedMap<std::string, BaselineProfile>>
 get_baseline_profiles(
     const Scope& scope,
     ConfigFiles& conf,
+    const Dex2oatModel& dex2oat,
     UnorderedSet<const DexMethodRef*>* method_refs_without_def = nullptr,
     bool apply_forced_flags = true);
 
@@ -230,9 +259,10 @@ BaselineProfile get_default_baseline_profile(
     const UnorderedMap<std::string, BaselineProfileConfig>& configs,
     const method_profiles::MethodProfiles& method_profiles,
     const std::vector<std::string>& coldstart_classes,
-    uint32_t huge_method_max);
+    const Dex2oatModel& dex2oat);
 
 BaselineProfile get_default_baseline_profile(const Scope& scope,
-                                             ConfigFiles& conf);
+                                             ConfigFiles& conf,
+                                             const Dex2oatModel& dex2oat);
 
 } // namespace baseline_profiles
