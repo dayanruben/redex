@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <sstream>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -15,6 +16,11 @@
 #include "DexClass.h"
 #include "IRAssembler.h"
 #include "PassManager.h"
+#include "ProguardConfiguration.h"
+#include "ProguardMap.h"
+#include "ProguardMatcher.h"
+#include "ProguardParser.h"
+#include "ReachableClasses.h"
 #include "RedexTest.h"
 #include "ScopedCFG.h"
 #include "TypeUtil.h"
@@ -124,6 +130,45 @@ TEST_F(VerticalMergingTest, keepsClassOfProtectedMethod) {
   EXPECT_EQ(run_pass(user), 3);
   EXPECT_EQ(impl->get_super_class(), base->get_type());
   EXPECT_EQ(base_init->get_proto()->get_args()->size(), 0);
+}
+
+// Java: `-keep,allowobfuscation class Handler { void handle(Base); }`. The
+// rule lets `handle` be renamed but keeps it, so reflection may still find it
+// without its name, by its parameter types (for example `getDeclaredMethods()`
+// filtered on `getParameterTypes()`), and call it with a `Base`. Merging `Base`
+// into its only subclass would rewrite that prototype.
+TEST_F(VerticalMergingTest, keepsTypesInPrototypeOfKeptRenamableMethod) {
+  ClassCreator handler_creator(DexType::make_type("Lcom/redextest/Handler;"));
+  handler_creator.set_access(ACC_PUBLIC);
+  handler_creator.set_super(type::java_lang_Object());
+  auto* handle = DexMethod::make_method(
+                     "Lcom/redextest/Handler;.handle:(Lcom/redextest/"
+                     "Base;)V")
+                     ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+  handle->set_code(
+      assembler::ircode_from_string("((load-param-object v0) (return-void))"));
+  handler_creator.add_method(handle);
+  auto* handler = handler_creator.create();
+  auto* user = create_user(kNewImpl);
+
+  Scope scope{base, impl, user, handler};
+  const ProguardMap pg_map;
+  apply_deobfuscated_names({scope}, pg_map);
+  keep_rules::ProguardConfiguration pg_config;
+  std::istringstream rules(
+      "-keep,allowobfuscation class com.redextest.Handler { "
+      "void handle(com.redextest.Base); }");
+  keep_rules::proguard_parser::parse(rules, &pg_config);
+  ASSERT_TRUE(pg_config.ok);
+  keep_rules::process_proguard_rules(pg_map, scope, /* external */ {},
+                                     pg_config,
+                                     /* keep_all_annotation_classes */ false);
+  ASSERT_TRUE(root(handle));
+  ASSERT_TRUE(can_rename(handle));
+
+  EXPECT_EQ(run_pass_on(scope), 4);
+  EXPECT_EQ(impl->get_super_class(), base->get_type());
+  EXPECT_EQ(handle->get_proto()->get_args()->at(0), base->get_type());
 }
 
 // Merging `Impl` away would rewrite the protected method that creates it.
@@ -299,6 +344,61 @@ TEST_F(VerticalMergingTest, keepsAbstractSubclassWithNativeMethod) {
 
   EXPECT_EQ(run_pass_on({parent, child, user}), 3);
   EXPECT_EQ(m->get_class(), child->get_type());
+}
+
+namespace {
+
+// Java: `class Holder { Base e; }`.
+DexClass* create_holder() {
+  ClassCreator creator(DexType::make_type("Lcom/redextest/Holder;"));
+  creator.set_super(type::java_lang_Object());
+  auto* field =
+      DexField::make_field("Lcom/redextest/Holder;.e:Lcom/redextest/Base;")
+          ->make_concrete(ACC_PUBLIC);
+  creator.add_field(field);
+  return creator.create();
+}
+
+void apply_keep_rule(const Scope& scope, const std::string& rule) {
+  const ProguardMap pg_map;
+  apply_deobfuscated_names({scope}, pg_map);
+  keep_rules::ProguardConfiguration pg_config;
+  std::istringstream rules(rule);
+  keep_rules::proguard_parser::parse(rules, &pg_config);
+  ASSERT_TRUE(pg_config.ok);
+  keep_rules::process_proguard_rules(pg_map, scope, /* external */ {},
+                                     pg_config,
+                                     /* keep_all_annotation_classes */ false);
+}
+
+} // namespace
+
+// Without a keep rule, the field's type follows `Base` into `Impl`.
+TEST_F(VerticalMergingTest, retypesFieldWithoutKeepRule) {
+  auto* holder = create_holder();
+  auto* field = holder->get_ifields().front();
+
+  EXPECT_EQ(run_pass_on({base, impl, holder, create_user(kNewImpl)}), 3);
+  EXPECT_EQ(field->get_type(), impl->get_type());
+}
+
+// `-keep,allowobfuscation` lets `Holder.e` be renamed but keeps it, so
+// reflection may still find it without its name, for example a serializer
+// that walks `getDeclaredFields()` and reads `getType()`. Its type must stay
+// `Base`, not become `Impl`.
+TEST_F(VerticalMergingTest, keepsTypeOfKeptObfuscatableField) {
+  auto* holder = create_holder();
+  auto* field = holder->get_ifields().front();
+  auto* user = create_user(kNewImpl);
+  apply_keep_rule({base, impl, holder, user},
+                  "-keep,allowobfuscation class com.redextest.Holder { "
+                  "com.redextest.Base e; }");
+  ASSERT_TRUE(root(field));
+  ASSERT_TRUE(can_rename(field));
+
+  run_pass_on({base, impl, holder, user});
+
+  EXPECT_EQ(field->get_type(), base->get_type());
 }
 
 namespace {
