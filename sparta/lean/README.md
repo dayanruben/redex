@@ -1,0 +1,167 @@
+# LeanSparta
+
+Sparta's Patricia-tree maps and sets in Lean 4, with machine-checked proofs,
+and a differential test that compares them with Sparta's C++ in CI.
+
+## Why a second implementation
+
+Lean checks proofs about Lean code; it cannot prove anything about C++. So
+this package implements Sparta's trees again, in Lean, transcribing the walk
+of each operation in `PatriciaTreeCore.h` (`merge_trees`,
+`intersect_trees`, `diff_trees`, `update_leaf_by_key` and the others) case
+by case, and proves that implementation correct for every well-formed tree
+and every combining function. Sparta's C++ stays the code that runs; nothing
+in it depends on this package. Redex's Sparta analyses keep their state in
+these trees, so a proven model of them is the base for later proven checks
+of analysis results. This is verification-guided development, as AWS did
+for its Cedar authorization language: a proven model in a proof language,
+compared with the production code by tests rather than by proofs.
+
+The link here is `test/DifferentialTest.cpp`. In CI it runs Sparta's
+`PatriciaTreeMap` and `PatriciaTreeSet` and the compiled `Map` and `Set`
+side by side on random operations, and after every step compares their
+contents and their exact tree shapes. Patricia trees with equal contents
+have equal shapes, so a matching shape pins the C++ to the proven trees.
+The two must change together only when results or the contract change: a
+C++ change that keeps every result (a speedup, more node reuse) needs no
+Lean change; one that changes a result fails the test once its random
+operations reach the change, until the C++ or the Lean model and its
+proofs are fixed. A change to the conditions on combining
+functions changes `PatriciaTreeMap.h`, `LeanSparta/Contracts.lean` and
+`Audit.lean` together. Sparta's Rust crate has its own trees and is not
+part of the test yet, so they are neither proven nor tested against this
+model.
+
+## What is proven
+
+For keys of 32 or 64 bits (`UInt32`, `UInt64`, or any other type with a
+`PatriciaKey` instance):
+
+- every operation keeps the shape invariant Sparta assumes (`Tree.WF`):
+  each branch tests one bit, every key under a branch agrees with the
+  branch's prefix on the bits below that bit and sits on the side the bit
+  selects, and no branch has an empty child;
+- every operation is specified by the value of each key in its result, in
+  terms of `find?`, the lookup that serves as the model: insert, remove and
+  update; union, intersection and difference; filter, transform and
+  `erase_all_matching`. These plain operations need no law of the combining
+  function;
+- `leq` compares each key's values, with a missing key standing for the
+  top or the bottom of the value order; `is_subset_of` and equality decide
+  what they say;
+- two well-formed trees with the same contents are the same tree, and
+  iteration lists each binding exactly once;
+- Sparta's shortcuts for subtrees that both operands hold as the same node,
+  and its reuse of unchanged leaves and branches, give the same trees as
+  the plain operations (`LeanSparta/Tree/Shared.lean`). This needs a law
+  only for the values the left operand stores: `f x x = x` for union and
+  intersection, `f x x` the default for difference, and a reflexive `leq`
+  or equality;
+- `Map` and `Set` wrap the trees as Sparta offers them, and each of their
+  operations is specified key by key, by `Map.get` and `Set.contains`. Two
+  maps or sets with the same contents are the same map or set (`Map.ext`,
+  `Set.ext`).
+
+The map operations take, as proof arguments, the conditions that
+`PatriciaTreeMap.h` states for their combining functions
+(`LeanSparta/Contracts.lean`). The default as the identity of union's
+function is what makes the union of maps key by key (`Map.get_unionWith`).
+Difference also takes the default absorbing from the left, although only the
+C++ needs it.
+
+| Operation | Theorems |
+|---|---|
+| `alter` (insert, remove, update) | `find?_alter`, `WF_alter` |
+| `union`, `inter`, `diff` | `find?_union`, `find?_inter`, `find?_diff`, `WF_union`, `WF_inter`, `WF_diff` |
+| `filter`, `transform`, `eraseMatching` | `find?_filter`, `find?_transform`, `find?_eraseMatching`, and their `WF_` theorems |
+| `leq`, `subset`, `equal` | `leq_spec`, `subset_spec`, `equal_spec`, `equal_iff_eq` |
+| shape | `Tree.ext` |
+| iteration | `mem_toList`, `toList_keys_distinct`, `fold_eq_foldl`, `size_eq_length_toList` |
+| shortcuts | `alterS_eq`, `unionS_eq`, `interS_eq`, `diffS_eq`, `leqS_eq`, `subsetS_eq`, `equalS_eq`, `transformS_eq` |
+| maps | `Map.get_update` and the other `Map.get_*` theorems, `Map.leq_iff_get`, `Map.equals_iff`, `Map.ext`, `Map.isEmpty_iff` |
+| sets | `Set.contains_insert` and the other `Set.contains_*` theorems, `Set.isSubsetOf_iff`, `Set.equals_iff`, `Set.ext`, `Set.isEmpty_iff`, `Set.singleton?_eq_some_iff` |
+
+`Audit.lean` pins the statement of each of these theorems and the
+definitions it names, the conditions on combining functions, and the key and
+value types that the compiled operations accept. It also pins each declaration
+whose compiled code runs a different definition, together with that definition
+and its body, and checks that both sides of each such pair require
+`RuntimeFaithful` for the key and the value type. It checks
+that every declaration of every module rests only on Lean's standard axioms
+`propext`, `Classical.choice` and `Quot.sound` (no `sorry`, no native code),
+that no declaration except those compiled operations and their
+implementations runs code the kernel never checked, and that Lean's kernel
+accepts each declaration again. It also
+checks that the kernel rejects a corrupted proof, and that `LeanSparta.lean`
+imports every module, so that the audit sees them all.
+
+## What is modeled, and what is not
+
+The model follows the walk of each operation, so it builds the same trees
+as Sparta: the same keys and values, in the same shape. It does not model:
+
+- which nodes a result reuses: the proofs are about the trees returned. The
+  model keeps an existing leaf in places where Sparta does not, and the
+  other way around (`LeanSparta/Tree/Shared.lean` lists them);
+- calls of the combining function for a key that only one tree holds. In
+  some tree shapes Sparta's maps call it with the default for the missing
+  value; the model gives the result that call has when the default is an
+  identity (union) or absorbing (difference), the laws Sparta's header asks
+  for (`unionOpt`, `diffOpt`);
+- the Booleans that Sparta's `transform` and `erase_all_matching` return,
+  `reference_equals`, and Sparta's hash function (`Set.hash` takes the key
+  hash and the combining function as arguments);
+- Sparta's value interface: values are compared with Lean's equality, where
+  Sparta uses `ValueInterface::equals`, which may treat different values as
+  equal;
+- the key that Sparta's `leq` passes to its comparison, and the pointer and
+  hash comparisons with which `leq` and equality stop early;
+- the separate walk of Sparta's `is_subset_of`, which the model computes as
+  a `leq`;
+- key types other than `UInt32` and `UInt64`, such as Sparta's pointer
+  keys.
+
+## What is assumed
+
+- Lean's kernel and compiler.
+- The compiled pointer comparison behind the shortcuts answers `true` only
+  for equal trees. This needs keys and values whose runtime form keeps all
+  their information; Lean erases types and propositions at runtime (erased
+  proofs do no harm: any two proofs of one proposition are equal). The
+  compiled operations, and the `Map` and `Set` operations built on them,
+  accept only the key and value types that the closed list `Faithful`
+  names, each one this assumption for one type: `UInt8`, `UInt16`,
+  `UInt32`, `UInt64`, `Nat`, `Bool` and `Unit` (see
+  `LeanSparta/Tree/Shared.lean`).
+- That the trees here are Sparta's trees: no proof covers the C++. The
+  differential test checks it on random operations, comparing contents and
+  shapes after every step.
+
+## Layout
+
+| File | Contents |
+|---|---|
+| `LeanSparta/Bits.lean`, `LeanSparta/Key.lean` | bit-vector facts, and keys of any width |
+| `LeanSparta/Tree.lean` | the tree operations |
+| `LeanSparta/Tree/*.lean` | their proofs |
+| `LeanSparta/Tree/Shared.lean` | Sparta's shortcuts for shared subtrees, and the compiled operations |
+| `Audit.lean` | the audit |
+| `LeanSparta/Contracts.lean` | the conditions on combining functions |
+| `LeanSparta/Map.lean`, `LeanSparta/Set.lean` | maps and sets, as Sparta offers them |
+| `test/LeanSpartaExport.lean` | the C interface the differential test calls |
+| `test/DifferentialTest.cpp` | the differential test |
+
+## Build
+
+```
+buck2 build fbsource//xplat/sparta/lean:LeanSparta
+buck2 test fbsource//xplat/sparta/lean:
+```
+
+With Lake, using the toolchain's installation directory:
+
+```
+buck2 build fbsource//third-party/lean-toolchain/4.35.0:stage1-dist
+cd xplat/sparta/lean
+PATH=<stage1-dist>/bin:$PATH lake build
+```
