@@ -334,6 +334,24 @@ cp::WholeProgramState analyze_and_simplify_clinits(
  * value that the read can still return. Relies on L18: for these fields, Redex
  * disregards the default that an object created without a constructor would
  * expose.
+ *
+ * Accounts for L15 (specbreaker.md), which lets a constructor of any
+ * superclass, not only of the direct one, initialize an object: without the
+ * `relaxed_init_inline` option, the inliner inlines a constructor that calls a
+ * superclass's constructor only at a `this(...)` call in another constructor of
+ * its own class. With the option, it may inline such a constructor into any
+ * caller, such as a subclass's constructor or the code that creates an object.
+ * The caller then calls that superclass's constructor directly on the object.
+ * For example, `M()` sets an `int` field `x` to 1, and `T()`, the constructor
+ * of `M`'s subclass `T`, calls the empty `M(boolean)`. Once `M(boolean)` is
+ * inlined into `T()` and deleted, `T()` calls `Object`'s constructor directly.
+ * `M()` is then the only constructor of `M`, but `x` stays 0 on a new `T`, and
+ * replacing reads of `x` on a `T` with 1 would be wrong. So the values at the
+ * end of a class's constructor need not hold for every object of the class or
+ * of its subclasses. This analysis therefore leaves out every class that
+ * `gather_classes_with_skipped_constructors` returns: each class of the app
+ * whose constructors a constructor call in `scope` may skip (never
+ * `java.lang.Object`, whose constructor sets no field).
  */
 cp::WholeProgramState analyze_and_simplify_inits(
     const Scope& scope,
@@ -341,10 +359,11 @@ cp::WholeProgramState analyze_and_simplify_inits(
         init_classes_with_side_effects,
     const XStoreRefs* xstores,
     const UnorderedSet<const DexType*>& blocklist_types,
-    const cp::EligibleIfields& eligible_ifields,
+    const cp::InferableIfields& inferable_ifields,
     const UnorderedSet<const DexField*>& constructor_only_ifields,
     const cp::NullCheckMethods& null_check_methods,
     size_t& possible_cycles) {
+  const auto& eligible_ifields = inferable_ifields.fields;
   const UnorderedSet<DexMethodRef*> pure_methods = get_pure_methods();
   UnorderedSet<const DexField*> eligible_fields;
   insert_unordered_iterable(eligible_fields, eligible_ifields);
@@ -355,9 +374,12 @@ cp::WholeProgramState analyze_and_simplify_inits(
   // reads fields of, which earlier levels have recorded, and no others. A
   // class it reads through a cycle comes in a later level, and a field written
   // outside its own class's <init> is never recorded.
+  const auto classes_with_skipped_constructors =
+      cp::gather_classes_with_skipped_constructors(scope);
   auto analyze_and_simplify_init =
       [&](DexClass* cls) -> std::optional<FieldEnvironment> {
-    if (cls->is_external()) {
+    if (cls->is_external() ||
+        classes_with_skipped_constructors.count(cls->get_type()) != 0u) {
       return std::nullopt;
     }
     auto ctors = cls->get_ctors();
@@ -404,6 +426,17 @@ cp::WholeProgramState analyze_and_simplify_inits(
               &null_check_methods));
       intra_cp.run(env);
       env = intra_cp.get_exit_state_at(cfg.exit_block());
+      for (auto* field : cls->get_ifields()) {
+        auto it = inferable_ifields.observed_from.find(field);
+        if (it != inferable_ifields.observed_from.end() &&
+            !cp::keeps_final_value_from(cfg, intra_cp, field, it->second,
+                                        env.get(field))) {
+          // Other code may read the field while it holds a value that its
+          // final value does not cover, so the class's result marks the field
+          // unknown.
+          env.set(field, ConstantValue::top());
+        }
+      }
 
       // Remove redundant iputs in inits
       cp::Transform::Config transform_config;
@@ -418,6 +451,17 @@ cp::WholeProgramState analyze_and_simplify_inits(
       LocalDce(&init_classes_with_side_effects, pure_methods)
           .dce(cfg, /* normalize_new_instances */ true, is_static(ctor),
                ctor->get_class());
+    }
+    // When constant propagation finds no path to an exit of the constructor,
+    // the exit state is Bottom, as when every path calls a method on null and
+    // nothing catches the exception. No object finishes construction. Yet code
+    // may read the fields of one that escaped before the exception, and
+    // env.set() above does not change a Bottom state. So record nothing:
+    // WholeProgramState::get_field_value then answers Top for every field of
+    // the class. Recording the Bottom state would bind the fields to Bottom, a
+    // claim that they never hold a value.
+    if (env.is_bottom()) {
+      return std::nullopt;
     }
     return env.get_field_environment();
   };
@@ -566,7 +610,7 @@ FinalInlinePassV2::Stats FinalInlinePassV2::run_inline_ifields(
     const init_classes::InitClassesWithSideEffects&
         init_classes_with_side_effects,
     const XStoreRefs* xstores,
-    const cp::EligibleIfields& eligible_ifields,
+    const cp::InferableIfields& inferable_ifields,
     const UnorderedSet<const DexField*>& constructor_only_ifields,
     const cp::NullCheckMethods& null_check_methods,
     const Config& config,
@@ -574,7 +618,7 @@ FinalInlinePassV2::Stats FinalInlinePassV2::run_inline_ifields(
   size_t possible_cycles = 0;
   auto wps = final_inline::analyze_and_simplify_inits(
       scope, init_classes_with_side_effects, xstores, config.blocklist_types,
-      eligible_ifields, constructor_only_ifields, null_check_methods,
+      inferable_ifields, constructor_only_ifields, null_check_methods,
       possible_cycles);
   auto ret = inline_final_gets(stores, scope, conf, min_sdk,
                                init_classes_with_side_effects, xstores, wps,
@@ -610,14 +654,26 @@ void FinalInlinePassV2::run_pass(DexStoresVector& stores,
     const auto constructor_only_ifields = cp::gather_constructor_only_ifields(
         scope, local_pointers::analyze_constructors(scope, {}),
         method_handle_pins);
-    cp::EligibleIfields eligible_ifields =
-        cp::gather_safely_inferable_ifield_candidates(
-            scope, constructor_only_ifields, m_config.allowlist_method_names,
-            *method_override_graph);
-    ifield_stats =
-        run_inline_ifields(scope, conf, min_sdk, init_classes_with_side_effects,
-                           &xstores, eligible_ifields, constructor_only_ifields,
-                           null_check_methods, m_config, &stores);
+    // Relies on L17 (specbreaker.md): consider the stores the constructor
+    // makes to a field before the first point where another thread could get
+    // the object or code outside the constructor could read the field. Redex
+    // treats those stores as already done, in constructor order, for a thread
+    // that gets the object through a data race. For each field, the early-read
+    // check records the constructor instructions where it finds a possible
+    // read or escape. When it checks a callee whose name the option
+    // allowlist_methods_name_checking_ifields_read lists, it skips only the
+    // field reads in that callee's own code.
+    // run_inline_ifields may replace reads outside the constructor with a
+    // constant inferred at normal return. The field must already hold that
+    // constant at every recorded instruction and keep it on every path from
+    // there, including paths that throw.
+    const auto inferable_ifields = cp::gather_inferable_ifields(
+        scope, constructor_only_ifields, m_config.allowlist_method_names,
+        *method_override_graph);
+    ifield_stats = run_inline_ifields(
+        scope, conf, min_sdk, init_classes_with_side_effects, &xstores,
+        inferable_ifields, constructor_only_ifields, null_check_methods,
+        m_config, &stores);
     always_assert(ifield_stats.init_classes == 0);
   }
   mgr.incr_metric("num_static_finals_inlined", sfield_stats.inlined_count);

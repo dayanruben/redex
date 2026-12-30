@@ -183,6 +183,98 @@ class NotAccessedString {
   }
 }
 
+interface IntSource {
+  int get();
+}
+
+class CapturedAfterStore {
+  final int count;
+  final IntSource source;
+  public CapturedAfterStore() {
+    count = 500;
+    // The anonymous class keeps `this` once count already holds 500.
+    source = new IntSource() {
+      public int get() { return count; }
+    };
+  }
+  public int count() { return count; }
+}
+
+class CapturedBeforeStore {
+  final int count;
+  final int early;
+  public CapturedBeforeStore() {
+    IntSource source = new IntSource() {
+      public int get() { return count; }
+    };
+    // Reads count while it is still 0.
+    early = source.get();
+    count = 7;
+  }
+  public int count() { return count; }
+}
+
+class Ticker {
+  static int ticks;
+  static void tick() { ticks++; }
+}
+
+class OverwrittenBeforeEscape {
+  static OverwrittenBeforeEscape last;
+  // Not final, so javac accepts both stores.
+  int count;
+  public OverwrittenBeforeEscape() {
+    count = 1;
+    // The call keeps the build from dropping the first store.
+    Ticker.tick();
+    count = 7;
+    last = this;
+  }
+  public int count() { return count; }
+}
+
+class StoresGetterResult {
+  static Object last;
+  final Object name;
+  final int count;
+  public StoresGetterResult(Object name) {
+    this.name = name;
+    // getName() returns the name, never this object.
+    last = getName();
+    count = 7;
+  }
+  public Object getName() { return name; }
+  public int count() { return count; }
+}
+
+class StoresSelf {
+  static StoresSelf last;
+  static int early;
+  final int count;
+  public StoresSelf() {
+    last = self();
+    // Reads count through `last` while it is still 0.
+    early = read(last);
+    count = 7;
+  }
+  public StoresSelf self() { return this; }
+  static int read(StoresSelf s) { return s.count; }
+  public int count() { return count; }
+}
+
+class NotReturnedThroughRecursion {
+  static Object last;
+  final int count;
+  public NotReturnedThroughRecursion() {
+    // a and b return each other's result or null, never this object.
+    last = a(this, 3);
+    count = 7;
+  }
+  static Object a(Object x, int n) { return b(x, n); }
+  static Object b(Object x, int n) { return n > 0 ? a(x, n - 1) : null; }
+  public int count() { return count; }
+}
+
 public class InlineFinalInstanceFieldTest {
   @Test
   public void testEncodableFinal() {
@@ -292,5 +384,46 @@ public class InlineFinalInstanceFieldTest {
     NotAccessedString b = new NotAccessedString();
     assertThat(b.s.length()).isEqualTo(4);
     assertThat(b.x).isEqualTo(42);
+  }
+
+  @Test
+  public void testCapturedAfterStore() {
+    CapturedAfterStore a = new CapturedAfterStore();
+    assertThat(a.count()).isEqualTo(500);
+    assertThat(a.source.get()).isEqualTo(500);
+  }
+
+  @Test
+  public void testCapturedBeforeStore() {
+    CapturedBeforeStore a = new CapturedBeforeStore();
+    assertThat(a.early).isEqualTo(0);
+    assertThat(a.count()).isEqualTo(7);
+  }
+
+  @Test
+  public void testOverwrittenBeforeEscape() {
+    assertThat(new OverwrittenBeforeEscape().count()).isEqualTo(7);
+  }
+
+  @Test
+  public void testStoresGetterResult() {
+    StoresGetterResult a = new StoresGetterResult("name");
+    assertThat(StoresGetterResult.last).isEqualTo("name");
+    assertThat(a.count()).isEqualTo(7);
+  }
+
+  @Test
+  public void testStoresSelf() {
+    StoresSelf a = new StoresSelf();
+    assertThat(StoresSelf.early).isEqualTo(0);
+    assertThat(a.count()).isEqualTo(7);
+    assertThat(StoresSelf.read(a)).isEqualTo(7);
+  }
+
+  @Test
+  public void testNotReturnedThroughRecursion() {
+    NotReturnedThroughRecursion a = new NotReturnedThroughRecursion();
+    assertThat(NotReturnedThroughRecursion.last).isNull();
+    assertThat(a.count()).isEqualTo(7);
   }
 }
