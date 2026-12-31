@@ -13,6 +13,7 @@
 #include <queue>
 
 #include "ClassHierarchy.h"
+#include "ConcurrentContainers.h"
 #include "Debug.h"
 #include "LiveRange.h"
 #include "MethodOverrideGraph.h"
@@ -489,6 +490,12 @@ class ReturnSummaries {
   // in the same round.
   bool summarize(const DexMethod* method);
 
+  // Whether a target other than the callee that insn may dispatch to, on any
+  // receiver, may return "this" (see DispatchTargets::for_each_other_target).
+  // False when the callee is nullptr or insn does not dispatch.
+  bool dispatch_returns_this(const IRInstruction* insn,
+                             const DexMethod* callee);
+
   const DispatchTargets& m_dispatch_targets;
   const ThisTypes& m_this_types;
   // The solved summaries.
@@ -504,6 +511,12 @@ class ReturnSummaries {
   bool m_read_unfinished{false};
   // Whether the round changed a summary.
   bool m_changed{false};
+  // For each callee, dispatch_returns_this's answer. Computing it may read
+  // the summary of every other method that a call to the callee may run on
+  // any receiver, and many calls resolve to the same callee. Only an answer
+  // whose computation starts while no summary is being computed is kept:
+  // every summary it reads is then solved, so the answer never changes.
+  UnorderedMap<const DexMethod*, bool> m_dispatch_returns_this;
 };
 
 /**
@@ -670,7 +683,26 @@ bool ReturnSummaries::may_return_this(const IRInstruction* insn,
     return false;
   }
   const auto* callee = resolve_invoke_method(insn, caller);
-  bool res = returns_this(callee);
+  const bool callee_returns_this = returns_this(callee);
+  if (callee_returns_this) {
+    return true;
+  }
+  const bool other_target_returns_this = dispatch_returns_this(insn, callee);
+  return other_target_returns_this;
+}
+
+bool ReturnSummaries::dispatch_returns_this(const IRInstruction* insn,
+                                            const DexMethod* callee) {
+  if (callee == nullptr || !DispatchTargets::dispatches(insn)) {
+    return false;
+  }
+  auto it = m_dispatch_returns_this.find(callee);
+  if (it != m_dispatch_returns_this.end()) {
+    return it->second;
+  }
+  // While a summary is being computed, the targets' summaries may still change.
+  const bool solving = !m_computing.empty();
+  bool res = false;
   // "this" may be an argument rather than the receiver, so the receiver
   // may be any object.
   m_dispatch_targets.for_each_other_target(
@@ -681,6 +713,9 @@ bool ReturnSummaries::may_return_this(const IRInstruction* insn,
         const bool target_returns_this = returns_this(target);
         res = target_returns_this;
       });
+  if (!solving) {
+    m_dispatch_returns_this.emplace(callee, res);
+  }
   return res;
 }
 
@@ -753,6 +788,93 @@ bool ReturnSummaries::summarize(const DexMethod* method) {
 }
 } // namespace check_this
 
+/**
+ * all_implemented checks an abstract method declared by an app class that is
+ * not an interface. It returns true only when, for every non-abstract app
+ * subclass, the nearest declaration of the method in the subclass or a
+ * superclass is an app method with code, not excluded from optimization, that
+ * overrides the abstract method (see implements_in_input). It returns false
+ * when such a nearest declaration is:
+ * - the abstract method itself, which has no code (this can happen after
+ *   inconsistent separate compilation);
+ * - a declaration without code, such as a native method;
+ * - a method excluded from optimization, whose code at run time may differ
+ *   from its body;
+ * - for a package-private method, a declaration in another package. Such a
+ *   declaration can still override the method through an intermediate class
+ *   (JVMS 5.4.5), but implements_in_input does not check for that, so
+ *   all_implemented returns false.
+ * EarlyReadFinder::may_run uses the negation: it is true when all_implemented
+ * returns false. It is also true, without consulting all_implemented, for an
+ * interface method and for a method that is unresolved, external, not
+ * abstract or excluded from optimization. This class does not use
+ * method_override_graph::resolve_call_targets, because that function leaves
+ * out a resolution to the abstract method, and here such a resolution counts
+ * as unseen code. Thread-safe.
+ */
+class AbstractTypeImplementations {
+ public:
+  // concrete_subtypes maps each app class that declares an abstract method
+  // to the non-abstract app classes that extend it.
+  explicit AbstractTypeImplementations(
+      ConcurrentMap<const DexType*, std::vector<const DexClass*>>
+          concrete_subtypes)
+      : m_concrete_subtypes(std::move(concrete_subtypes)) {}
+
+  bool all_implemented(const DexMethod* method) const {
+    return *m_all_implemented
+                .get_or_create_and_assert_equal(
+                    method,
+                    [&](const DexMethod* m) {
+                      // Complete before the first lookup and never written
+                      // again.
+                      const auto* classes =
+                          m_concrete_subtypes.get_unsafe(m->get_class());
+                      // No non-abstract app class extends the method's
+                      // class. This check assumes that no external class
+                      // extends an app class. Relies on L10
+                      // (specbreaker.md): no class missing from the input
+                      // extends one either. So the method never runs.
+                      if (classes == nullptr) {
+                        return true;
+                      }
+                      return std::all_of(classes->begin(), classes->end(),
+                                         [&](const DexClass* cls) {
+                                           return implements_in_input(cls, m);
+                                         });
+                    })
+                .first;
+  }
+
+ private:
+  // Whether the nearest declaration of the method in the class or a
+  // superclass is an app method with code that is not excluded from
+  // optimization and overrides `method`. For a package-private `method`, it
+  // also requires that declaration to be in the same package. For example,
+  // `p.Impl` extends `p.Base`, and both declare a package-private `m()`. A
+  // `q.QSub` that extends `p.Impl` and declares `m()` overrides neither, so
+  // a call of `p.Base.m()` on a `q.QSub` runs `p.Impl.m()`. The package
+  // check can also reject a real override. Suppose instead that
+  // `p.Impl.m()` and `q.QSub.m()` are public. Then `q.QSub.m()` overrides
+  // `p.Base.m()` through `p.Impl.m()`. The check still returns false because
+  // the nearest declaration is in `q`. This is safe: the finder treats the
+  // call as unknown code.
+  static bool implements_in_input(const DexClass* cls,
+                                  const DexMethod* method) {
+    const auto* impl =
+        find_class_chain_vmethod(cls, method->get_name(), method->get_proto());
+    if (impl == nullptr || !method::is_optimizable(impl)) {
+      return false;
+    }
+    return !is_package_private(method) ||
+           type::same_package(impl->get_class(), method->get_class());
+  }
+
+  const ConcurrentMap<const DexType*, std::vector<const DexClass*>>
+      m_concrete_subtypes;
+  mutable InsertOnlyConcurrentMap<const DexMethod*, bool> m_all_implemented;
+};
+
 // For each instance field of a class, the instructions of its only
 // constructor at or after which code may read the field before the
 // constructor returns.
@@ -770,9 +892,11 @@ using Observations =
 class EarlyReadFinder {
  public:
   EarlyReadFinder(const DispatchTargets& dispatch_targets,
+                  const AbstractTypeImplementations& impls,
                   const UnorderedSet<std::string>& allowlist_method_names,
                   const DexClass* ifield_cls)
       : m_dispatch_targets(dispatch_targets),
+        m_impls(impls),
         m_allowlist_method_names(allowlist_method_names),
         m_ifield_cls(ifield_cls),
         m_this_types(dispatch_targets.this_types()),
@@ -956,9 +1080,36 @@ class EarlyReadFinder {
 
  private:
   /**
-   * Visits the callee of the invoke instruction, and the other methods that
-   * it may dispatch to on an instance of ifield_cls or, when any_receiver is
-   * set, on any receiver, for the operands marked in this_args. Returns false
+   * Whether a dispatching call to the method may run the method itself, or
+   * code this check does not see. An abstract method has no code: a call to
+   * it runs an override from the receiver's class chain, or a default
+   * method. ART checks that the receiver of a virtual call is an instance of
+   * the class that declares the resolved method, or of a subclass. When the
+   * method is not external, that class is an app class. This check assumes
+   * that no external class extends an app class. Relies on L10
+   * (specbreaker.md): no type missing from the input extends one either. So
+   * every receiver is an instance of a non-abstract app class. When
+   * all_implemented holds, the override that such a receiver runs is an app
+   * method with code, and DispatchTargets::for_each_other_target visits it. A
+   * method of an interface may always run: the runtime may create an object
+   * that implements the interface without an app class, such as a proxy or an
+   * annotation instance, and its code is unseen. Nothing is known about an
+   * unresolved or external method, nor about one excluded from
+   * optimization, whose build-time code may differ from what runs.
+   */
+  bool may_run(const DexMethod* method) const {
+    return method == nullptr || method->is_external() ||
+           method->rstate.no_optimizations() || !is_abstract(method) ||
+           is_interface(type_class(method->get_class())) ||
+           !m_impls.all_implemented(method);
+  }
+
+  /**
+   * Visits the methods that the invoke instruction may run, for the operands
+   * marked in this_args: its callee, and the other methods that it may
+   * dispatch to on an instance of ifield_cls or, when any_receiver is set, on
+   * any receiver. The callee is skipped when the call dispatches and the
+   * callee cannot run (see may_run). Returns false
    * only after observe_all(), not when the reads found cover every field:
    * until the next record(), further search cannot add a field.
    */
@@ -966,25 +1117,66 @@ class EarlyReadFinder {
                               const DexMethod* callee,
                               const std::vector<bool>& this_args,
                               bool any_receiver) {
-    bool keep_going = visit_method(callee, this_args);
+    // When may_run(callee) is false, a dispatching call runs only the other
+    // targets below, never the callee. An invoke-super does not dispatch: it
+    // runs its target alone, so visit_method treats an abstract target as
+    // unknown code.
+    const bool keep_going =
+        (DispatchTargets::dispatches(insn) && !may_run(callee)) ||
+        visit_method(callee, this_args);
+    // When visit_method returns false, observe_all() has already counted every
+    // field as read, so the other targets cannot add a read, and their list
+    // need not be built.
+    if (!keep_going) {
+      return false;
+    }
     // The other targets depend only on the callee and on any_receiver. They
     // are enumerated again only when this_args marks a parameter that no
     // earlier call since the last record() marked for the callee. Otherwise
     // earlier calls have visited each target with these parameters, or are
     // still visiting them and stop early only once every field counts as read.
     if (!DispatchTargets::dispatches(insn)) {
-      return keep_going;
+      return true;
     }
     auto& dispatched =
         any_receiver ? m_dispatched_on_any_receiver : m_dispatched_on_this;
     if (!mark_params(this_args, &dispatched[callee])) {
-      return keep_going;
+      return true;
     }
-    m_dispatch_targets.for_each_other_target(
-        insn, callee, any_receiver, [&](const DexMethod* target) {
-          keep_going = keep_going && visit_method(target, this_args);
-        });
-    return keep_going;
+    for (const auto* target : get_other_targets(insn, callee, any_receiver)) {
+      if (!visit_method(target, this_args)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * The other targets that insn, a dispatching call to the callee, may run (see
+   * DispatchTargets::for_each_other_target). For a dispatching call they depend
+   * only on the callee and any_receiver. Suppose `other` has type `Base` and
+   * `Base.check` is an empty app method that Redex may optimize, so visiting it
+   * adds no read and does not stop the search. In `other.check(this)`, `other`
+   * can be any `Base`. It need not be the object under construction.
+   * visit_invoke sets any_receiver because `this` is passed as an argument
+   * other than the receiver. The list then includes every non-abstract override
+   * of `Base.check` in the override graph. Each time record() records a call in
+   * the constructor or a point where the object escapes, it forgets which
+   * methods the finder visited, so a later call in the constructor can lead to
+   * the same callee again. The finder therefore builds each list once and keeps
+   * it.
+   */
+  const std::vector<const DexMethod*>& get_other_targets(
+      const IRInstruction* insn, const DexMethod* callee, bool any_receiver) {
+    auto& other_targets = any_receiver ? m_other_targets_on_any_receiver
+                                       : m_other_targets_on_this;
+    auto [it, inserted] = other_targets.try_emplace(callee);
+    if (inserted) {
+      m_dispatch_targets.for_each_other_target(
+          insn, callee, any_receiver,
+          [&](const DexMethod* target) { it->second.push_back(target); });
+    }
+    return it->second;
   }
 
   /**
@@ -997,9 +1189,11 @@ class EarlyReadFinder {
    * cached per method and this_args. Caching is safe: the answer depends only
    * on the method, the class definitions Redex sees (external classes
    * included), this_args and the summaries in m_return_summaries.
-   * m_return_summaries only gains summaries. Computing one never calls back
-   * into the finder, so the finder reads only finished summaries, which
-   * ReturnSummaries keeps and never recomputes.
+   * The finder asks m_return_summaries only while no summary is being
+   * computed: computing a summary never calls back into the finder. So each
+   * answer comes from solved summaries, which ReturnSummaries keeps, and
+   * ReturnSummaries also keeps each dispatch_returns_this answer it computes
+   * then. An answer the finder has read therefore never changes.
    */
   std::optional<std::vector<check_this::ThisInvoke>> find_invokes_on_this(
       const DexMethod* method, const std::vector<bool>& this_args) {
@@ -1070,8 +1264,9 @@ class EarlyReadFinder {
    * Records insn for each field observed since the last record(), or for
    * every field after observe_all(). Then forgets the visited methods: a
    * method that this instruction reached may also run from a later one, and
-   * its reads must be recorded there too. find_invokes_on_this's cache
-   * stays: its answers do not depend on the constructor instruction.
+   * its reads must be recorded there too. The caches of find_invokes_on_this
+   * and get_other_targets stay: their answers do not depend on the
+   * constructor instruction.
    */
   void record(const IRInstruction* insn) {
     for (auto* field : m_ifield_cls->get_ifields()) {
@@ -1087,6 +1282,7 @@ class EarlyReadFinder {
   }
 
   const DispatchTargets& m_dispatch_targets;
+  const AbstractTypeImplementations& m_impls;
   const UnorderedSet<std::string>& m_allowlist_method_names;
   const DexClass* m_ifield_cls;
   // The types that the object under construction may be an instance of (see
@@ -1114,6 +1310,13 @@ class EarlyReadFinder {
   // The same, for the other targets on a receiver that may be another object.
   UnorderedMap<const DexMethod*, std::vector<bool>>
       m_dispatched_on_any_receiver;
+  // For each callee, the list that get_other_targets built for calls on an
+  // instance of ifield_cls or a subclass.
+  UnorderedMap<const DexMethod*, std::vector<const DexMethod*>>
+      m_other_targets_on_this;
+  // The same, for calls on any receiver.
+  UnorderedMap<const DexMethod*, std::vector<const DexMethod*>>
+      m_other_targets_on_any_receiver;
   // The fields observed since the last record(). When m_observes_all is set,
   // every field counts as observed, whatever this set holds.
   UnorderedSet<const DexField*> m_observed;
@@ -1170,21 +1373,56 @@ find_early_observations(const Scope& scope,
     auto* code = ctor->get_code();
     code->cfg().calculate_exit_block();
   });
-  walk::parallel::classes(
-      relevant_classes,
-      [&observations, &override_graph, &hierarchy,
-       &allowlist_method_names](DexClass* cls) {
-        auto* ctor = cls->get_ctors().front();
-        auto* code = ctor->get_code();
-        always_assert(code != nullptr);
-        DispatchTargets dispatch_targets(override_graph, hierarchy, cls);
-        EarlyReadFinder finder(dispatch_targets, allowlist_method_names, cls);
-        finder.visit_constructor(ctor);
-        for (const auto& [field, insns] :
-             UnorderedIterable(finder.observations())) {
-          observations.emplace(field, insns);
-        }
-      });
+  if (relevant_classes.empty()) {
+    return observations;
+  }
+  // For each app class that declares an abstract method, the non-abstract
+  // app classes that extend it. `scope` holds the app classes, not the
+  // external ones. Treating this list as every possible receiver's class
+  // assumes that no external class extends the app class. Relies on L10
+  // (specbreaker.md): no class missing from the input extends one either.
+  ConcurrentMap<const DexType*, std::vector<const DexClass*>> concrete_subtypes;
+  walk::parallel::classes(scope, [&](DexClass* cls) {
+    if (is_interface(cls)) {
+      return;
+    }
+    // The app classes in the superclass chain of cls, cls included, that
+    // declare an abstract method.
+    std::vector<const DexType*> classes_with_abstract_methods;
+    for (const DexClass* c = cls; c != nullptr;) {
+      if (!c->is_external() &&
+          std::any_of(c->get_vmethods().begin(), c->get_vmethods().end(),
+                      [](const DexMethod* m) { return is_abstract(m); })) {
+        classes_with_abstract_methods.push_back(c->get_type());
+      }
+      const auto* super_type = c->get_super_class();
+      c = super_type == nullptr ? nullptr : type_class(super_type);
+    }
+    if (!is_abstract(cls)) {
+      for (const auto* type : classes_with_abstract_methods) {
+        concrete_subtypes.update(
+            type, [&](const DexType*, std::vector<const DexClass*>& classes,
+                      bool) { classes.push_back(cls); });
+      }
+    }
+  });
+  AbstractTypeImplementations impls(std::move(concrete_subtypes));
+  walk::parallel::classes(relevant_classes,
+                          [&observations, &override_graph, &hierarchy, &impls,
+                           &allowlist_method_names](DexClass* cls) {
+                            auto* ctor = cls->get_ctors().front();
+                            auto* code = ctor->get_code();
+                            always_assert(code != nullptr);
+                            DispatchTargets dispatch_targets(override_graph,
+                                                             hierarchy, cls);
+                            EarlyReadFinder finder(dispatch_targets, impls,
+                                                   allowlist_method_names, cls);
+                            finder.visit_constructor(ctor);
+                            for (const auto& [field, insns] :
+                                 UnorderedIterable(finder.observations())) {
+                              observations.emplace(field, insns);
+                            }
+                          });
   return observations;
 }
 

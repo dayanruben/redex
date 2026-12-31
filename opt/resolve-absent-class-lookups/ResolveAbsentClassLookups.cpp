@@ -120,6 +120,8 @@ std::optional<std::string> descriptor_of_binary_name(std::string_view name) {
   return java_names::external_to_internal(name);
 }
 
+// Relies on L31: a class under one of `closed_world_prefixes` that is missing
+// from the input cannot be loaded at run time either.
 bool is_absent_from_closed_world(
     std::string_view descriptor,
     const std::vector<std::string>& closed_world_prefixes) {
@@ -141,6 +143,8 @@ struct Lookup {
 
 // Replaces the instruction at `it` with code that throws a new exception of
 // the type `lookup.failure` names, with `lookup.message` as its message.
+// Relies on L19: the message is loaded as a string literal that the input may
+// not contain.
 void replace_with_throw(cfg::ControlFlowGraph& cfg,
                         const cfg::InstructionIterator& it,
                         const Lookup& lookup) {
@@ -243,6 +247,10 @@ ResolveAbsentClassLookupsPass::process_for_code(
     return it == def_uses.end() || it->second.empty();
   };
 
+  // Relies on L12: no class loader that a replaced lookup would have asked runs
+  // code that the app can observe. Relies on L14: an OutOfMemoryError or
+  // StackOverflowError that the lookup could throw may happen elsewhere or not
+  // at all.
   for (const auto& lookup : lookups) {
     auto it = cfg.find_insn(lookup.insn);
     if (it.is_end()) {

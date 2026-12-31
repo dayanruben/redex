@@ -78,6 +78,7 @@
 #include "ProguardReporting.h"
 #include "ReachableClasses.h"
 #include "RedexContext.h"
+#include "RedexException.h"
 #include "RedexProperties.h"
 #include "RedexPropertiesManager.h"
 #include "RedexPropertyCheckerRegistry.h"
@@ -1537,9 +1538,9 @@ void redex_frontend(ConfigFiles& conf, /* input */
   }
   // From here on, Redex relies on the class hierarchy properties that the JVM
   // specification and ART guarantee.
-  auto class_hierarchy_errors = check_class_hierarchy(scope);
-  // The message argument is evaluated only when the assertion fails.
-  always_assert_type_log(!class_hierarchy_errors, RedexError::INVALID_DEX, "%s",
+  const auto class_hierarchy_errors = check_class_hierarchy(scope);
+  always_assert_type_log(!class_hierarchy_errors,
+                         RedexError::INVALID_INPUT_CLASS_HIERARCHY, "%s",
                          class_hierarchy_errors->c_str());
   // Remove an earlier run's key file even when this run writes none
   // (`--stop-pass`, `preserve_input_dexes`, option off), so no reader gets
@@ -2097,22 +2098,20 @@ int main(int argc, char* argv[]) {
   // For better stacks in abort dumps.
   set_abort_if_not_this_thread();
 
-  // For Breadcrumbs issues, do not throw, do not print stack trace. Improves
-  // error readability.
-  redex_debug::set_exc_type_as_abort(RedexError::REJECTED_CODING_PATTERN);
-  redex_debug::disable_stack_trace_for_exc_type(
-      RedexError::REJECTED_CODING_PATTERN);
-
-  // Duplicate classes in the input are an input error, not a Redex crash.
-  redex_debug::set_exc_type_as_abort(RedexError::DUPLICATE_CLASSES);
-  redex_debug::disable_stack_trace_for_exc_type(RedexError::DUPLICATE_CLASSES);
-
-  // Input type check issues are a straight issue, not a Redex crash.
-  redex_debug::set_exc_type_as_abort(RedexError::TYPE_CHECK_ERROR);
-  redex_debug::disable_stack_trace_for_exc_type(RedexError::TYPE_CHECK_ERROR);
-  redex_debug::set_exc_type_as_abort(RedexError::TYPEDEF_ANNO_CHECKER_ERROR);
-  redex_debug::disable_stack_trace_for_exc_type(
-      RedexError::TYPEDEF_ANNO_CHECKER_ERROR);
+  for (const auto type : {
+           RedexError::REJECTED_CODING_PATTERN,
+           RedexError::DUPLICATE_CLASSES,
+           RedexError::TYPE_CHECK_ERROR,
+           RedexError::TYPEDEF_ANNO_CHECKER_ERROR,
+           RedexError::INVALID_BETAMAP,
+           RedexError::UNSATISFIED_ANALYSIS_PASS,
+           RedexError::UNKNOWN_CONFIGURED_PASS,
+           RedexError::UNSUPPORTED_DEX_CONFIGURATION,
+           RedexError::INVALID_INPUT_CLASS_HIERARCHY,
+       }) {
+    redex_debug::set_exc_type_as_abort(type);
+    redex_debug::disable_stack_trace_for_exc_type(type);
+  }
 
   auto maybe_global_profile =
       ScopedCommandProfiling::maybe_from_env("GLOBAL_", "global");
@@ -2127,7 +2126,7 @@ int main(int argc, char* argv[]) {
   double cpu_time_s;
 
   CrashFile crash_file;
-  {
+  try {
     Timer redex_all_main_timer("redex-all main()");
 
     g_redex = new RedexContext();
@@ -2341,6 +2340,10 @@ int main(int argc, char* argv[]) {
 
     Timer::scope("Freeing global memory", [&] { delete g_redex; });
     cpu_time_s = ((double)std::clock()) / CLOCKS_PER_SEC;
+  } catch (const redex::NoStackTraceException& error) {
+    std::cerr << error.what() << '\n';
+    crash_file.set_ok();
+    return EXIT_FAILURE;
   }
   // now that all the timers are done running, we can collect the data
   stats["output_stats"]["time_stats"] = get_times(cpu_time_s);

@@ -1119,6 +1119,9 @@ SharedState::SharedState(
   // before such a call even if that initializer changes it, relying on L02
   // (see "Static initializer timing and order" in
   // website/docs/fb/redex_team_internal/redex_introduction/decided_non_bugs.md).
+  // Relies on L12 for `Class.forName(String)`: loading the class through the
+  // caller's class loader, even one the app defines, runs no code that the app
+  // can observe. L02, above, covers a static initializer that the call runs.
   //
   // The list of methods is not exhaustive; it was derived by observing the most
   // common barriers encountered in real-life code, and then studying their spec
@@ -1260,6 +1263,8 @@ const method_override_graph::Graph* SharedState::get_method_override_graph()
 
 void SharedState::init_method_barriers(const Scope& scope) {
   Timer t("init_method_barriers");
+  // Relies on L33: a call of a method that an `-assumenosideeffects` rule
+  // matches writes nothing, so it is no barrier.
   auto iterations = compute_locations_closure(
       scope, m_method_override_graph.get(),
       [&](DexMethod* method) -> std::optional<LocationsAndDependencies> {
@@ -1471,6 +1476,8 @@ CseUnorderedLocationSet SharedState::get_relevant_written_locations(
   auto* method_ref = insn->get_method();
   DexMethod* method = resolve_method(method_ref, opcode_to_search(insn));
   CseUnorderedLocationSet written_locations;
+  // Relies on L33: a call of a method that an `-assumenosideeffects` rule
+  // matches writes no location.
   if (!process_base_and_overriding_methods(
           m_method_override_graph.get(), method, &m_safe_method_defs,
           /* ignore_methods_with_assumenosideeffects */ true,
@@ -1527,6 +1534,10 @@ bool SharedState::has_potential_unboxing_method(
   return false;
 }
 
+// Relies on L33 for a method that `pure_methods` lists: equal arguments
+// suffice to reuse a call's result. A conditionally pure method (one whose
+// result also depends on locations it reads, see
+// `compute_conditionally_pure_methods`) also needs those locations unchanged.
 bool SharedState::has_pure_method(const IRInstruction* insn) const {
   auto* method_ref = insn->get_method();
   if (m_pure_methods.find(method_ref) != m_pure_methods.end()) {

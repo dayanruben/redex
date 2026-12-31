@@ -27,7 +27,10 @@ enum RedexError {
   INVALID_DEX = 12,
   INVALID_JAVA = 13,
   TYPEDEF_ANNO_CHECKER_ERROR = 14,
-  MAX = 14,
+  UNKNOWN_CONFIGURED_PASS = 15,
+  UNSUPPORTED_DEX_CONFIGURATION = 16,
+  INVALID_INPUT_CLASS_HIERARCHY = 17,
+  MAX = INVALID_INPUT_CLASS_HIERARCHY,
 };
 
 class RedexException : public std::exception {
@@ -48,6 +51,13 @@ class RedexException : public std::exception {
 };
 
 namespace redex {
+
+// An expected failure that redex-all reports without a crash backtrace.
+// Other RedexExceptions must still take the normal crash path.
+class NoStackTraceException : public RedexException {
+ public:
+  using RedexException::RedexException;
+};
 
 class InvalidDexException : public RedexException {
  public:
@@ -89,12 +99,13 @@ class InvalidJavaException : public RedexException {
       : RedexException(RedexError::INVALID_JAVA, message, extra_info) {}
 };
 
-class DuplicateClassesException : public RedexException {
+class DuplicateClassesException : public NoStackTraceException {
  public:
   explicit DuplicateClassesException(
       const std::string& message,
       const std::map<std::string, std::string>& extra_info = {})
-      : RedexException(RedexError::DUPLICATE_CLASSES, message, extra_info) {}
+      : NoStackTraceException(
+            RedexError::DUPLICATE_CLASSES, message, extra_info) {}
 };
 
 } // namespace redex
