@@ -15,35 +15,30 @@ Building this file checks these things, and fails when any changes:
 1. the exact statement of each main theorem (`#guard_msgs` around `#check`),
    so a weakened statement cannot pass unnoticed;
 2. the definitions those statements name without unfolding them (`WF`,
-   `find?`, `EqTestSound`, the conditions on combining functions and the
-   others), the key instances, and the key and value types the compiled
-   operations accept (`RuntimeFaithful` and its closed list `Faithful`), so
-   a changed definition cannot change what a pinned statement means
-   unnoticed;
-3. every declaration whose compiled code runs a different definition
-   (`@[implemented_by]`), with that definition, which must be the shortcut
-   operation (`*S`) applied to Lean's address comparison `ptrEq` and to the
-   definition's own parameters, in order; the declaration and the definition
-   must each require `RuntimeFaithful` for the key and the value type;
-4. every declaration of every LeanSparta module, private ones and the ones
+   `find?`, `EqTestSound`, the conditions on combining functions,
+   `ValueInterface` and the others), each named definition of the
+   interval model, the key instances, and the equality instances of maps
+   and sets, which the kernel is also shown to evaluate, so a changed
+   definition cannot change what a pinned statement means unnoticed;
+3. every declaration of every LeanSparta module, private ones and the ones
    Lean generates included: none is an axiom; each rests only on Lean's
    standard axioms `propext`, `Classical.choice` and `Quot.sound`, so no
    `sorry` (`sorryAx`) and no native-code axiom (`Lean.ofReduceBool`,
-   `bv_decide`'s) is behind any of them; none is `opaque`, `@[extern]` or
-   `@[csimp]`; and none is `unsafe` or `@[implemented_by]` unless
-   `compiledCode` lists it;
-5. that Lean's kernel accepts every declaration of every LeanSparta module
+   `bv_decide`'s) is behind any of them; and none compiles to code other
+   than its definition: none is `opaque`, `partial def`, `@[extern]`,
+   `@[csimp]`, `@[implemented_by]` or `unsafe`;
+4. that Lean's kernel accepts every declaration of every LeanSparta module
    when they are added again, so none was stored without its check (as
    `debug.skipKernelTC` allows), and that no LeanSparta module uses the
    module system;
-6. that Lean's kernel rejects a corrupted proof: the proof of
+5. that Lean's kernel rejects a corrupted proof: the proof of
    `find?_inter` offered for the statement of `find?_union`. The same check
    with `find?_union`'s own proof must pass, so the rejection comes from the
    proof, not from how the check is set up.
 
 Running it (`buck2 test fbsource//xplat/sparta/lean:audit`) also checks that
 every module of `:LeanSparta` is among the modules this file imports, so
-that checks 4 and 5 see every declaration.
+that checks 3 and 4 see every declaration.
 -/
 
 open Lean Elab Command
@@ -217,6 +212,13 @@ info: @LeanSparta.Tree.fold_eq_foldl : ∀ {K α β : Type} (f : β → K → α
 #check @LeanSparta.Tree.fold_eq_foldl
 
 /--
+info: @LeanSparta.Tree.any_eq_toList_any : ∀ {K α : Type} (pred : K → α → Bool) (t : LeanSparta.Tree K α),
+  LeanSparta.Tree.any pred t = t.toList.any fun kv => pred kv.fst kv.snd
+-/
+#guard_msgs in
+#check @LeanSparta.Tree.any_eq_toList_any
+
+/--
 info: @LeanSparta.Tree.size_eq_length_toList : ∀ {K α : Type} (t : LeanSparta.Tree K α), t.size = t.toList.length
 -/
 #guard_msgs in
@@ -324,94 +326,24 @@ info: @LeanSparta.Tree.transformS_eq : ∀ {K α : Type} [inst : LeanSparta.Patr
 #check @LeanSparta.Tree.transformS_eq
 
 /--
-info: @LeanSparta.Tree.alterP_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] {veq : α → α → Bool}
-  {g : Option α → Option α} {k : K} {t : LeanSparta.Tree K α} {w : t.WF} {hv : LeanSparta.Tree.EqTestSound veq},
-  LeanSparta.Tree.alterP veq g k t w hv = LeanSparta.Tree.alter g k t
--/
-#guard_msgs in
-#check @LeanSparta.Tree.alterP_eq
-
-/--
-info: @LeanSparta.Tree.unionP_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] {veq : α → α → Bool}
-  {P : α → Prop} {f : α → α → Option α} {s t : LeanSparta.Tree K α} {ws : s.WF} {wt : t.WF}
-  {hP : LeanSparta.Tree.AllV P s} {hf : ∀ (x : α), P x → f x x = some x} {hv : LeanSparta.Tree.EqTestSound veq},
-  LeanSparta.Tree.unionP veq f s t ws wt hP hf hv = LeanSparta.Tree.union f s t
--/
-#guard_msgs in
-#check @LeanSparta.Tree.unionP_eq
-
-/--
-info: @LeanSparta.Tree.interP_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] {veq : α → α → Bool}
-  {P : α → Prop} {f : α → α → Option α} {s t : LeanSparta.Tree K α} {ws : s.WF} {wt : t.WF}
-  {hP : LeanSparta.Tree.AllV P s} {hf : ∀ (x : α), P x → f x x = some x} {hv : LeanSparta.Tree.EqTestSound veq},
-  LeanSparta.Tree.interP veq f s t ws wt hP hf hv = LeanSparta.Tree.inter f s t
--/
-#guard_msgs in
-#check @LeanSparta.Tree.interP_eq
-
-/--
-info: @LeanSparta.Tree.diffP_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] {veq : α → α → Bool}
-  {P : α → Prop} {f : α → α → Option α} {s t : LeanSparta.Tree K α} {ws : s.WF} {wt : t.WF}
-  {hP : LeanSparta.Tree.AllV P s} {hf : ∀ (x : α), P x → f x x = none} {hv : LeanSparta.Tree.EqTestSound veq},
-  LeanSparta.Tree.diffP veq f s t ws wt hP hf hv = LeanSparta.Tree.diff f s t
--/
-#guard_msgs in
-#check @LeanSparta.Tree.diffP_eq
-
-/--
-info: @LeanSparta.Tree.leqP_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] [inst_1 : LeanSparta.Tree.RuntimeFaithful K]
-  [inst_2 : LeanSparta.Tree.RuntimeFaithful α] {P : α → Prop} {le : α → α → Bool} {kind : LeanSparta.Tree.DefaultKind}
-  {s t : LeanSparta.Tree K α} {ws : s.WF} {wt : t.WF} {hP : LeanSparta.Tree.AllV P s}
-  {hle : ∀ (x : α), P x → le x x = true},
-  LeanSparta.Tree.leqP le kind s t ws wt hP hle = LeanSparta.Tree.leq le kind s t
--/
-#guard_msgs in
-#check @LeanSparta.Tree.leqP_eq
-
-/--
-info: @LeanSparta.Tree.equalP_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] {P : α → Prop}
-  {eq : α → α → Bool} {s t : LeanSparta.Tree K α} {hP : LeanSparta.Tree.AllV P s}
-  {heq : ∀ (x : α), P x → eq x x = true}, LeanSparta.Tree.equalP eq s t hP heq = LeanSparta.Tree.equal eq s t
--/
-#guard_msgs in
-#check @LeanSparta.Tree.equalP_eq
-
-/--
-info: @LeanSparta.Tree.transformP_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] {veq : α → α → Bool}
-  {g : α → Option α} {t : LeanSparta.Tree K α} {w : t.WF} {hv : LeanSparta.Tree.EqTestSound veq},
-  LeanSparta.Tree.transformP veq g t w hv = LeanSparta.Tree.transform g t
--/
-#guard_msgs in
-#check @LeanSparta.Tree.transformP_eq
-
-/--
-info: @LeanSparta.Map.get_update : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] [inst_3 : BEq α]
-  [inst_4 : LawfulBEq α] {d : α} (g : α → α) (k : K) (m : LeanSparta.Map K α d) (k' : K),
+info: @LeanSparta.Map.get_update : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] [inst_1 : BEq α] [inst_2 : LawfulBEq α]
+  {d : α} (g : α → α) (k : K) (m : LeanSparta.Map K α d) (k' : K),
   (LeanSparta.Map.update g k m).get k' = if k' = k then g (m.get k) else m.get k'
 -/
 #guard_msgs in
 #check @LeanSparta.Map.get_update
 
 /--
-info: @LeanSparta.Map.get_unionWith : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] [inst_3 : BEq α]
-  [inst_4 : LawfulBEq α] {d : α} {f : α → α → α} (hf : LeanSparta.Idempotent f) (hid : LeanSparta.DefaultIsIdentity d f)
+info: @LeanSparta.Map.get_unionWith : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] [inst_1 : BEq α] [inst_2 : LawfulBEq α]
+  {d : α} {f : α → α → α} (hf : LeanSparta.Idempotent f) (hid : LeanSparta.DefaultIsIdentity d f)
   (m n : LeanSparta.Map K α d) (k : K), (LeanSparta.Map.unionWith f hf hid m n).get k = f (m.get k) (n.get k)
 -/
 #guard_msgs in
 #check @LeanSparta.Map.get_unionWith
 
 /--
-info: @LeanSparta.Map.get_intersectionWith : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] [inst_3 : BEq α]
-  [inst_4 : LawfulBEq α] {d : α} {f : α → α → α} (hf : LeanSparta.Idempotent f) (m n : LeanSparta.Map K α d) (k : K),
+info: @LeanSparta.Map.get_intersectionWith : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] [inst_1 : BEq α]
+  [inst_2 : LawfulBEq α] {d : α} {f : α → α → α} (hf : LeanSparta.Idempotent f) (m n : LeanSparta.Map K α d) (k : K),
   (LeanSparta.Map.intersectionWith f hf m n).get k =
     match m.find? k, n.find? k with
     | some a, some b => f a b
@@ -421,9 +353,8 @@ info: @LeanSparta.Map.get_intersectionWith : ∀ {K α : Type} [inst : LeanSpart
 #check @LeanSparta.Map.get_intersectionWith
 
 /--
-info: @LeanSparta.Map.get_differenceWith : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] [inst_3 : BEq α]
-  [inst_4 : LawfulBEq α] {d : α} {f : α → α → α} (hf : LeanSparta.SelfDiffIsDefault d f)
+info: @LeanSparta.Map.get_differenceWith : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] [inst_1 : BEq α]
+  [inst_2 : LawfulBEq α] {d : α} {f : α → α → α} (hf : LeanSparta.SelfDiffIsDefault d f)
   (habs : LeanSparta.DefaultAbsorbs d f) (m n : LeanSparta.Map K α d) (k : K),
   (LeanSparta.Map.differenceWith f hf habs m n).get k =
     match m.find? k, n.find? k with
@@ -435,30 +366,25 @@ info: @LeanSparta.Map.get_differenceWith : ∀ {K α : Type} [inst : LeanSparta.
 #check @LeanSparta.Map.get_differenceWith
 
 /--
-info: @LeanSparta.Map.leq_iff : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] [inst_1 : LeanSparta.Tree.RuntimeFaithful K]
-  [inst_2 : LeanSparta.Tree.RuntimeFaithful α] {d : α} (le : α → α → Bool) (hle : ∀ (x : α), le x x = true)
-  (kind : LeanSparta.Tree.DefaultKind) (m n : LeanSparta.Map K α d),
-  LeanSparta.Map.leq le hle kind m n = true ↔ ∀ (k : K), LeanSparta.Tree.leqOpt le kind (m.find? k) (n.find? k) = true
+info: @LeanSparta.Map.leq_iff : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] {d : α} (vi : LeanSparta.ValueInterface α d)
+  (m n : LeanSparta.Map K α d),
+  LeanSparta.Map.leq vi m n = true ↔
+    ∀ (k : K), LeanSparta.Tree.leqOpt vi.leq vi.defaultKind (m.find? k) (n.find? k) = true
 -/
 #guard_msgs in
 #check @LeanSparta.Map.leq_iff
 
 /--
-info: @LeanSparta.Map.leq_iff_get : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] {d : α} (le : α → α → Bool)
-  (hle : ∀ (x : α), le x x = true) (kind : LeanSparta.Tree.DefaultKind),
-  (∀ (x : α),
-      x ≠ d →
-        le x d = (kind == LeanSparta.Tree.DefaultKind.top) ∧ le d x = (kind == LeanSparta.Tree.DefaultKind.bottom)) →
-    ∀ (m n : LeanSparta.Map K α d), LeanSparta.Map.leq le hle kind m n = true ↔ ∀ (k : K), le (m.get k) (n.get k) = true
+info: @LeanSparta.Map.leq_iff_get : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] {d : α}
+  (vi : LeanSparta.ValueInterface α d) (m n : LeanSparta.Map K α d),
+  LeanSparta.Map.leq vi m n = true ↔ ∀ (k : K), vi.leq (m.get k) (n.get k) = true
 -/
 #guard_msgs in
 #check @LeanSparta.Map.leq_iff_get
 
 /--
-info: @LeanSparta.Map.equals_iff : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] [inst_3 : BEq α]
-  [inst_4 : LawfulBEq α] {d : α} (m n : LeanSparta.Map K α d), m.equals n = true ↔ ∀ (k : K), m.get k = n.get k
+info: @LeanSparta.Map.equals_iff : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] [inst_1 : BEq α] [LawfulBEq α] {d : α}
+  (m n : LeanSparta.Map K α d), m.equals n = true ↔ ∀ (k : K), m.get k = n.get k
 -/
 #guard_msgs in
 #check @LeanSparta.Map.equals_iff
@@ -471,9 +397,15 @@ info: @LeanSparta.Map.ext : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] 
 #check @LeanSparta.Map.ext
 
 /--
-info: @LeanSparta.Map.get_transform : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] [inst_3 : BEq α]
-  [inst_4 : LawfulBEq α] {d : α} (g : α → α) (m : LeanSparta.Map K α d) (k : K),
+info: @LeanSparta.Map.equals_iff_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] [inst_1 : BEq α] [LawfulBEq α] {d : α}
+  (m n : LeanSparta.Map K α d), m.equals n = true ↔ m = n
+-/
+#guard_msgs in
+#check @LeanSparta.Map.equals_iff_eq
+
+/--
+info: @LeanSparta.Map.get_transform : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] [inst_1 : BEq α] [inst_2 : LawfulBEq α]
+  {d : α} (g : α → α) (m : LeanSparta.Map K α d) (k : K),
   (LeanSparta.Map.transform g m).get k =
     match m.find? k with
     | some v => g v
@@ -527,18 +459,16 @@ info: @LeanSparta.Map.fold_eq_foldl : ∀ {K α : Type} [inst : LeanSparta.Patri
 #check @LeanSparta.Map.fold_eq_foldl
 
 /--
-info: @LeanSparta.Map.get_insertOrAssign : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] [inst_3 : BEq α]
-  [inst_4 : LawfulBEq α] {d : α} (k : K) (v : α) (m : LeanSparta.Map K α d) (k' : K),
+info: @LeanSparta.Map.get_insertOrAssign : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] [inst_1 : BEq α]
+  [inst_2 : LawfulBEq α] {d : α} (k : K) (v : α) (m : LeanSparta.Map K α d) (k' : K),
   (LeanSparta.Map.insertOrAssign k v m).get k' = if k' = k then v else m.get k'
 -/
 #guard_msgs in
 #check @LeanSparta.Map.get_insertOrAssign
 
 /--
-info: @LeanSparta.Map.get_remove : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] [inst_3 : BEq α]
-  [inst_4 : LawfulBEq α] {d : α} (k : K) (m : LeanSparta.Map K α d) (k' : K),
+info: @LeanSparta.Map.get_remove : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] [inst_1 : BEq α] [inst_2 : LawfulBEq α]
+  {d : α} (k : K) (m : LeanSparta.Map K α d) (k' : K),
   (LeanSparta.Map.remove k m).get k' = if k' = k then d else m.get k'
 -/
 #guard_msgs in
@@ -582,56 +512,57 @@ info: @LeanSparta.Map.get_eraseAllMatching : ∀ {K α : Type} [inst : LeanSpart
 #check @LeanSparta.Map.get_eraseAllMatching
 
 /--
-info: @LeanSparta.Set.contains_insert : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] (k : K) (s : LeanSparta.Set K) (k' : K),
-  (LeanSparta.Set.insert k s).contains k' = (k' == k || s.contains k')
+info: @LeanSparta.Map.any_iff : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] {d : α} (pred : K → α → Bool)
+  (m : LeanSparta.Map K α d), LeanSparta.Map.any pred m = true ↔ ∃ k v, m.find? k = some v ∧ pred k v = true
+-/
+#guard_msgs in
+#check @LeanSparta.Map.any_iff
+
+/--
+info: @LeanSparta.Set.contains_insert : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] (k : K) (s : LeanSparta.Set K)
+  (k' : K), (LeanSparta.Set.insert k s).contains k' = (k' == k || s.contains k')
 -/
 #guard_msgs in
 #check @LeanSparta.Set.contains_insert
 
 /--
-info: @LeanSparta.Set.contains_remove : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] (k : K) (s : LeanSparta.Set K) (k' : K),
-  (LeanSparta.Set.remove k s).contains k' = (k' != k && s.contains k')
+info: @LeanSparta.Set.contains_remove : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] (k : K) (s : LeanSparta.Set K)
+  (k' : K), (LeanSparta.Set.remove k s).contains k' = (k' != k && s.contains k')
 -/
 #guard_msgs in
 #check @LeanSparta.Set.contains_remove
 
 /--
-info: @LeanSparta.Set.contains_union : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] (s t : LeanSparta.Set K) (k : K),
+info: @LeanSparta.Set.contains_union : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] (s t : LeanSparta.Set K) (k : K),
   (s.union t).contains k = (s.contains k || t.contains k)
 -/
 #guard_msgs in
 #check @LeanSparta.Set.contains_union
 
 /--
-info: @LeanSparta.Set.contains_inter : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] (s t : LeanSparta.Set K) (k : K),
+info: @LeanSparta.Set.contains_inter : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] (s t : LeanSparta.Set K) (k : K),
   (s.inter t).contains k = (s.contains k && t.contains k)
 -/
 #guard_msgs in
 #check @LeanSparta.Set.contains_inter
 
 /--
-info: @LeanSparta.Set.contains_diff : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] (s t : LeanSparta.Set K) (k : K),
+info: @LeanSparta.Set.contains_diff : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] (s t : LeanSparta.Set K) (k : K),
   (s.diff t).contains k = (s.contains k && !t.contains k)
 -/
 #guard_msgs in
 #check @LeanSparta.Set.contains_diff
 
 /--
-info: @LeanSparta.Set.isSubsetOf_iff : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K]
-  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] (s t : LeanSparta.Set K),
+info: @LeanSparta.Set.isSubsetOf_iff : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] (s t : LeanSparta.Set K),
   s.isSubsetOf t = true ↔ ∀ (k : K), s.contains k = true → t.contains k = true
 -/
 #guard_msgs in
 #check @LeanSparta.Set.isSubsetOf_iff
 
 /--
-info: @LeanSparta.Set.equals_iff : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] [inst_1 : LeanSparta.Tree.RuntimeFaithful K]
-  (s t : LeanSparta.Set K), s.equals t = true ↔ ∀ (k : K), s.contains k = t.contains k
+info: @LeanSparta.Set.equals_iff : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] (s t : LeanSparta.Set K),
+  s.equals t = true ↔ ∀ (k : K), s.contains k = t.contains k
 -/
 #guard_msgs in
 #check @LeanSparta.Set.equals_iff
@@ -642,6 +573,13 @@ info: @LeanSparta.Set.ext : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] {s 
 -/
 #guard_msgs in
 #check @LeanSparta.Set.ext
+
+/--
+info: @LeanSparta.Set.equals_iff_eq : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] (s t : LeanSparta.Set K),
+  s.equals t = true ↔ s = t
+-/
+#guard_msgs in
+#check @LeanSparta.Set.equals_iff_eq
 
 /--
 info: @LeanSparta.Set.contains_filter : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] (pred : K → Bool)
@@ -714,6 +652,761 @@ info: @LeanSparta.Set.isEmpty_iff : ∀ {K : Type} [inst : LeanSparta.PatriciaKe
 -/
 #guard_msgs in
 #check @LeanSparta.Set.isEmpty_iff
+
+/-! Sparta's `IntervalDomain` (`LeanSparta/Interval`): addition, what the
+constructors describe, the order, and the best interval for a set. -/
+
+/--
+info: @LeanSparta.Interval.toInt_intMax_sub_of_pos : ∀ {n : Nat} {a : BitVec n},
+  0 < a.toInt → (BitVec.intMax n - a).toInt = (BitVec.intMax n).toInt - a.toInt
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.toInt_intMax_sub_of_pos
+
+/--
+info: @LeanSparta.Interval.toInt_intMin_sub_of_neg : ∀ {n : Nat} [NeZero n] {a : BitVec n},
+  a.toInt < 0 → (BitVec.intMin n - a).toInt = (BitVec.intMin n).toInt - a.toInt
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.toInt_intMin_sub_of_neg
+
+/--
+info: @LeanSparta.Interval.toInt_add_of_not_clamped : ∀ {n : Nat} [NeZero n] {a b : BitVec n},
+  ¬(0 < a.toInt ∧ (BitVec.intMax n - a).toInt < b.toInt) →
+    ¬(a.toInt < 0 ∧ b.toInt < (BitVec.intMin n - a).toInt) → (a + b).toInt = a.toInt + b.toInt
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.toInt_add_of_not_clamped
+
+/--
+info: @LeanSparta.Interval.clampedAdd_toInt : ∀ {n : Nat} [NeZero n] (a b : BitVec n),
+  (LeanSparta.Interval.clampedAdd a b).toInt =
+    max (BitVec.intMin n).toInt (min (BitVec.intMax n).toInt (a.toInt + b.toInt))
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.clampedAdd_toInt
+
+/--
+info: @LeanSparta.Interval.clampedAdd_comm : ∀ {n : Nat} [NeZero n] (a b : BitVec n),
+  LeanSparta.Interval.clampedAdd a b = LeanSparta.Interval.clampedAdd b a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.clampedAdd_comm
+
+/--
+info: @LeanSparta.Interval.add_sound : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n) {x y : Int},
+  a.gamma x → b.gamma y → (a.add b).gamma (x + y)
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.add_sound
+
+/--
+info: @LeanSparta.Interval.addNum_sound : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n) (k : BitVec n) {x : Int},
+  a.gamma x → (a.addNum k).gamma (x + k.toInt)
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.addNum_sound
+
+/--
+info: @LeanSparta.Interval.add_comm : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n), a.add b = b.add a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.add_comm
+
+/--
+info: @LeanSparta.Interval.add_bottom_left : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  LeanSparta.Interval.bottom.add a = LeanSparta.Interval.bottom
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.add_bottom_left
+
+/--
+info: @LeanSparta.Interval.add_bottom_right : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  a.add LeanSparta.Interval.bottom = LeanSparta.Interval.bottom
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.add_bottom_right
+
+/--
+info: @LeanSparta.Interval.isBottom_add : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  (a.add b).isBottom = (a.isBottom || b.isBottom)
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.isBottom_add
+
+/--
+info: @LeanSparta.Interval.isBottom_addNum : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n) (k : BitVec n),
+  (a.addNum k).isBottom = a.isBottom
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.isBottom_addNum
+
+/--
+info: @LeanSparta.Interval.addNum_bottom : ∀ {n : Nat} [inst : NeZero n] (k : BitVec n),
+  LeanSparta.Interval.bottom.addNum k = LeanSparta.Interval.bottom
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.addNum_bottom
+
+/--
+info: @LeanSparta.Interval.add_least : ∀ {n : Nat} [inst : NeZero n] (a b c : LeanSparta.Interval n),
+  (∀ (x y : Int), a.gamma x → b.gamma y → c.gamma (x + y)) → (a.add b).leq c = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.add_least
+
+/--
+info: @LeanSparta.Interval.add_leq_add : ∀ {n : Nat} [inst : NeZero n] {a b c d : LeanSparta.Interval n},
+  a.leq c = true → b.leq d = true → (a.add b).leq (c.add d) = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.add_leq_add
+
+/--
+info: @LeanSparta.Interval.add_exact : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  a.isBottom = false →
+    b.isBottom = false →
+      (a.val.lb ≠ BitVec.intMin n →
+          b.val.lb ≠ BitVec.intMin n →
+            (BitVec.intMin n).toInt < a.val.lb.toInt + b.val.lb.toInt ∧
+              a.val.lb.toInt + b.val.lb.toInt ≤ (BitVec.intMax n).toInt) →
+        (a.val.ub ≠ BitVec.intMax n →
+            b.val.ub ≠ BitVec.intMax n →
+              (BitVec.intMin n).toInt ≤ a.val.ub.toInt + b.val.ub.toInt ∧
+                a.val.ub.toInt + b.val.ub.toInt < (BitVec.intMax n).toInt) →
+          ∀ (z : Int), (a.add b).gamma z ↔ ∃ x y, a.gamma x ∧ b.gamma y ∧ x + y = z
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.add_exact
+
+/--
+info: @LeanSparta.Interval.add_eq_alpha : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  a.add b = LeanSparta.Interval.alpha fun z => ∃ x y, a.gamma x ∧ b.gamma y ∧ x + y = z
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.add_eq_alpha
+
+/--
+info: @LeanSparta.Interval.addNum_least : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n) (k : BitVec n),
+  k ≠ BitVec.intMin n →
+    k ≠ BitVec.intMax n →
+      ∀ (c : LeanSparta.Interval n), (∀ (x : Int), a.gamma x → c.gamma (x + k.toInt)) → (a.addNum k).leq c = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.addNum_least
+
+/--
+info: @LeanSparta.Interval.addNum_zero : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n), 2 ≤ n → a.addNum 0 = a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.addNum_zero
+
+/--
+info: @LeanSparta.Interval.not_forall_add_exact : ∀ {n : Nat} [inst : NeZero n],
+  ¬∀ (a b : LeanSparta.Interval n) (z : Int), (a.add b).gamma z → ∃ x y, a.gamma x ∧ b.gamma y ∧ x + y = z
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.not_forall_add_exact
+
+/--
+info: @LeanSparta.Interval.not_forall_add_assoc : ∀ {n : Nat} [inst : NeZero n],
+  2 ≤ n → ¬∀ (a b c : LeanSparta.Interval n), (a.add b).add c = a.add (b.add c)
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.not_forall_add_assoc
+
+/--
+info: @LeanSparta.Interval.not_forall_add_complete : ∀ {n : Nat} [inst : NeZero n],
+  ¬∀ (S T : Int → Prop),
+      (LeanSparta.Interval.alpha S).add (LeanSparta.Interval.alpha T) =
+        LeanSparta.Interval.alpha fun z => ∃ x y, S x ∧ T y ∧ x + y = z
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.not_forall_add_complete
+
+/--
+info: @LeanSparta.Interval.gamma_finite : ∀ {n : Nat} [inst : NeZero n] (lb ub : BitVec n)
+  (h : (BitVec.intMin n).slt lb = true ∧ lb.sle ub = true ∧ ub.slt (BitVec.intMax n) = true) (x : Int),
+  (LeanSparta.Interval.finite lb ub h).gamma x ↔ lb.toInt ≤ x ∧ x ≤ ub.toInt
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_finite
+
+/--
+info: @LeanSparta.Interval.gamma_boundedBelow : ∀ {n : Nat} [inst : NeZero n] (lb : BitVec n)
+  (h : (BitVec.intMin n).slt lb = true) (x : Int), (LeanSparta.Interval.boundedBelow lb h).gamma x ↔ lb.toInt ≤ x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_boundedBelow
+
+/--
+info: @LeanSparta.Interval.gamma_boundedAbove : ∀ {n : Nat} [inst : NeZero n] (ub : BitVec n)
+  (h : ub.slt (BitVec.intMax n) = true) (x : Int), (LeanSparta.Interval.boundedAbove ub h).gamma x ↔ x ≤ ub.toInt
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_boundedAbove
+
+/--
+info: @LeanSparta.Interval.gamma_top : ∀ {n : Nat} [inst : NeZero n] (x : Int), LeanSparta.Interval.top.gamma x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_top
+
+/--
+info: @LeanSparta.Interval.gamma_bottom : ∀ {n : Nat} [inst : NeZero n] (x : Int), ¬LeanSparta.Interval.bottom.gamma x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_bottom
+
+/--
+info: @LeanSparta.Interval.gamma_high : ∀ {n : Nat} [inst : NeZero n] (x : Int),
+  LeanSparta.Interval.high.gamma x ↔ (BitVec.intMax n).toInt ≤ x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_high
+
+/--
+info: @LeanSparta.Interval.gamma_low : ∀ {n : Nat} [inst : NeZero n] (x : Int),
+  LeanSparta.Interval.low.gamma x ↔ x ≤ (BitVec.intMin n).toInt
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_low
+
+/--
+info: @LeanSparta.Interval.gamma_nonempty_iff : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  (∃ x, a.gamma x) ↔ a.isBottom = false
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_nonempty_iff
+
+/--
+info: @LeanSparta.Interval.isBottom_iff : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  a.isBottom = true ↔ a = LeanSparta.Interval.bottom
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.isBottom_iff
+
+/--
+info: @LeanSparta.Interval.isTop_iff : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  a.isTop = true ↔ a = LeanSparta.Interval.top
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.isTop_iff
+
+/--
+info: @LeanSparta.Interval.default_eq_top : ∀ {n : Nat} [inst : NeZero n], default = LeanSparta.Interval.top
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.default_eq_top
+
+/--
+info: @LeanSparta.Interval.lowerBound_sle_upperBound : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n)
+  (h : a.isBottom = false), (a.lowerBound h).sle (a.upperBound h) = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.lowerBound_sle_upperBound
+
+/--
+info: @LeanSparta.Interval.gamma_iff_bounds : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n)
+  (h : a.isBottom = false) (x : Int),
+  a.gamma x ↔
+    (a.lowerBound h = BitVec.intMin n ∨ (a.lowerBound h).toInt ≤ x) ∧
+      (a.upperBound h = BitVec.intMax n ∨ x ≤ (a.upperBound h).toInt)
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_iff_bounds
+
+/--
+info: @LeanSparta.Interval.gamma_lowerBound : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n)
+  (h : a.isBottom = false), a.gamma (a.lowerBound h).toInt
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_lowerBound
+
+/--
+info: @LeanSparta.Interval.gamma_upperBound : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n)
+  (h : a.isBottom = false), a.gamma (a.upperBound h).toInt
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_upperBound
+
+/--
+info: @LeanSparta.Interval.gamma_convex : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n) {x y z : Int},
+  a.gamma x → a.gamma z → x ≤ y → y ≤ z → a.gamma y
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_convex
+
+/--
+info: @LeanSparta.Interval.leq_iff : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  a.leq b = true ↔ ∀ (x : Int), a.gamma x → b.gamma x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.leq_iff
+
+/--
+info: @LeanSparta.Interval.gamma_mono : ∀ {n : Nat} [inst : NeZero n] {a b : LeanSparta.Interval n},
+  a.leq b = true → ∀ (x : Int), a.gamma x → b.gamma x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_mono
+
+/--
+info: @LeanSparta.Interval.leq_refl : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n), a.leq a = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.leq_refl
+
+/--
+info: @LeanSparta.Interval.leq_trans : ∀ {n : Nat} [inst : NeZero n] {a b c : LeanSparta.Interval n},
+  a.leq b = true → b.leq c = true → a.leq c = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.leq_trans
+
+/--
+info: @LeanSparta.Interval.leq_antisymm : ∀ {n : Nat} [inst : NeZero n] {a b : LeanSparta.Interval n},
+  a.leq b = true → b.leq a = true → a = b
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.leq_antisymm
+
+/--
+info: @LeanSparta.Interval.equals_iff_leq : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  a.equals b = true ↔ a.leq b = true ∧ b.leq a = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.equals_iff_leq
+
+/--
+info: @LeanSparta.Interval.gamma_injective : ∀ {n : Nat} [inst : NeZero n] {a b : LeanSparta.Interval n},
+  (∀ (x : Int), a.gamma x ↔ b.gamma x) → a = b
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_injective
+
+/--
+info: @LeanSparta.Interval.leq_top : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  a.leq LeanSparta.Interval.top = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.leq_top
+
+/--
+info: @LeanSparta.Interval.bottom_ne_top : ∀ {n : Nat} [inst : NeZero n], LeanSparta.Interval.bottom ≠ LeanSparta.Interval.top
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.bottom_ne_top
+
+/--
+info: @LeanSparta.Interval.bottom_leq : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  LeanSparta.Interval.bottom.leq a = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.bottom_leq
+
+/--
+info: @LeanSparta.Interval.equals_iff : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n), a.equals b = true ↔ a = b
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.equals_iff
+
+/--
+info: @LeanSparta.Interval.beq_eq_equals : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n), (a == b) = a.equals b
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.beq_eq_equals
+
+/--
+info: @LeanSparta.Interval.bne_eq_not_equals : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  (a != b) = !a.equals b
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.bne_eq_not_equals
+
+/--
+info: @LeanSparta.Interval.eq_constructor : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  a = LeanSparta.Interval.bottom ∨
+    a = LeanSparta.Interval.top ∨
+      (∃ lb h, a = LeanSparta.Interval.boundedBelow lb h) ∨
+        (∃ ub h, a = LeanSparta.Interval.boundedAbove ub h) ∨ ∃ lb ub h, a = LeanSparta.Interval.finite lb ub h
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.eq_constructor
+
+/--
+info: @LeanSparta.Interval.alpha_leq_iff : ∀ {n : Nat} [inst : NeZero n] (S : Int → Prop) (a : LeanSparta.Interval n),
+  (LeanSparta.Interval.alpha S).leq a = true ↔ ∀ (x : Int), S x → a.gamma x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.alpha_leq_iff
+
+/--
+info: @LeanSparta.Interval.gamma_alpha : ∀ {n : Nat} [inst : NeZero n] (S : Int → Prop) {x : Int},
+  S x → (LeanSparta.Interval.alpha S).gamma x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_alpha
+
+/--
+info: @LeanSparta.Interval.alpha_gamma : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  LeanSparta.Interval.alpha a.gamma = a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.alpha_gamma
+
+/--
+info: @LeanSparta.Interval.alpha_mono : ∀ {n : Nat} [inst : NeZero n] {S T : Int → Prop},
+  (∀ (x : Int), S x → T x) → (LeanSparta.Interval.alpha S).leq (LeanSparta.Interval.alpha T) = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.alpha_mono
+
+/-- Lean's `=` on intervals, which is the C++ `equals` (`equals_iff`), is
+decidable. -/
+example {n : Nat} [NeZero n] : DecidableEq (LeanSparta.Interval n) := inferInstance
+
+/-! Join, meet, widening and narrowing of intervals, arbitrary bounds,
+stabilization, and the laws of an abstract domain. -/
+
+/--
+info: @LeanSparta.Interval.leq_join_left : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  a.leq (a.join b) = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.leq_join_left
+
+/--
+info: @LeanSparta.Interval.leq_join_right : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  b.leq (a.join b) = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.leq_join_right
+
+/--
+info: @LeanSparta.Interval.join_least : ∀ {n : Nat} [inst : NeZero n] {a b c : LeanSparta.Interval n},
+  a.leq c = true → b.leq c = true → (a.join b).leq c = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.join_least
+
+/--
+info: @LeanSparta.Interval.join_leq_iff : ∀ {n : Nat} [inst : NeZero n] {a b c : LeanSparta.Interval n},
+  (a.join b).leq c = true ↔ a.leq c = true ∧ b.leq c = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.join_leq_iff
+
+/--
+info: @LeanSparta.Interval.join_comm : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n), a.join b = b.join a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.join_comm
+
+/--
+info: @LeanSparta.Interval.gamma_join_superset : ∀ {n : Nat} [inst : NeZero n] {a b : LeanSparta.Interval n} {x : Int},
+  a.gamma x ∨ b.gamma x → (a.join b).gamma x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_join_superset
+
+/--
+info: @LeanSparta.Interval.join_eq_alpha : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  a.join b = LeanSparta.Interval.alpha fun x => a.gamma x ∨ b.gamma x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.join_eq_alpha
+
+/--
+info: @LeanSparta.Interval.join_self : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n), a.join a = a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.join_self
+
+/--
+info: @LeanSparta.Interval.join_bottom_left : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  LeanSparta.Interval.bottom.join a = a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.join_bottom_left
+
+/--
+info: @LeanSparta.Interval.join_bottom_right : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  a.join LeanSparta.Interval.bottom = a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.join_bottom_right
+
+/--
+info: @LeanSparta.Interval.gamma_meet_iff : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n) (x : Int),
+  (a.meet b).gamma x ↔ a.gamma x ∧ b.gamma x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_meet_iff
+
+/--
+info: @LeanSparta.Interval.gamma_meet : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n) (x : Int),
+  a.gamma x → b.gamma x → (a.meet b).gamma x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_meet
+
+/--
+info: @LeanSparta.Interval.meet_leq_left : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  (a.meet b).leq a = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.meet_leq_left
+
+/--
+info: @LeanSparta.Interval.meet_leq_right : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  (a.meet b).leq b = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.meet_leq_right
+
+/--
+info: @LeanSparta.Interval.meet_greatest : ∀ {n : Nat} [inst : NeZero n] {a b c : LeanSparta.Interval n},
+  c.leq a = true → c.leq b = true → c.leq (a.meet b) = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.meet_greatest
+
+/--
+info: @LeanSparta.Interval.leq_meet_iff : ∀ {n : Nat} [inst : NeZero n] {a b c : LeanSparta.Interval n},
+  c.leq (a.meet b) = true ↔ c.leq a = true ∧ c.leq b = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.leq_meet_iff
+
+/--
+info: @LeanSparta.Interval.meet_comm : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n), a.meet b = b.meet a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.meet_comm
+
+/--
+info: @LeanSparta.Interval.meet_self : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n), a.meet a = a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.meet_self
+
+/--
+info: @LeanSparta.Interval.meet_top_left : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  LeanSparta.Interval.top.meet a = a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.meet_top_left
+
+/--
+info: @LeanSparta.Interval.meet_top_right : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  a.meet LeanSparta.Interval.top = a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.meet_top_right
+
+/--
+info: @LeanSparta.Interval.meet_bottom_left : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  LeanSparta.Interval.bottom.meet a = LeanSparta.Interval.bottom
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.meet_bottom_left
+
+/--
+info: @LeanSparta.Interval.meet_bottom_right : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  a.meet LeanSparta.Interval.bottom = LeanSparta.Interval.bottom
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.meet_bottom_right
+
+/--
+info: @LeanSparta.Interval.leq_alpha_union : ∀ {n : Nat} [inst : NeZero n] {ι : Type} (a : ι → LeanSparta.Interval n) (i : ι),
+  (a i).leq (LeanSparta.Interval.alpha fun x => ∃ j, (a j).gamma x) = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.leq_alpha_union
+
+/--
+info: @LeanSparta.Interval.alpha_union_least : ∀ {n : Nat} [inst : NeZero n] {ι : Type} (a : ι → LeanSparta.Interval n)
+  {b : LeanSparta.Interval n},
+  (∀ (i : ι), (a i).leq b = true) → (LeanSparta.Interval.alpha fun x => ∃ j, (a j).gamma x).leq b = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.alpha_union_least
+
+/--
+info: @LeanSparta.Interval.alpha_inter_leq : ∀ {n : Nat} [inst : NeZero n] {ι : Type} (a : ι → LeanSparta.Interval n) (i : ι),
+  (LeanSparta.Interval.alpha fun x => ∀ (j : ι), (a j).gamma x).leq (a i) = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.alpha_inter_leq
+
+/--
+info: @LeanSparta.Interval.alpha_inter_greatest : ∀ {n : Nat} [inst : NeZero n] {ι : Type} (a : ι → LeanSparta.Interval n)
+  {b : LeanSparta.Interval n},
+  (∀ (i : ι), b.leq (a i) = true) → b.leq (LeanSparta.Interval.alpha fun x => ∀ (j : ι), (a j).gamma x) = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.alpha_inter_greatest
+
+/--
+info: @LeanSparta.Interval.leq_widen_left : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  a.leq (a.widen b) = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.leq_widen_left
+
+/--
+info: @LeanSparta.Interval.leq_widen_right : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  b.leq (a.widen b) = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.leq_widen_right
+
+/--
+info: @LeanSparta.Interval.gamma_widen : ∀ {n : Nat} [inst : NeZero n] {a b : LeanSparta.Interval n} {x : Int},
+  a.gamma x ∨ b.gamma x → (a.widen b).gamma x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_widen
+
+/--
+info: @LeanSparta.Interval.widen_lb : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  a.isBottom = false → (a.widen b).val.lb = if b.val.lb.slt a.val.lb = true then BitVec.intMin n else a.val.lb
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.widen_lb
+
+/--
+info: @LeanSparta.Interval.widen_ub : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  a.isBottom = false → (a.widen b).val.ub = if a.val.ub.slt b.val.ub = true then BitVec.intMax n else a.val.ub
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.widen_ub
+
+/--
+info: @LeanSparta.Interval.widen_stable : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  a.widen b ≠ a → (a.widen b).rank < a.rank
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.widen_stable
+
+/--
+info: @LeanSparta.Interval.widen_self : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n), a.widen a = a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.widen_self
+
+/--
+info: @LeanSparta.Interval.widen_bottom_left : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  LeanSparta.Interval.bottom.widen a = a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.widen_bottom_left
+
+/--
+info: @LeanSparta.Interval.widen_bottom_right : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  a.widen LeanSparta.Interval.bottom = a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.widen_bottom_right
+
+/--
+info: @LeanSparta.Interval.narrow_leq_left : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  (a.narrow b).leq a = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.narrow_leq_left
+
+/--
+info: @LeanSparta.Interval.meet_leq_narrow : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  (a.meet b).leq (a.narrow b) = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.meet_leq_narrow
+
+/--
+info: @LeanSparta.Interval.leq_narrow_of_leq : ∀ {n : Nat} [inst : NeZero n] {a b : LeanSparta.Interval n},
+  b.leq a = true → b.leq (a.narrow b) = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.leq_narrow_of_leq
+
+/--
+info: @LeanSparta.Interval.gamma_narrow : ∀ {n : Nat} [inst : NeZero n] {a b : LeanSparta.Interval n} {x : Int},
+  a.gamma x → b.gamma x → (a.narrow b).gamma x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_narrow
+
+/--
+info: @LeanSparta.Interval.narrow_lb : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  (a.narrow b).isBottom = false → (a.narrow b).val.lb = if a.val.lb = BitVec.intMin n then b.val.lb else a.val.lb
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.narrow_lb
+
+/--
+info: @LeanSparta.Interval.narrow_ub : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  (a.narrow b).isBottom = false → (a.narrow b).val.ub = if a.val.ub = BitVec.intMax n then b.val.ub else a.val.ub
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.narrow_ub
+
+/--
+info: @LeanSparta.Interval.narrow_stable : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  a.narrow b ≠ a → a.rank < (a.narrow b).rank
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.narrow_stable
+
+/--
+info: @LeanSparta.Interval.narrow_self : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n), a.narrow a = a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.narrow_self
+
+/--
+info: @LeanSparta.Interval.narrow_top_left : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  LeanSparta.Interval.top.narrow a = a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.narrow_top_left
+
+/--
+info: @LeanSparta.Interval.narrow_top_right : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  a.narrow LeanSparta.Interval.top = a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.narrow_top_right
+
+/--
+info: @LeanSparta.Interval.narrow_bottom_left : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  LeanSparta.Interval.bottom.narrow a = LeanSparta.Interval.bottom
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.narrow_bottom_left
+
+/--
+info: @LeanSparta.Interval.narrow_bottom_right : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  a.narrow LeanSparta.Interval.bottom = LeanSparta.Interval.bottom
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.narrow_bottom_right
+
+/--
+info: @LeanSparta.Interval.widen_stabilizes : ∀ {n : Nat} [inst : NeZero n] {x y : Nat → LeanSparta.Interval n},
+  (∀ (i : Nat), x (i + 1) = (x i).widen (y (i + 1))) → ∃ N, ∀ (i : Nat), N ≤ i → x i = x N
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.widen_stabilizes
+
+/--
+info: @LeanSparta.Interval.narrow_stabilizes : ∀ {n : Nat} [inst : NeZero n] {x y : Nat → LeanSparta.Interval n},
+  (∀ (i : Nat), x (i + 1) = (x i).narrow (y (i + 1))) → ∃ N, ∀ (i : Nat), N ≤ i → x i = x N
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.narrow_stabilizes
 
 /-! ## The definitions the statements name
 
@@ -1145,7 +1838,50 @@ info: @LeanSparta.Tree.leafKey?.eq_def : ∀ {K α : Type} (x : LeanSparta.Tree 
 #guard_msgs in
 #check @LeanSparta.Tree.leafKey?.eq_def
 
-/-! ## The conditions on combining functions
+/-! The equality of maps and of sets is decidable, by `equals`, in a way
+Lean's kernel can evaluate. -/
+
+/--
+info: @[instance_reducible] def LeanSparta.Map.instDecidableEq : {K α : Type} →
+  [inst : LeanSparta.PatriciaKey K] → [inst_1 : BEq α] → [LawfulBEq α] → {d : α} → DecidableEq (LeanSparta.Map K α d) :=
+fun {K α} [LeanSparta.PatriciaKey K] [BEq α] [LawfulBEq α] {d} m n => decidable_of_bool (m.equals n) ⋯
+-/
+#guard_msgs in
+#print LeanSparta.Map.instDecidableEq
+
+/--
+info: @[instance_reducible] def LeanSparta.Set.instDecidableEq : {K : Type} →
+  [inst : LeanSparta.PatriciaKey K] → DecidableEq (LeanSparta.Set K) :=
+fun {K} [LeanSparta.PatriciaKey K] s t => decidable_of_bool (s.equals t) ⋯
+-/
+#guard_msgs in
+#print LeanSparta.Set.instDecidableEq
+
+example {K α : Type} [LeanSparta.PatriciaKey K] [BEq α] [LawfulBEq α] {d : α} :
+    (inferInstance : DecidableEq (LeanSparta.Map K α d)) = LeanSparta.Map.instDecidableEq :=
+  rfl
+
+example {K : Type} [LeanSparta.PatriciaKey K] :
+    (inferInstance : DecidableEq (LeanSparta.Set K)) = LeanSparta.Set.instDecidableEq :=
+  rfl
+
+example : ((LeanSparta.Map.empty.insertOrAssign 1 2).insertOrAssign 3 4 :
+      LeanSparta.Map UInt32 UInt32 0) =
+    (LeanSparta.Map.empty.insertOrAssign 3 4).insertOrAssign 1 2 := by
+  decide
+
+example : (LeanSparta.Map.empty.insertOrAssign 1 2 : LeanSparta.Map UInt32 UInt32 0) ≠
+    LeanSparta.Map.empty := by
+  decide
+
+example : ((LeanSparta.Set.empty.insert 1).insert 3 : LeanSparta.Set UInt32) =
+    (LeanSparta.Set.empty.insert 3).insert 1 := by
+  decide
+
+example : (LeanSparta.Set.empty.insert 1 : LeanSparta.Set UInt32) ≠ LeanSparta.Set.empty := by
+  decide
+
+/-! ## The conditions on combining functions, and the value interface
 
 The statements above name these conditions without unfolding them, so they
 do not pin what the conditions say; these do. -/
@@ -1178,163 +1914,379 @@ fun {α} d f => ∀ (x : α), f d x = d
 #guard_msgs in
 #print LeanSparta.DefaultAbsorbs
 
-/-! ## The key and value types the compiled operations accept
+/--
+info: structure LeanSparta.ValueInterface (α : Type) (d : α) : Type
+number of parameters: 2
+fields:
+  LeanSparta.ValueInterface.defaultKind : LeanSparta.Tree.DefaultKind
+  LeanSparta.ValueInterface.leq : α → α → Bool
+  LeanSparta.ValueInterface.leq_refl : ∀ (x : α), self.leq x x = true
+  LeanSparta.ValueInterface.extremal : ∀ (x : α),
+      x ≠ d →
+        self.leq x d = (self.defaultKind == LeanSparta.Tree.DefaultKind.top) ∧
+          self.leq d x = (self.defaultKind == LeanSparta.Tree.DefaultKind.bottom)
+constructor:
+  LeanSparta.ValueInterface.mk {α : Type} {d : α} (defaultKind : LeanSparta.Tree.DefaultKind) (leq : α → α → Bool)
+    (leq_refl : ∀ (x : α), leq x x = true)
+    (extremal :
+      ∀ (x : α),
+        x ≠ d →
+          leq x d = (defaultKind == LeanSparta.Tree.DefaultKind.top) ∧
+            leq d x = (defaultKind == LeanSparta.Tree.DefaultKind.bottom)) :
+    LeanSparta.ValueInterface α d
+-/
+#guard_msgs in
+#print LeanSparta.ValueInterface
 
-`RuntimeFaithful` and its closed list `Faithful`. -/
+/-! ## The interval model
+
+The definitions of the interval model: the representation, its invariant
+and meaning, the constructors, the queries, addition, and the lattice
+operations with the signed minimum and maximum they use. -/
 
 /--
-info: class LeanSparta.Tree.RuntimeFaithful (β : Type) : Prop
+info: structure LeanSparta.Interval.Raw (n : Nat) : Type
 number of parameters: 1
 fields:
-  LeanSparta.Tree.RuntimeFaithful.faithful : LeanSparta.Tree.Faithful β
+  LeanSparta.Interval.Raw.lb : BitVec n
+  LeanSparta.Interval.Raw.ub : BitVec n
 constructor:
-  LeanSparta.Tree.RuntimeFaithful.mk {β : Type} (faithful : LeanSparta.Tree.Faithful β) :
-    LeanSparta.Tree.RuntimeFaithful β
+  LeanSparta.Interval.Raw.mk {n : Nat} (lb ub : BitVec n) : LeanSparta.Interval.Raw n
 -/
 #guard_msgs in
-#print LeanSparta.Tree.RuntimeFaithful
+#print LeanSparta.Interval.Raw
 
 /--
-info: inductive LeanSparta.Tree.Faithful : Type → Prop
-number of parameters: 0
-constructors:
-LeanSparta.Tree.Faithful.uint8 : LeanSparta.Tree.Faithful UInt8
-LeanSparta.Tree.Faithful.uint16 : LeanSparta.Tree.Faithful UInt16
-LeanSparta.Tree.Faithful.uint32 : LeanSparta.Tree.Faithful UInt32
-LeanSparta.Tree.Faithful.uint64 : LeanSparta.Tree.Faithful UInt64
-LeanSparta.Tree.Faithful.nat : LeanSparta.Tree.Faithful Nat
-LeanSparta.Tree.Faithful.bool : LeanSparta.Tree.Faithful Bool
-LeanSparta.Tree.Faithful.unit : LeanSparta.Tree.Faithful Unit
+info: def LeanSparta.Interval.Raw.bottom : {n : Nat} → LeanSparta.Interval.Raw n :=
+fun {n} => { lb := BitVec.intMax n, ub := BitVec.intMin n }
 -/
 #guard_msgs in
-#print LeanSparta.Tree.Faithful
-
-/-! ## Code that runs other than its definition
-
-`@[implemented_by]` makes compiled code run another definition than the one
-the proofs see, so the theorems say nothing about that code unless a
-theorem relates the two. This lists every such declaration in LeanSparta
-with its implementation and that implementation's body. Each body must be
-the shortcut operation (`*S`) applied to Lean's address comparison `ptrEq`
-and to the implementation's own parameters, in order (`runsShortcut`); the
-shortcut theorems (`*S_eq`) cover that code for every sound `same`. A new or
-redirected one, or a changed body, fails the build here.
-
-Both sides of each pair must also take `RuntimeFaithful` instances for the
-key and the value type (`requiresRuntimeFaithful`). That check belongs
-here, on the definitions themselves: the `*P_eq` theorems get those
-instances from their section variables, so their statements keep naming
-`RuntimeFaithful` even when a definition drops its own. -/
-
-/-- The shortcut operation `*S` that the compiled operation `*P` runs. -/
-def shortcutOf : Name → Name
-  | .str p s => .str p (String.ofList s.toList.dropLast ++ "S")
-  | n => n
-
-/-- The number of implicit and instance parameters before the first
-explicit one in the type `type`. -/
-def implicitPrefix : Expr → Nat
-  | .forallE _ _ body binderInfo => if binderInfo.isExplicit then 0 else implicitPrefix body + 1
-  | _ => 0
-
-/-- Whether `body`, the body of an implementation with parameters `xs`, is
-`op` applied to implicit or instance parameters of the implementation (the
-key and value types first), then to `ptrEq` on trees, then to each of the
-implementation's explicit parameters that is not a proof, in order. -/
-def runsShortcut (op : Name) (xs : Array Expr) (body : Expr) : MetaM Bool := do
-  let some opInfo := (← getEnv).find? op | return false
-  unless body.getAppFn.isConstOf op && xs.size ≥ 2 do
-    return false
-  let args := body.getAppArgs
-  let n := implicitPrefix opInfo.type
-  let mut data := #[]
-  for x in xs do
-    if (← x.fvarId!.getBinderInfo).isExplicit && !(← Meta.isProof x) then
-      data := data.push x
-  let mut implicitArgs := true
-  for a in args.extract 0 n do
-    match a with
-    | .fvar id =>
-      if !xs.contains a || (← id.getBinderInfo).isExplicit then
-        implicitArgs := false
-    | _ => implicitArgs := false
-  let tree := mkApp2 (mkConst ``LeanSparta.Tree) xs[0]! xs[1]!
-  return implicitArgs && args[0]? == xs[0]? && args[1]? == xs[1]? &&
-    args[n]? == some (mkApp (mkConst ``ptrEq [Level.zero]) tree) &&
-    args.extract (n + 1) == data
-
-/-- Whether a declaration takes `RuntimeFaithful` instances for its first two
-parameters. In a compiled pair those are the key and value types:
-`runsShortcut` checks the implementation's first two parameters against the
-tree it compares, and `@[implemented_by]` requires the two sides to have the
-same type. -/
-def requiresRuntimeFaithful (type : Expr) : MetaM Bool := do
-  Meta.forallTelescope type fun xs _ => do
-    unless xs.size ≥ 2 do
-      return false
-    let mut key := false
-    let mut value := false
-    for x in xs do
-      if (← x.fvarId!.getBinderInfo) == .instImplicit then
-        let binderType ← Meta.inferType x
-        if binderType == mkApp (mkConst ``LeanSparta.Tree.RuntimeFaithful) xs[0]! then
-          key := true
-        if binderType == mkApp (mkConst ``LeanSparta.Tree.RuntimeFaithful) xs[1]! then
-          value := true
-    return key && value
+#print LeanSparta.Interval.Raw.bottom
 
 /--
-info: LeanSparta.Tree.alterP runs LeanSparta.Tree.alterImpl: LeanSparta.Tree.alterS ptrEq veq g k t
-LeanSparta.Tree.diffP runs LeanSparta.Tree.diffImpl: LeanSparta.Tree.diffS ptrEq veq f s t
-LeanSparta.Tree.equalP runs LeanSparta.Tree.equalImpl: LeanSparta.Tree.equalS ptrEq eq s t
-LeanSparta.Tree.interP runs LeanSparta.Tree.interImpl: LeanSparta.Tree.interS ptrEq veq f s t
-LeanSparta.Tree.leqP runs LeanSparta.Tree.leqImpl: LeanSparta.Tree.leqS ptrEq le kind s t
-LeanSparta.Tree.transformP runs LeanSparta.Tree.transformImpl: LeanSparta.Tree.transformS ptrEq veq g t
-LeanSparta.Tree.unionP runs LeanSparta.Tree.unionImpl: LeanSparta.Tree.unionS ptrEq veq f s t
+info: def LeanSparta.Interval.Raw.top : {n : Nat} → LeanSparta.Interval.Raw n :=
+fun {n} => { lb := BitVec.intMin n, ub := BitVec.intMax n }
 -/
 #guard_msgs in
-run_cmd do
-  let env ← getEnv
-  let mut lines : Array String := #[]
-  for (name, _) in env.constants.toList do
-    let some mod := env.getModuleIdxFor? name | continue
-    unless (`LeanSparta).isPrefixOf env.header.moduleNames[mod.toNat]! do continue
-    if let some impl := Lean.Compiler.implementedByAttr.getParam? env name then
-      let some declInfo := env.find? name | throwError "{name} is missing"
-      let some (.defnInfo implInfo) := env.find? impl | throwError "{impl} is not a definition"
-      for (decl, type) in [(name, declInfo.type), (impl, implInfo.type)] do
-        unless ← liftTermElabM <| requiresRuntimeFaithful type do
-          throwError "{decl} does not require RuntimeFaithful keys and values"
-      let (runs, body) ← liftTermElabM <| Meta.lambdaTelescope implInfo.value fun xs body =>
-        return (← runsShortcut (shortcutOf name) xs body, ← Meta.ppExpr body)
-      unless runs do
-        throwError "{impl} is not {shortcutOf name} applied to ptrEq and its own parameters"
-      let userName := fun (n : Name) => (privateToUserName? n).getD n
-      lines := lines.push s!"{userName name} runs {userName impl}: {body}"
-  logInfo (String.intercalate "\n" (lines.qsort (· < ·)).toList)
+#print LeanSparta.Interval.Raw.top
+
+/--
+info: def LeanSparta.Interval.Raw.isBottom : {n : Nat} → LeanSparta.Interval.Raw n → Bool :=
+fun {n} a => a.ub.slt a.lb
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.isBottom
+
+/--
+info: def LeanSparta.Interval.Raw.isTop : {n : Nat} → LeanSparta.Interval.Raw n → Bool :=
+fun {n} a => a.lb == BitVec.intMin n && a.ub == BitVec.intMax n
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.isTop
+
+/--
+info: def LeanSparta.Interval.Raw.leq : {n : Nat} → LeanSparta.Interval.Raw n → LeanSparta.Interval.Raw n → Bool :=
+fun {n} a b => a.isBottom || b.lb.sle a.lb && a.ub.sle b.ub
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.leq
+
+/--
+info: def LeanSparta.Interval.Raw.equals : {n : Nat} → LeanSparta.Interval.Raw n → LeanSparta.Interval.Raw n → Bool :=
+fun {n} a b => a.lb == b.lb && a.ub == b.ub
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.equals
+
+/--
+info: def LeanSparta.Interval.Raw.WF : {n : Nat} → LeanSparta.Interval.Raw n → Prop :=
+fun {n} a => a.lb.sle a.ub = true ∨ a = LeanSparta.Interval.Raw.bottom
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.WF
+
+/--
+info: def LeanSparta.Interval.Raw.gamma : {n : Nat} → LeanSparta.Interval.Raw n → Int → Prop :=
+fun {n} a x =>
+  a.isBottom = false ∧ (a.lb = BitVec.intMin n ∨ a.lb.toInt ≤ x) ∧ (a.ub = BitVec.intMax n ∨ x ≤ a.ub.toInt)
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.gamma
+
+/--
+info: @[reducible] def LeanSparta.Interval : (n : Nat) → [NeZero n] → Type :=
+fun n [NeZero n] => { a // a.WF }
+-/
+#guard_msgs in
+#print LeanSparta.Interval
+
+/--
+info: def LeanSparta.Interval.bottom : {n : Nat} → [inst : NeZero n] → LeanSparta.Interval n :=
+fun {n} [NeZero n] => ⟨LeanSparta.Interval.Raw.bottom, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.bottom
+
+/--
+info: def LeanSparta.Interval.top : {n : Nat} → [inst : NeZero n] → LeanSparta.Interval n :=
+fun {n} [NeZero n] => ⟨LeanSparta.Interval.Raw.top, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.top
+
+/--
+info: def LeanSparta.Interval.finite : {n : Nat} →
+  [inst : NeZero n] →
+    (lb ub : BitVec n) →
+      (BitVec.intMin n).slt lb = true ∧ lb.sle ub = true ∧ ub.slt (BitVec.intMax n) = true → LeanSparta.Interval n :=
+fun {n} [NeZero n] lb ub h => ⟨{ lb := lb, ub := ub }, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.finite
+
+/--
+info: def LeanSparta.Interval.boundedBelow : {n : Nat} →
+  [inst : NeZero n] → (lb : BitVec n) → (BitVec.intMin n).slt lb = true → LeanSparta.Interval n :=
+fun {n} [NeZero n] lb _h => ⟨{ lb := lb, ub := BitVec.intMax n }, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.boundedBelow
+
+/--
+info: def LeanSparta.Interval.boundedAbove : {n : Nat} →
+  [inst : NeZero n] → (ub : BitVec n) → ub.slt (BitVec.intMax n) = true → LeanSparta.Interval n :=
+fun {n} [NeZero n] ub _h => ⟨{ lb := BitVec.intMin n, ub := ub }, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.boundedAbove
+
+/--
+info: def LeanSparta.Interval.high : {n : Nat} → [inst : NeZero n] → LeanSparta.Interval n :=
+fun {n} [NeZero n] => ⟨{ lb := BitVec.intMax n, ub := BitVec.intMax n }, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.high
+
+/--
+info: def LeanSparta.Interval.low : {n : Nat} → [inst : NeZero n] → LeanSparta.Interval n :=
+fun {n} [NeZero n] => ⟨{ lb := BitVec.intMin n, ub := BitVec.intMin n }, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.low
+
+/--
+info: @[instance_reducible] def LeanSparta.Interval.instInhabited : {n : Nat} →
+  [inst : NeZero n] → Inhabited (LeanSparta.Interval n) :=
+fun {n} [NeZero n] => { default := LeanSparta.Interval.top }
+-/
+#guard_msgs in
+#print LeanSparta.Interval.instInhabited
+
+/--
+info: def LeanSparta.Interval.isBottom : {n : Nat} → [inst : NeZero n] → LeanSparta.Interval n → Bool :=
+fun {n} [NeZero n] a => a.val.isBottom
+-/
+#guard_msgs in
+#print LeanSparta.Interval.isBottom
+
+/--
+info: def LeanSparta.Interval.isTop : {n : Nat} → [inst : NeZero n] → LeanSparta.Interval n → Bool :=
+fun {n} [NeZero n] a => a.val.isTop
+-/
+#guard_msgs in
+#print LeanSparta.Interval.isTop
+
+/--
+info: def LeanSparta.Interval.leq : {n : Nat} → [inst : NeZero n] → LeanSparta.Interval n → LeanSparta.Interval n → Bool :=
+fun {n} [NeZero n] a b => a.val.leq b.val
+-/
+#guard_msgs in
+#print LeanSparta.Interval.leq
+
+/--
+info: def LeanSparta.Interval.equals : {n : Nat} → [inst : NeZero n] → LeanSparta.Interval n → LeanSparta.Interval n → Bool :=
+fun {n} [NeZero n] a b => a.val.equals b.val
+-/
+#guard_msgs in
+#print LeanSparta.Interval.equals
+
+/--
+info: def LeanSparta.Interval.lowerBound : {n : Nat} →
+  [inst : NeZero n] → (a : LeanSparta.Interval n) → a.isBottom = false → BitVec n :=
+fun {n} [NeZero n] a _h => a.val.lb
+-/
+#guard_msgs in
+#print LeanSparta.Interval.lowerBound
+
+/--
+info: def LeanSparta.Interval.upperBound : {n : Nat} →
+  [inst : NeZero n] → (a : LeanSparta.Interval n) → a.isBottom = false → BitVec n :=
+fun {n} [NeZero n] a _h => a.val.ub
+-/
+#guard_msgs in
+#print LeanSparta.Interval.upperBound
+
+/--
+info: def LeanSparta.Interval.gamma : {n : Nat} → [inst : NeZero n] → LeanSparta.Interval n → Int → Prop :=
+fun {n} [NeZero n] a x => a.val.gamma x
+-/
+#guard_msgs in
+#print LeanSparta.Interval.gamma
+
+/--
+info: def LeanSparta.Interval.alpha : {n : Nat} → [inst : NeZero n] → (Int → Prop) → LeanSparta.Interval n :=
+fun {n} [NeZero n] S => Classical.choose ⋯
+-/
+#guard_msgs in
+#print LeanSparta.Interval.alpha
+
+/--
+info: def LeanSparta.Interval.clampedAdd : {n : Nat} → BitVec n → BitVec n → BitVec n :=
+fun {n} a b =>
+  if ((0#n).slt a && (BitVec.intMax n - a).slt b) = true then BitVec.intMax n
+  else if (a.slt 0#n && b.slt (BitVec.intMin n - a)) = true then BitVec.intMin n else a + b
+-/
+#guard_msgs in
+#print LeanSparta.Interval.clampedAdd
+
+/--
+info: def LeanSparta.Interval.Raw.add : {n : Nat} →
+  LeanSparta.Interval.Raw n → LeanSparta.Interval.Raw n → LeanSparta.Interval.Raw n :=
+fun {n} a b =>
+  if b.isBottom = true then LeanSparta.Interval.Raw.bottom
+  else
+    if a.isBottom = true then a
+    else
+      {
+        lb :=
+          if a.lb = BitVec.intMin n ∨ b.lb = BitVec.intMin n then BitVec.intMin n
+          else LeanSparta.Interval.clampedAdd a.lb b.lb,
+        ub :=
+          if a.ub = BitVec.intMax n ∨ b.ub = BitVec.intMax n then BitVec.intMax n
+          else LeanSparta.Interval.clampedAdd a.ub b.ub }
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.add
+
+/--
+info: def LeanSparta.Interval.add : {n : Nat} →
+  [inst : NeZero n] → LeanSparta.Interval n → LeanSparta.Interval n → LeanSparta.Interval n :=
+fun {n} [NeZero n] a b => ⟨a.val.add b.val, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.add
+
+/--
+info: def LeanSparta.Interval.addNum : {n : Nat} →
+  [inst : NeZero n] → LeanSparta.Interval n → BitVec n → LeanSparta.Interval n :=
+fun {n} [NeZero n] a k => a.add ⟨{ lb := k, ub := k }, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.addNum
+
+/--
+info: def LeanSparta.Interval.smin : {n : Nat} → BitVec n → BitVec n → BitVec n :=
+fun {n} a b => if b.slt a = true then b else a
+-/
+#guard_msgs in
+#print LeanSparta.Interval.smin
+
+/--
+info: def LeanSparta.Interval.smax : {n : Nat} → BitVec n → BitVec n → BitVec n :=
+fun {n} a b => if a.slt b = true then b else a
+-/
+#guard_msgs in
+#print LeanSparta.Interval.smax
+
+/--
+info: def LeanSparta.Interval.Raw.normalize : {n : Nat} → LeanSparta.Interval.Raw n → LeanSparta.Interval.Raw n :=
+fun {n} r => if r.isBottom = true then LeanSparta.Interval.Raw.bottom else r
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.normalize
+
+/--
+info: def LeanSparta.Interval.Raw.join : {n : Nat} →
+  LeanSparta.Interval.Raw n → LeanSparta.Interval.Raw n → LeanSparta.Interval.Raw n :=
+fun {n} a b => { lb := LeanSparta.Interval.smin a.lb b.lb, ub := LeanSparta.Interval.smax a.ub b.ub }
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.join
+
+/--
+info: def LeanSparta.Interval.Raw.meet : {n : Nat} →
+  LeanSparta.Interval.Raw n → LeanSparta.Interval.Raw n → LeanSparta.Interval.Raw n :=
+fun {n} a b => { lb := LeanSparta.Interval.smax a.lb b.lb, ub := LeanSparta.Interval.smin a.ub b.ub }.normalize
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.meet
+
+/--
+info: def LeanSparta.Interval.Raw.widen : {n : Nat} →
+  LeanSparta.Interval.Raw n → LeanSparta.Interval.Raw n → LeanSparta.Interval.Raw n :=
+fun {n} a b =>
+  if a.isBottom = true then b
+  else
+    { lb := if b.lb.slt a.lb = true then BitVec.intMin n else a.lb,
+      ub := if a.ub.slt b.ub = true then BitVec.intMax n else a.ub }
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.widen
+
+/--
+info: def LeanSparta.Interval.Raw.narrow : {n : Nat} →
+  LeanSparta.Interval.Raw n → LeanSparta.Interval.Raw n → LeanSparta.Interval.Raw n :=
+fun {n} a b =>
+  if b.isBottom = true then LeanSparta.Interval.Raw.bottom
+  else
+    { lb := if a.lb = BitVec.intMin n then b.lb else a.lb,
+        ub := if a.ub = BitVec.intMax n then b.ub else a.ub }.normalize
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.narrow
+
+/--
+info: def LeanSparta.Interval.join : {n : Nat} →
+  [inst : NeZero n] → LeanSparta.Interval n → LeanSparta.Interval n → LeanSparta.Interval n :=
+fun {n} [NeZero n] a b => ⟨a.val.join b.val, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.join
+
+/--
+info: def LeanSparta.Interval.meet : {n : Nat} →
+  [inst : NeZero n] → LeanSparta.Interval n → LeanSparta.Interval n → LeanSparta.Interval n :=
+fun {n} [NeZero n] a b => ⟨a.val.meet b.val, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.meet
+
+/--
+info: def LeanSparta.Interval.widen : {n : Nat} →
+  [inst : NeZero n] → LeanSparta.Interval n → LeanSparta.Interval n → LeanSparta.Interval n :=
+fun {n} [NeZero n] a b => ⟨a.val.widen b.val, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.widen
+
+/--
+info: def LeanSparta.Interval.narrow : {n : Nat} →
+  [inst : NeZero n] → LeanSparta.Interval n → LeanSparta.Interval n → LeanSparta.Interval n :=
+fun {n} [NeZero n] a b => ⟨a.val.narrow b.val, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.narrow
+
+/--
+info: def LeanSparta.Interval.rank : {n : Nat} → [inst : NeZero n] → LeanSparta.Interval n → Nat :=
+fun {n} [NeZero n] a =>
+  if a.isBottom = true then 3
+  else (if a.val.lb = BitVec.intMin n then 0 else 1) + if a.val.ub = BitVec.intMax n then 0 else 1
+-/
+#guard_msgs in
+#print LeanSparta.Interval.rank
 
 /-! ## Every declaration -/
-
-/-- The declarations whose compiled code runs another definition
-(`@[implemented_by]`): each with the module of that definition and its name.
-The definition must be private to that module, and these are the only
-`unsafe` declarations allowed. A private name is unique only within its
-module, so the module is part of the entry. The private names take one
-backtick: two would resolve them, and a private name does not resolve
-outside its module. -/
-def compiledCode : List (Name × Name × Name) := [
-  (``LeanSparta.Tree.alterP, `LeanSparta.Tree.Shared, `LeanSparta.Tree.alterImpl),
-  (``LeanSparta.Tree.unionP, `LeanSparta.Tree.Shared, `LeanSparta.Tree.unionImpl),
-  (``LeanSparta.Tree.interP, `LeanSparta.Tree.Shared, `LeanSparta.Tree.interImpl),
-  (``LeanSparta.Tree.diffP, `LeanSparta.Tree.Shared, `LeanSparta.Tree.diffImpl),
-  (``LeanSparta.Tree.leqP, `LeanSparta.Tree.Shared, `LeanSparta.Tree.leqImpl),
-  (``LeanSparta.Tree.equalP, `LeanSparta.Tree.Shared, `LeanSparta.Tree.equalImpl),
-  (``LeanSparta.Tree.transformP, `LeanSparta.Tree.Shared, `LeanSparta.Tree.transformImpl)]
-
-/-- Whether `name` is the private declaration `user` of the module `module`. -/
-def isPrivateIn (env : Environment) (name module user : Name) : Bool :=
-  isPrivateName name && privateToUserName? name == some user &&
-    (env.getModuleIdxFor? name).any (env.header.moduleNames[·.toNat]! == module)
 
 run_cmd do
   let env ← getEnv
@@ -1354,13 +2306,10 @@ run_cmd do
       throwError "{name} has @[extern], so it runs code the theorems do not describe"
     if Compiler.hasCSimpAttribute env name then
       throwError "{name} has @[csimp], so compiled code runs another definition"
-    if info.isUnsafe &&
-        !compiledCode.any fun (_, implModule, impl) => isPrivateIn env name implModule impl then
-      throwError "{name} is unsafe, so the kernel never checks it, and compiledCode does not list it"
+    if info.isUnsafe then
+      throwError "{name} is unsafe, so the kernel never checks it"
     if let some impl := Compiler.implementedByAttr.getParam? env name then
-      unless compiledCode.any fun (decl, implModule, implName) =>
-          decl == name && isPrivateIn env impl implModule implName do
-        throwError "{name} runs {impl}, and compiledCode does not list the pair"
+      throwError "{name} runs {impl}, so compiled code runs another definition"
     if info.isTheorem then
       theorems := theorems + 1
   if theorems == 0 then

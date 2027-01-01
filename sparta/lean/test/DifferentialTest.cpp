@@ -51,6 +51,8 @@
 #include <sparta/PatriciaTreeMap.h>
 #include <sparta/PatriciaTreeSet.h>
 
+#include "LeanRuntime.h"
+
 namespace {
 
 // The C interface of test/LeanSpartaExport.lean, for keys of width W bits.
@@ -65,7 +67,7 @@ namespace {
   lean_object* lsp##W##_inter(uint32_t, uint8_t, lean_object*, lean_object*); \
   lean_object* lsp##W##_diff(uint32_t, uint8_t, lean_object*, lean_object*);  \
   uint32_t lsp##W##_at(uint32_t, lean_object*, Key);                          \
-  uint8_t lsp##W##_leq(uint32_t, uint8_t, lean_object*, lean_object*);        \
+  uint8_t lsp##W##_leq(uint32_t, lean_object*, lean_object*);                 \
   uint8_t lsp##W##_equal(uint32_t, lean_object*, lean_object*);               \
   lean_object* lsp##W##_transform(uint32_t, uint8_t, lean_object*);           \
   lean_object* lsp##W##_filter(uint32_t, uint8_t, lean_object*);              \
@@ -87,7 +89,6 @@ namespace {
   lean_object* lsp##W##_set_shape(lean_object*);
 
 extern "C" {
-void lean_initialize_runtime_module();
 lean_object* initialize_LeanSpartaExport(uint8_t builtin);
 LEANSPARTA_DECLARE(32, uint32_t)
 LEANSPARTA_DECLARE(64, uint64_t)
@@ -158,21 +159,7 @@ bool lean_bool(uint8_t b) {
 }
 
 void initialize_lean_once() {
-  static const bool initialized = [] {
-    lean_initialize_runtime_module();
-    // A combining-function id the interface does not accept panics; exit
-    // then, instead of going on with the default value `panic!` returns.
-    lean_set_exit_on_panic(true);
-    lean_object* result = initialize_LeanSpartaExport(/* builtin */ 1);
-    if (!lean_io_result_is_ok(result)) {
-      lean_io_result_show_error(result);
-      std::abort();
-    }
-    lean_dec_ref(result);
-    lean_io_mark_end_initialization();
-    return true;
-  }();
-  (void)initialized;
+  lean_sparta_test::initialize_lean_once(initialize_LeanSpartaExport);
 }
 
 constexpr uint32_t kAllOnes = 0xFFFFFFFF;
@@ -986,8 +973,8 @@ class MapTest {
     expect(m_cpp[a].at(k) == model_at(ma, k), "Sparta: at");
     expect(L::at(Default, shared(m_lean[a]), k) == model_at(ma, k), "Lean: at");
     expect(m_cpp[a].leq(m_cpp[b]) == leq, "Sparta: leq");
-    expect(lean_bool(L::leq(Default, kTop, shared(m_lean[a]),
-                            shared(m_lean[b]))) == leq,
+    expect(lean_bool(L::leq(Default, shared(m_lean[a]), shared(m_lean[b]))) ==
+               leq,
            "Lean: leq");
     expect(m_cpp[a].equals(m_cpp[b]) == equal, "Sparta: equals");
     expect(lean_bool(L::equal(Default, shared(m_lean[a]), shared(m_lean[b]))) ==

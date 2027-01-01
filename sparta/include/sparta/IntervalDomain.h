@@ -18,7 +18,7 @@
 namespace sparta {
 
 /*
- * Closed integer intervals with boundaries of type Num -- a bounded integral
+ * Closed integer intervals with boundaries of type Num -- a signed integral
  * type.
  *
  * The minimal and maximal elements of `Num` are designated as MIN and MAX
@@ -29,12 +29,9 @@ namespace sparta {
  *   [min, min] is approximated by [-inf, min]
  *   [max, max] is approximated by [max, +inf]
  *
- * Because of the handling of extremal values, it is recommended that Num be a
- * signed type, even when only non-negative values are interesting, as on an
- * unsigned type, 0 will take the position of MIN, causing a loss of precision:
- *
- *   [0, 0] + [1, 1] = [-inf, min] + [1, 1]
- *                   = [-inf, 1]
+ * Num must be signed. On an unsigned type, 0 would take the position of MIN,
+ * so the encoding would lose the precision callers usually want at the low
+ * end; a caller with only non-negative values should still use a signed type.
  *
  * _|_ has a special encoding of [MAX, MIN], making it the only inhabitant of
  * the type for which the upperbound is strictly smaller than the lowerbound.
@@ -44,7 +41,8 @@ namespace sparta {
  */
 template <typename Num>
 class IntervalDomain final : public AbstractDomain<IntervalDomain<Num>> {
-  static_assert(std::is_integral<Num>::value, "expecting integer bounds.");
+  static_assert(std::is_integral<Num>::value && std::is_signed<Num>::value,
+                "expecting signed integer bounds.");
 
  public:
   static constexpr Num MIN = std::numeric_limits<Num>::min();
@@ -116,16 +114,30 @@ class IntervalDomain final : public AbstractDomain<IntervalDomain<Num>> {
     return m_ub;
   }
 
+  /*
+   *    _|_  +   _   = _|_
+   *     _   +  _|_  = _|_
+   *   [a,b] + [c,d] = [a + c, b + d]
+   *
+   * An infinite bound of either operand (a lower bound of MIN or an upper
+   * bound of MAX) stays infinite in the sum, and finite bounds add with
+   * clamping to [MIN, MAX]. Clamping can make a bound infinite, but a lower
+   * bound of MAX or an upper bound of MIN stays finite: they are the finite
+   * bounds of high() and low().
+   */
   IntervalDomain& operator+=(const IntervalDomain& that) {
     if (that.is_bottom()) {
       set_to_bottom();
     } else if (!is_bottom()) {
-      m_lb = m_lb == MIN ? m_lb : clamped_add(m_lb, that.m_lb);
-      m_ub = m_ub == MAX ? m_ub : clamped_add(m_ub, that.m_ub);
+      m_lb =
+          m_lb == MIN || that.m_lb == MIN ? MIN : clamped_add(m_lb, that.m_lb);
+      m_ub =
+          m_ub == MAX || that.m_ub == MAX ? MAX : clamped_add(m_ub, that.m_ub);
     }
     return *this;
   }
 
+  /* Adds {b, b}, so MIN adds low() and MAX adds high(), not a point. */
   IntervalDomain& operator+=(Num b) { return *this += {b, b}; }
 
   IntervalDomain operator+(const IntervalDomain& that) const {

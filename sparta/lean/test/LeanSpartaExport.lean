@@ -13,11 +13,11 @@ import LeanSparta.Set
 `test/DifferentialTest.cpp` runs the same random operations on Sparta's
 C++ maps and sets, on LeanSparta's `Map` and `Set` and on a plain model,
 and compares the three. The functions here run the `Map` and `Set`
-operations, the compiled ones with Sparta's shortcuts, with 32-bit
-(`lsp32_*`) or 64-bit (`lsp64_*`) keys and 32-bit values. The reference
-maps and sets the test compares against are built with `refInsert` and
-`setRefInsert`, plain `Tree.alter`. This file is only for the test: it is
-not part of the `LeanSparta` library.
+operations, compiled to the operations their theorems are about, with
+32-bit (`lsp32_*`) or 64-bit (`lsp64_*`) keys and 32-bit values. The
+reference maps and sets the test compares against are built with
+`refInsert` and `setRefInsert`, plain `Tree.alter`. This file is only for
+the test: it is not part of the `LeanSparta` library.
 
 `d` is the default value of a map (0 when the default is the bottom,
 `0xFFFFFFFF` when it is the top); a result equal to `d` drops the key, as
@@ -145,7 +145,7 @@ theorem orNot_absorbs : DefaultAbsorbs 0xFFFFFFFF orNot := fun _ => by
   rw [allOnes_eq]
   exact UInt32.neg_one_or
 
-/-- `combine fid` with the conditions `Map.unionWith` needs for the default
+/-- `combine fid` with the conditions `Map.unionWith` takes for the default
 `d`, for the ids the test passes to union with that default. -/
 def unionFn? (d : UInt32) (fid : UInt8) :
     Option {f : UInt32 → UInt32 → UInt32 // Idempotent f ∧ DefaultIsIdentity d f} :=
@@ -160,7 +160,7 @@ def unionFn? (d : UInt32) (fid : UInt8) :
   | 0xFFFFFFFF, 10 => some ⟨combine 10, leftIfLe_idempotent _, leftIfLe_identity _⟩
   | _, _ => none
 
-/-- `combine fid` with the condition `Map.intersectionWith` needs, for the
+/-- `combine fid` with the condition `Map.intersectionWith` takes, for the
 ids the test passes to intersection. That condition does not involve the
 default, so neither does this list; the C++ test passes 8 to 10 only with
 the top default, as `functions_for_default` there explains. -/
@@ -176,7 +176,7 @@ def interFn? (fid : UInt8) : Option {f : UInt32 → UInt32 → UInt32 // Idempot
   | 10 => some ⟨combine 10, leftIfLe_idempotent _⟩
   | _ => none
 
-/-- `combine fid` with the conditions `Map.differenceWith` needs for the
+/-- `combine fid` with the conditions `Map.differenceWith` takes for the
 default `d`, for the ids the test passes to difference with that default. -/
 def diffFn? (d : UInt32) (fid : UInt8) :
     Option {f : UInt32 → UInt32 → UInt32 // SelfDiffIsDefault d f ∧ DefaultAbsorbs d f} :=
@@ -192,15 +192,35 @@ def bitLe (a b : UInt32) : Bool := a &&& ~~~b == 0
 theorem bitLe_refl (x : UInt32) : bitLe x x = true := by
   simp [bitLe, UInt32.and_not_self]
 
+theorem bitLe_bottom (x : UInt32) (h : x ≠ 0) : bitLe x 0 = false ∧ bitLe 0 x = true := by
+  simp [bitLe, h]
+
+/-- Only all ones has no zero bit: `~~~x = 0` means `x` is all ones. -/
+theorem eq_allOnes_of_not_eq_zero {x : UInt32} (hx : ~~~x = 0) : x = -1 := by
+  simpa using congrArg (~~~·) hx
+
+theorem bitLe_top (x : UInt32) (h : x ≠ 0xFFFFFFFF) :
+    bitLe x 0xFFFFFFFF = true ∧ bitLe 0xFFFFFFFF x = false := by
+  rw [allOnes_eq] at h ⊢
+  constructor
+  · simp [bitLe]
+  · have hx : ~~~x ≠ 0 := fun hx => h (eq_allOnes_of_not_eq_zero hx)
+    simp [bitLe, hx]
+
+/-- The value interface of the test's maps for the default `d`: the subset
+order on bit sets, whose bottom is 0 and whose top is all ones, for the two
+defaults the test uses. -/
+def bitInterface? (d : UInt32) : Option (ValueInterface UInt32 d) :=
+  match d with
+  | 0 => some ⟨.bottom, bitLe, bitLe_refl, bitLe_bottom⟩
+  | 0xFFFFFFFF => some ⟨.top, bitLe, bitLe_refl, bitLe_top⟩
+  | _ => none
+
 /-! ## Maps and sets -/
 
 section Generic
 
-variable {K : Type} [PatriciaKey K] [Tree.RuntimeFaithful K]
-
-/-- `panic!` needs a value to return; the test makes every panic exit the
-process (`lean_set_exit_on_panic`), so this one is never seen. -/
-instance {d : UInt32} : Inhabited (Map K UInt32 d) := ⟨Map.empty⟩
+variable {K : Type} [PatriciaKey K]
 
 def insert (d : UInt32) (m : Map K UInt32 d) (k : K) (v : UInt32) : Map K UInt32 d :=
   m.insertOrAssign k v
@@ -227,10 +247,12 @@ def diff (d : UInt32) (fid : UInt8) (m n : Map K UInt32 d) : Map K UInt32 d :=
 
 def get (d : UInt32) (m : Map K UInt32 d) (k : K) : UInt32 := m.get k
 
-/-- `leq` with the subset order on bit sets; `top` is 1 when the default is
-the top. -/
-def leq (d : UInt32) (top : UInt8) (m n : Map K UInt32 d) : UInt8 :=
-  (m.leq bitLe bitLe_refl (if top == 1 then .top else .bottom) n).toUInt8
+/-- `leq` with the subset order on bit sets, under the value interface for
+the default `d`. -/
+def leq (d : UInt32) (m n : Map K UInt32 d) : UInt8 :=
+  match bitInterface? d with
+  | some vi => (m.leq vi n).toUInt8
+  | none => panic! "no value interface for this default"
 
 def equal (d : UInt32) (m n : Map K UInt32 d) : UInt8 := (m.equals n).toUInt8
 
@@ -256,9 +278,9 @@ theorem keepD_ne {d v w : UInt32} (h : keepD d v = some w) : w ≠ d := by
   · cases h
   · next hv => cases h; simpa using hv
 
-/-- The reference for the test: insertion with `Tree.alter` alone, without
-the shortcuts, so that the map the test compares against depends only on
-proven code. -/
+/-- The reference for the test: insertion with `Tree.alter` alone, so that
+the map the test compares against is built the same way whatever operation
+is under test. -/
 def refInsert (d : UInt32) (m : Map K UInt32 d) (k : K) (v : UInt32) : Map K UInt32 d :=
   have w := Tree.WF_alter (fun _ => keepD d v) k m.wf
   ⟨Tree.alter (fun _ => keepD d v) k m.tree, w, Tree.AllV_of_find w fun k' w h => by
@@ -320,8 +342,8 @@ end Generic
   diff d fid m n
 @[export lsp32_at] def at32 (d : UInt32) (m : Map UInt32 UInt32 d) (k : UInt32) : UInt32 :=
   get d m k
-@[export lsp32_leq] def leq32 (d : UInt32) (top : UInt8) (m n : Map UInt32 UInt32 d) : UInt8 :=
-  leq d top m n
+@[export lsp32_leq] def leq32 (d : UInt32) (m n : Map UInt32 UInt32 d) : UInt8 :=
+  leq d m n
 @[export lsp32_equal] def equal32 (d : UInt32) (m n : Map UInt32 UInt32 d) : UInt8 :=
   equal d m n
 @[export lsp32_transform] def transform32 (d : UInt32) (gid : UInt8) (m : Map UInt32 UInt32 d) : Map UInt32 UInt32 d :=
@@ -381,8 +403,8 @@ becomes a C variable set at initialization, not a C function. -/
   diff d fid m n
 @[export lsp64_at] def at64 (d : UInt32) (m : Map UInt64 UInt32 d) (k : UInt64) : UInt32 :=
   get d m k
-@[export lsp64_leq] def leq64 (d : UInt32) (top : UInt8) (m n : Map UInt64 UInt32 d) : UInt8 :=
-  leq d top m n
+@[export lsp64_leq] def leq64 (d : UInt32) (m n : Map UInt64 UInt32 d) : UInt8 :=
+  leq d m n
 @[export lsp64_equal] def equal64 (d : UInt32) (m n : Map UInt64 UInt32 d) : UInt8 :=
   equal d m n
 @[export lsp64_transform] def transform64 (d : UInt32) (gid : UInt8) (m : Map UInt64 UInt32 d) : Map UInt64 UInt32 d :=

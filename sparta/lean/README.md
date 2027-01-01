@@ -1,7 +1,8 @@
 # LeanSparta
 
-Sparta's Patricia-tree maps and sets in Lean 4, with machine-checked proofs,
-and a differential test that compares them with Sparta's C++ in CI.
+Sparta's Patricia-tree maps and sets, and its `IntervalDomain`, in Lean 4,
+with machine-checked proofs, and differential tests that compare them with
+Sparta's C++ in CI.
 
 ## Why a second implementation
 
@@ -47,10 +48,12 @@ For keys of 32 or 64 bits (`UInt32`, `UInt64`, or any other type with a
   `erase_all_matching`. These plain operations need no law of the combining
   function;
 - `leq` compares each key's values, with a missing key standing for the
-  top or the bottom of the value order; `is_subset_of` and equality decide
-  what they say;
+  top or the bottom of the value order, as the map's value interface
+  (`ValueInterface`) says; `is_subset_of` and equality decide what they
+  say;
 - two well-formed trees with the same contents are the same tree, and
-  iteration lists each binding exactly once;
+  iteration lists each binding exactly once; `Map.any` answers whether
+  some stored binding satisfies a predicate (`Map.any_iff`);
 - Sparta's shortcuts for subtrees that both operands hold as the same node,
   and its reuse of unchanged leaves and branches, give the same trees as
   the plain operations (`LeanSparta/Tree/Shared.lean`). This needs a law
@@ -60,14 +63,17 @@ For keys of 32 or 64 bits (`UInt32`, `UInt64`, or any other type with a
 - `Map` and `Set` wrap the trees as Sparta offers them, and each of their
   operations is specified key by key, by `Map.get` and `Set.contains`. Two
   maps or sets with the same contents are the same map or set (`Map.ext`,
-  `Set.ext`).
+  `Set.ext`), and their `DecidableEq` instances decide equality by
+  `equals` (`Map.equals_iff_eq`, `Set.equals_iff_eq`).
 
 The map operations take, as proof arguments, the conditions that
 `PatriciaTreeMap.h` states for their combining functions
 (`LeanSparta/Contracts.lean`). The default as the identity of union's
 function is what makes the union of maps key by key (`Map.get_unionWith`).
 Difference also takes the default absorbing from the left, although only the
-C++ needs it.
+C++ needs it. `Map.leq` takes the order of the values and the kind of the
+default from a `ValueInterface`, which `LeanSparta/Contracts.lean` also
+defines.
 
 | Operation | Theorems |
 |---|---|
@@ -82,15 +88,13 @@ C++ needs it.
 | sets | `Set.contains_insert` and the other `Set.contains_*` theorems, `Set.isSubsetOf_iff`, `Set.equals_iff`, `Set.ext`, `Set.isEmpty_iff`, `Set.singleton?_eq_some_iff` |
 
 `Audit.lean` pins the statement of each of these theorems and the
-definitions it names, the conditions on combining functions, and the key and
-value types that the compiled operations accept. It also pins each declaration
-whose compiled code runs a different definition, together with that definition
-and its body, and checks that both sides of each such pair require
-`RuntimeFaithful` for the key and the value type. It checks
+definitions it names, the conditions on combining functions and the value
+interface, and the equality instances of maps and sets. It checks
 that every declaration of every module rests only on Lean's standard axioms
 `propext`, `Classical.choice` and `Quot.sound` (no `sorry`, no native code),
-that no declaration except those compiled operations and their
-implementations runs code the kernel never checked, and that Lean's kernel
+that none compiles to code other than its definition (no `opaque`,
+`partial def`, `@[extern]`, `@[csimp]`, `@[implemented_by]` or `unsafe`),
+and that Lean's kernel
 accepts each declaration again. It also
 checks that the kernel rejects a corrupted proof, and that `LeanSparta.lean`
 imports every module, so that the audit sees them all.
@@ -111,9 +115,10 @@ as Sparta: the same keys and values, in the same shape. It does not model:
 - the Booleans that Sparta's `transform` and `erase_all_matching` return,
   `reference_equals`, and Sparta's hash function (`Set.hash` takes the key
   hash and the combining function as arguments);
-- Sparta's value interface: values are compared with Lean's equality, where
-  Sparta uses `ValueInterface::equals`, which may treat different values as
-  equal;
+- the equality of Sparta's value interface: values are compared with Lean's
+  equality, where Sparta uses `ValueInterface::equals`, which may treat
+  different values as equal (`ValueInterface` models the order and the
+  default's kind, not the equality);
 - the key that Sparta's `leq` passes to its comparison, and the pointer and
   hash comparisons with which `leq` and equality stop early;
 - the separate walk of Sparta's `is_subset_of`, which the model computes as
@@ -121,21 +126,82 @@ as Sparta: the same keys and values, in the same shape. It does not model:
 - key types other than `UInt32` and `UInt64`, such as Sparta's pointer
   keys.
 
+## Intervals
+
+`LeanSparta/Interval` models `IntervalDomain<Num>` for a signed `Num` of any
+positive width, as the header has it: the bounds are fixed-width signed
+integers; in a non-bottom interval a lower bound of `MIN` and an upper bound
+of `MAX` are infinite, while a lower bound of `MAX` and an upper bound of
+`MIN` are ordinary; bottom is stored as `{MAX, MIN}`; and `clamped_add`
+clamps. `gamma a x` says which integers the interval `a` describes. Proven,
+for every positive width:
+
+- each step of `clamped_add` that runs, under the guard that leads to it,
+  gives the integer result, and the result is the integer sum clamped to
+  `[MIN, MAX]`;
+- adding two intervals is sound (`add_sound`), gives the smallest interval
+  that holds every sum (`add_least`, and in one equation `add_eq_alpha`) and
+  so is monotone (`add_leq_add`), holds exactly the sums for non-bottom
+  operands under the conditions of `add_exact`, and is commutative as a
+  representation (`add_comm`); adding a value `k` of `Num` (`a += k`) is
+  sound (`addNum_sound`) and least for interior `k` (`addNum_least`). What clamping costs is proven too: addition isn't
+  exact, associative (at two or more bits) or complete
+  (`not_forall_add_exact`, `not_forall_add_assoc`,
+  `not_forall_add_complete`);
+- every interval is a constructor's result (`eq_constructor`); what each
+  constructor describes; that bottom and top each have one representation
+  among the intervals; and that an interval has no holes and holds its own
+  bounds (`gamma_convex`, `gamma_iff_bounds`);
+- `leq` is inclusion of the integers described (`leq_iff`) and a partial
+  order with bottom least and top greatest, an interval is determined by
+  its integers (`gamma_injective`), and `equals` is equality
+  (`equals_iff`), and the base class's `==` is too, while `!=` is its negation;
+- every set of integers has a best interval, `alpha`, in a Galois
+  connection with `gamma` (`alpha_leq_iff`, `alpha_gamma`). `alpha` is
+  mathematics about the model, not a C++ operation;
+- join is the least upper bound — `alpha` of the union
+  (`join_eq_alpha`) — and meet the greatest lower bound, which keeps
+  exactly the integers of both; any family has both bounds too, through
+  `alpha` of its union and intersection, empty family included. Widening
+  holds both arguments, and each change it makes lowers a rank that runs
+  from 3 (bottom) to 0; narrowing lies between the meet and its left
+  argument, and each change it makes raises that rank. Either operation,
+  fed back as its own left argument against any sequence at all, stops
+  changing altogether (`widen_stabilizes`, `narrow_stabilizes`,
+  `Lattice.lean`);
+- the routine abstract-domain laws beyond those, such as idempotence and
+  the identities and absorption of bottom and top (`DomainLaws.lean`).
+
+For `Num` narrower than `int`, the C++ computes in `int` after promotion.
+That gives the same values, since no step that runs leaves the range of
+`Num`, but no proof covers the C++ itself. The C++ requires signed bounds too, and its
+runtime checks throw exceptions, which the model replaces by proof
+arguments. Redex's uses are signed: `SignedConstantDomain` constructs an
+`IntervalDomain<int64_t>` from its own bounds when a caller asks for one,
+and `BlamingAnalysis` counts in `IntervalDomain<int8_t>`.
+
+`test/IntervalDifferentialTest.cpp` runs
+`IntervalDomain` and the compiled model side by side, for `int8_t`, `int32_t`
+and `int64_t` on every pair of constructor calls on a grid of boundary values,
+and for `int32_t` and `int64_t` also on random pairs. It compares the bounds
+each result stores and the answers to yes-or-no queries, and checks that the C++
+runtime checks accept exactly the constructor calls the Lean has proofs for. The
+test fails when a C++ change changes a result it checks on an input it
+generates; it does not show that the two sides agree on other inputs or widths.
+
 ## What is assumed
 
-- Lean's kernel and compiler.
-- The compiled pointer comparison behind the shortcuts answers `true` only
-  for equal trees. This needs keys and values whose runtime form keeps all
-  their information; Lean erases types and propositions at runtime (erased
-  proofs do no harm: any two proofs of one proposition are equal). The
-  compiled operations, and the `Map` and `Set` operations built on them,
-  accept only the key and value types that the closed list `Faithful`
-  names, each one this assumption for one type: `UInt8`, `UInt16`,
-  `UInt32`, `UInt64`, `Nat`, `Bool` and `Unit` (see
-  `LeanSparta/Tree/Shared.lean`).
+- Lean's kernel and compiler. The `Map` and `Set` operations compile to
+  the plain tree operations their theorems are about, with no list of
+  allowed key or value types, so the compiled code is the proven code; it
+  takes none of Sparta's shortcuts.
 - That the trees here are Sparta's trees: no proof covers the C++. The
   differential test checks it on random operations, comparing contents and
   shapes after every step.
+- That the interval model is Sparta's `IntervalDomain`: no proof covers the
+  C++. The interval differential test checks it on its grids and random
+  pairs, comparing the stored bounds and the yes-or-no answers of every
+  check.
 
 ## Layout
 
@@ -144,12 +210,19 @@ as Sparta: the same keys and values, in the same shape. It does not model:
 | `LeanSparta/Bits.lean`, `LeanSparta/Key.lean` | bit-vector facts, and keys of any width |
 | `LeanSparta/Tree.lean` | the tree operations |
 | `LeanSparta/Tree/*.lean` | their proofs |
-| `LeanSparta/Tree/Shared.lean` | Sparta's shortcuts for shared subtrees, and the compiled operations |
+| `LeanSparta/Tree/Shared.lean` | Sparta's shortcuts for shared subtrees |
 | `Audit.lean` | the audit |
-| `LeanSparta/Contracts.lean` | the conditions on combining functions |
+| `LeanSparta/Contracts.lean` | the conditions on combining functions, and the value interface |
 | `LeanSparta/Map.lean`, `LeanSparta/Set.lean` | maps and sets, as Sparta offers them |
+| `LeanSparta/Interval/Bounds.lean` | signed bounds and their integer values |
+| `LeanSparta/Interval/Basic.lean` | `IntervalDomain`: representation, constructors, meaning |
+| `LeanSparta/Interval/Add.lean` | interval addition |
+| `LeanSparta/Interval/Lattice.lean`, `LeanSparta/Interval/DomainLaws.lean` | join, meet, widening and narrowing, arbitrary bounds, stabilization, and the abstract-domain laws |
 | `test/LeanSpartaExport.lean` | the C interface the differential test calls |
 | `test/DifferentialTest.cpp` | the differential test |
+| `test/LeanSpartaIntervalExport.lean` | the C interface the interval differential test calls |
+| `test/IntervalDifferentialTest.cpp` | the interval differential test |
+| `test/LeanRuntime.h` | starts the Lean runtime for both differential tests |
 
 ## Build
 
