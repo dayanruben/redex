@@ -44,6 +44,7 @@ check_PROGRAMS = \
     block_offset_sink_test \
     boxed_boolean_propagation_test \
     branch_prefix_hoisting_test \
+    break_throw_catch_loops_test \
     bridge_synth_inline_pass_test \
     builder_analysis_test \
     call_graph_unresolved_calls_test \
@@ -201,6 +202,7 @@ check_PROGRAMS = \
     never_compile_selection_test \
     never_inline_eligibility_test \
     no_optimizations_code_unchanged_checker_test \
+    no_throw_catch_loops_checker_test \
     nopper_test \
     null_propagation_test \
     obfuscate_method_handle_test \
@@ -289,6 +291,7 @@ check_PROGRAMS = \
     switch_dispatch_test \
     switch_equiv_test \
     tail_duplication_test \
+    throw_catch_loops_test \
     throw_propagation_test \
     rare_suffix_selection_test \
     rare_suffix_method_splitting_test \
@@ -368,6 +371,8 @@ blaming_escape_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 boxed_boolean_propagation_test_SOURCES = constant-propagation/BoxedBooleanPropagationTest.cpp
 
 branch_prefix_hoisting_test_SOURCES = BranchPrefixHoistingTest.cpp ScopeHelper.cpp
+
+break_throw_catch_loops_test_SOURCES = BreakThrowCatchLoopsTest.cpp
 
 bridge_synth_inline_pass_test_SOURCES = BridgeSynthInlinePassTest.cpp
 
@@ -785,6 +790,8 @@ never_inline_eligibility_test_SOURCES = NeverInlineEligibilityTest.cpp
 
 no_optimizations_code_unchanged_checker_test_SOURCES = NoOptimizationsCodeUnchangedCheckerTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 
+no_throw_catch_loops_checker_test_SOURCES = NoThrowCatchLoopsCheckerTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
+
 nopper_test_SOURCES = NopperTest.cpp
 
 null_propagation_test_SOURCES = constant-propagation/NullPropagationTest.cpp OpcodeList.cpp
@@ -976,6 +983,8 @@ string_switch_transform_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 switch_equiv_test_SOURCES = SwitchEquivFinderTest.cpp
 switch_equiv_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
+
+throw_catch_loops_test_SOURCES = ThrowCatchLoopsTest.cpp
 
 throw_propagation_test_SOURCES = ThrowPropagationTest.cpp
 throw_propagation_test_LDADD = $(COMMON_MOCK_TEST_LIBS)

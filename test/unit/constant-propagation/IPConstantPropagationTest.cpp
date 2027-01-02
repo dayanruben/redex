@@ -1532,11 +1532,12 @@ INSTANTIATE_TEST_SUITE_P(InterproceduralConstantPropagationSuperSummaryTests,
                                              : "no_call_graph";
                          });
 
-// `Base` extends a class without a definition, so `Base.m` does not resolve,
-// yet a call to it on a `Sub` runs `Sub.m` with its argument 0. Nothing in the
-// input says `Sub.m` overrides a method, so it was no root, and `callSub`'s 5
-// was its only argument. `Other` is no subclass of `Base`, so the call cannot
-// run `Other.m`, which is still folded.
+// `Base` extends the external class `Library`, which declares `m` on the device
+// but not in the input. So `Base.m` does not resolve, yet a call to it on a
+// `Sub` runs `Sub.m` and passes it 0. Only that call makes `Sub.m` a root:
+// it overrides no method that the input declares, and no type is missing from
+// the input. `Other` is no subclass of `Base`, so the call cannot run
+// `Other.m`, which is still folded.
 class InterproceduralConstantPropagationUnresolvedCallTest
     : public InterproceduralConstantPropagationTest,
       public ::testing::WithParamInterface<bool> {};
@@ -1544,7 +1545,10 @@ class InterproceduralConstantPropagationUnresolvedCallTest
 TEST_P(InterproceduralConstantPropagationUnresolvedCallTest,
        unresolvedCallArgumentReachesOverride) {
   ClassCreator base_creator(DexType::make_type("LBase;"));
-  base_creator.set_super(DexType::make_type("LUndefinedSuper;"));
+  ClassCreator library_creator(DexType::make_type("LLibrary;"));
+  library_creator.set_super(type::java_lang_Object());
+  library_creator.set_external();
+  base_creator.set_super(library_creator.create()->get_type());
   auto* base = base_creator.create();
 
   ClassCreator sub_creator(DexType::make_type("LSub;"));
@@ -8648,4 +8652,76 @@ TEST_F(InterproceduralConstantPropagationTest, switchLoopHeadWithExitBlock) {
     (return-void)
   ))");
   EXPECT_CODE_EQ(method->get_code(), expected.get());
+}
+
+namespace {
+
+// Creates the class `M`, whose only constructor stores 1 to its field `x`, and
+// its subclass `T` with the constructor `t_ctor`.
+Scope create_m_and_t(const std::string& t_ctor) {
+  ClassCreator m(DexType::make_type("LM;"));
+  m.set_super(type::java_lang_Object());
+  m.add_field(DexField::make_field("LM;.x:I")->make_concrete(ACC_PUBLIC));
+  m.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LM;.<init>:()V"
+     (
+      (load-param-object v0)
+      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+      (const v1 1)
+      (iput v1 v0 "LM;.x:I")
+      (return-void)
+     )
+    )
+  )"));
+  ClassCreator t(DexType::make_type("LT;"));
+  t.set_super(DexType::make_type("LM;"));
+  add_methods(&t, {}, {t_ctor});
+  return Scope{m.create(), t.create()};
+}
+
+} // namespace
+
+// Exercises L15. `T()` calls Object's constructor directly, as it does after
+// the inliner has inlined a constructor of `M` that stores nothing to `x`. In a
+// `T`, `x` stays 0, although `M`'s only constructor stores 1.
+TEST_F(InterproceduralConstantPropagationTest,
+       constructorSkippingAnAncestorConstructorLeavesItsFieldsUnassigned) {
+  auto scope = create_m_and_t(default_constructor("LT;"));
+  build_cfgs(scope);
+  const auto definitely_assigned =
+      definitely_assigned_ifields::get_definitely_assigned_ifields(scope);
+  EXPECT_EQ(definitely_assigned.count(DexField::get_field("LM;.x:I")->as_def()),
+            0u);
+}
+
+// Exercises L15. `make` creates a `T` and calls Object's constructor on it, as
+// it does after the inliner has inlined a constructor of `T`, and the
+// constructor of `M` that it called, when neither stores to `x`. The object
+// runs neither `T()` nor `M()`, so its `x` stays 0.
+TEST_F(InterproceduralConstantPropagationTest,
+       relaxedInitSkippingAnIntermediateConstructorLeavesItsFieldsUnassigned) {
+  auto scope = create_m_and_t(R"(
+    (method (public constructor) "LT;.<init>:()V"
+     (
+      (load-param-object v0)
+      (invoke-direct (v0) "LM;.<init>:()V")
+      (return-void)
+     )
+    )
+  )");
+  scope.push_back(create_class("LUser;", {}, {}, {R"(
+    (method (public static) "LUser;.make:()LT;"
+     (
+      (new-instance "LT;")
+      (move-result-pseudo-object v0)
+      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+      (return-object v0)
+     )
+    )
+  )"}));
+  build_cfgs(scope);
+  const auto definitely_assigned =
+      definitely_assigned_ifields::get_definitely_assigned_ifields(scope);
+  EXPECT_EQ(definitely_assigned.count(DexField::get_field("LM;.x:I")->as_def()),
+            0u);
 }

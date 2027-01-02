@@ -105,6 +105,7 @@ libredex_la_SOURCES = \
 	checkers/NoInitClassInstructionsChecker.cpp \
 	checkers/NoOptimizationsCodeUnchangedChecker.cpp \
 	checkers/NoResolvablePureRefsChecker.cpp \
+	checkers/NoThrowCatchLoopsChecker.cpp \
 	checkers/NoUnreachableInstructionsChecker.cpp \
 	checkers/NoWriteBarrierInstructionsChecker.cpp \
 	liblocator/locator.cpp \
@@ -252,6 +253,7 @@ libredex_la_SOURCES = \
 	libredex/StringTreeSet.cpp \
 	libredex/Timer.cpp \
 	libredex/ThreadPool.cpp \
+	libredex/ThrowCatchLoops.cpp \
 	libredex/ThrowPropagationImpl.cpp \
 	libredex/Trace.cpp \
 	libredex/Transform.cpp \
@@ -434,6 +436,7 @@ libopt_la_SOURCES = \
 	checkers/NoOptimizationsCodeUnchangedChecker.cpp \
 	checkers/NoUnreachableInstructionsChecker.cpp \
 	checkers/NoSpuriousGetClassCallsChecker.cpp \
+	checkers/NoThrowCatchLoopsChecker.cpp \
 	checkers/RenameClassChecker.cpp \
 	analysis/ip-reflection-analysis/IPReflectionAnalysis.cpp \
 	opt/access-marking/AccessMarking.cpp \
@@ -447,6 +450,7 @@ libopt_la_SOURCES = \
 	opt/builder_pattern/BuilderTransform.cpp \
 	opt/builder_pattern/RemoveBuilderPattern.cpp \
 	opt/branch-prefix-hoisting/BranchPrefixHoistingPass.cpp \
+	opt/break-throw-catch-loops/BreakThrowCatchLoops.cpp \
 	opt/callsite-never-inline-cloning/CallsiteNeverInlineCloningPass.cpp \
 	opt/check_breadcrumbs/CheckBreadcrumbs.cpp \
 	opt/check-recursion/CheckRecursion.cpp \
